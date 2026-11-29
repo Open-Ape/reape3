@@ -1,6 +1,6 @@
-# Changelog: Ape Escape 3 original build
+# Changelog: Open-Ape
 
-Updates to this branch, newest first. The tag `before-yuukii-2026-11-29` is the baseline.
+Updates to the project, newest first. The tag `before-yuukii-2026-11-29` is the baseline.
 
 ## How the baseline was made
 
@@ -22,8 +22,8 @@ behaves:
 - `ae3-config.toml`: three absolute paths of my PC replaced by relative ones.
 - Comments only: a comment in `ps2xRuntime/include/ps2_vu0_macro_flags.h` that quoted three game instructions
   is paraphrased and now says the recompiler does not emit the helper; six comments that pointed at private
-  notes files (`ps2_runtime.cpp`, `ps2_runtime.h`, `compat/ae3_iop_responder/`) and one that named an
-  unpublished test (`ae3_host_memory_card_regression.cpp`) are reworded.
+  notes files (in `ps2_runtime.cpp`, `ps2_runtime.h` and `compat/ae3_iop_responder/`) and one comment in
+  `ps2xTest/src/ae3_host_memory_card_regression.cpp` that named an unpublished test are reworded.
 - `.gitignore`: rules that keep game-derived files out.
 - `AE3.md` and this file added.
 
@@ -32,9 +32,13 @@ behaves:
 ### 2026-11-29 (after finding Yuukii-i/ApeEscape3_Recomp)
 
 - The project is named **Open-Ape** and gets its own repository. `README.md` is now the Open-Ape front page
-  (status, what "accuracy first" means, roadmap); the upstream PS2Recomp README is kept as
-  `README.PS2Recomp.md`. No code change.
+  (status, what "accuracy first" means, roadmap with a recompilation track and a long-term matching
+  decompilation track); the upstream PS2Recomp README is kept as `README.PS2Recomp.md`. No code change.
+- Learned from Yuukii-i/ApeEscape3_Recomp's fix list, not fixed yet: the recompiler emits 32-bit sign-test
+  branches where the R5900 compares 64 bits (roadmap item 1).
 - `ps2xRuntime/src/lib/ps2_runtime.cpp`: opt-in diagnostic `PS2X_AE3_FNSET=1`. Every two seconds it lists the
   game functions that started or stopped being called compared with the previous window. Written to compare
-  this build with the Yuukii-i build at the hub Data Desk, where their build froze and this one opened the
-  save menu. Off by default; no effect on behaviour.
+  this build with my local build of Yuukii-i/ApeEscape3_Recomp (their commit `c1c0c10`) at the hub Data Desk.
+  There the game kept running but the save menu did not open (their README lists a soft-lock at the hub save
+  station); in this build the menu opened. I reported what the comparison showed to them as issue #26 of
+  their repository. Off by default; no effect on behaviour.

@@ -1,14 +1,22 @@
 # Open-Ape
 
-An accuracy-first static recompilation of **Ape Escape 3** (PlayStation 2, NTSC-U `SCUS_975.01`) for PC.
+An accuracy-first project to bring **Ape Escape 3** (PlayStation 2, NTSC-U `SCUS_975.01`) to PC.
 
-The goal is behaviour identical to a real PS2. It is not there yet: see the status below before expecting a
-playable game.
+**You cannot build the game from this repository, even with your own disc.** The recompiled game code and the
+scripts that produced it are not published, there is no launcher yet, and the repository contains no prebuilt
+program and no game files.
 
-Open-Ape is unaffiliated with Sony. **It contains no game files**, and you need your own legally obtained disc.
-Ape Escape is the property of Sony Interactive Entertainment.
+The goal is behaviour identical to a real PS2, and in the long run a matching decompilation. My own build is
+not there yet: it is slow and has no sound (see the status below).
+
+Open-Ape is an unofficial project. It is not affiliated with or endorsed by Sony Interactive Entertainment.
+Ape Escape is the property of Sony Interactive Entertainment; the names Ape Escape and PlayStation are used
+here only to identify the game and the console this software targets.
 
 ## Status
+
+This table describes my own build as I tested it on 2026-11-29. That build includes parts that are not in this
+repository (see below the table), so it is not what a checkout gives you.
 
 | Area | State |
 |---|---|
@@ -17,34 +25,63 @@ Ape Escape is the property of Sony Interactive Entertainment.
 | Saving and loading (memory card) | Works: the game's own card code runs; saving at the hub and loading back were verified |
 | Controller | Tested with a PS5 DualSense; follows the controller that was last used |
 | Sound | **No audio output yet.** The game's sound driver runs, but nothing is decoded or played |
-| Speed | **Slow:** about 12% of real PS2 speed in the hub, about 30% at the character select |
+| Speed | **Slow.** With the optional GPU renderer and the GS render thread: about 12% of real PS2 speed in the hub and about 30% at the character select (about 25% there with the CPU renderer) |
 | Rest of the game | Not tested |
 
-Figures were measured on the machine described in [AE3.md](AE3.md), which also lists the changes made on top
-of the upstream runtime.
-
-**You cannot build a playable game from this repository alone.** The recompiled game code is derived from the
-game and is not published, and neither are the scripts that produced it. What is here is the runtime: the part
-that stands in for the console.
+**The status above cannot be reproduced from this repository.** The recompiled game code is derived from the
+game and is not published, and neither are the scripts that produced it or the small hand-written hook that
+connects the movie decoder to the game's movie player. What is here is the recompiler and the runtime (the part
+that stands in for the console) with my changes, plus the function map and recompiler configuration I used.
+[AE3.md](AE3.md) lists what is left out, the test machine, and the changes made on top of upstream.
 
 ## What "accuracy first" means here
 
-- The game's own code runs wherever possible, instead of hand-written replacements. The memory card is an
-  example: the game's card library runs unmodified and is answered at the driver level.
-- Emulated hardware is kept exact before it is made fast. The vector-unit interpreter models the PS2's pipeline
-  timing, and every optimisation so far has been checked to give bit-identical results.
-- Every fix comes with a test that fails before the fix and passes after it.
+These are aims. Where the project does not meet them yet, it says so.
+
+- The game's own code is preferred over hand-written replacements. The memory card is an example: the game's
+  card library runs unmodified and is answered at the driver level. This is not yet true everywhere: the game's
+  CD library calls are bound to runtime handlers (see `ae3-config.toml`), and movie pictures are decoded by
+  FFmpeg through a small hand-written hook instead of the game's own MPEG library.
+- Emulated hardware is meant to be exact before it is made fast. The vector-unit interpreter's pipeline-timing
+  model comes from PS2Recomp. My speed-ups to it were written to leave its results unchanged, but only some
+  were tested for that: three arithmetic rewrites were compared with the old code on very large numbers of
+  inputs without a difference, using test programs that are not in this repository. The other speed-ups rest
+  on reasoning and on in-game frames; no bit-for-bit comparison of a whole run was made. The optional GPU
+  renderer, which the speed figures above use, is not bit-identical to the software renderer.
+- The aim is a test that fails before a fix and passes after it. The dispatcher and memory-card fixes have such
+  tests in this repository (`ps2xTest/src/ps2x_dispatch_yield_regression.cpp`,
+  `ps2xTest/src/ae3_host_memory_card_regression.cpp`). Not every fix has one: some earlier fixes were checked
+  only by running the game, and the tests that link recompiled game code are not published.
 - Claims are limited to what was measured. "Works" in the table above means it was observed working on the
   test machine, not that it is finished.
 
 ## Roadmap
 
-1. **Known accuracy bugs in the generated code**, starting with sign-test branches that compare 32 bits where
-   the PS2's CPU compares 64.
+There are two tracks. The first exists; the second is the long-term goal.
+
+**Track 1: static recompilation (what this repository holds today).** The game's machine code is translated to
+C++ by a tool and runs against a runtime that stands in for the console.
+
+1. **Known accuracy bugs in the recompiler's output**, starting with sign-test branches (BLTZ, BLEZ, BGTZ, BGEZ
+   and their likely and link variants) that compare 32 bits where the PS2's CPU compares 64. The recompiler in
+   this repository still emits the 32-bit form, unchanged from upstream PS2Recomp. I found out that my build has
+   this bug from the fix list of Yuukii-i/ApeEscape3_Recomp.
 2. **Sound**: decode and play what the game's sound driver already produces.
 3. **Speed**: generated native code for the vector unit, verified bit-identical against the exact interpreter.
-4. **Launcher**: choose your own disc image and play. New code, written for this project.
-5. **Later**: Ape Escape 2 and Ape Escape: Pumped & Primed, reusing the console-side runtime.
+
+**Track 2: matching decompilation (not started).** Source code that compiles back to the original game's code
+byte for byte, so that "1:1" becomes a number that can be checked: the share of the game's code that matches.
+The recompiled build from track 1 is the reference it will be tested against. First steps: identify the
+original compiler, set up the matching toolchain, and publish a progress percentage from the first function.
+The game is large (about 25,700 functions of C++ with no symbols), so this is a long project.
+
+**After that**
+
+- **Launcher**: point it at an image of your own disc and play. New code, written for this project, and not
+  designed yet. How a player would get the game's code is an open question; nothing derived from the game is
+  published here.
+- **Other games**: Ape Escape 2 and Ape Escape: Pumped & Primed are ideas for later. Nothing has been done on
+  them, and nothing in this repository supports them.
 
 No dates are promised. Progress is recorded in [AE3_CHANGELOG.md](AE3_CHANGELOG.md).
 
@@ -58,16 +95,20 @@ that state; [AE3.md](AE3.md) and the changelog explain how it was fixed and why 
 - [PS2Recomp](https://github.com/ran-j/PS2Recomp) by ran-j and contributors is the recompiler and runtime
   Open-Ape is built on. Its original README is kept as [README.PS2Recomp.md](README.PS2Recomp.md).
 - [Yuukii-i/ApeEscape3_Recomp](https://github.com/Yuukii-i/ApeEscape3_Recomp) is a separate recompilation of the
-  same game that runs at full speed with sound today. Open-Ape is independent of it and takes a different,
-  accuracy-first route; it uses none of that project's files. Comparing the two builds taught me things that
-  are credited in the changelog where they are used.
-- OpenRAC is the inspiration for the "bring your own disc, press play" launcher goal.
+  same game. Built on my PC, it ran the hub at about 60 frames per second, where my build runs at about 12% of
+  real speed; its README reports working sound. The speed figure is from the hub only, and the sound claim is
+  from its README, not from a measurement of mine. Open-Ape is independent of it and sets its own priorities,
+  described above; it uses none of that project's files. Comparing the two builds taught me things: for
+  example, the sign-test bug at the top of the roadmap was found by checking that project's list of fixes
+  against my generated code. Anything learned this way is credited in the changelog when it is used.
+- [OpenRAC](https://github.com/OpenRAC/OpenRAC), a matching decompilation and PC port of the Ratchet & Clank
+  series, is the inspiration for track 2 and for the launcher goal.
 
 ## Building
 
-A checkout configures with CMake's default options. The runtime library, the IOP emulator and the tests that
-need no game code build with Visual Studio 2026 (MSVC, x64); three of those tests (memory card, controller
-backend, dispatcher) were built from a clean checkout and pass. Other targets were not built from a clean
+A checkout configures with CMake's default options. From a clean checkout I built the runtime library, the IOP
+emulator and three of the tests that need no game code (memory card, controller backend, dispatcher) with
+Visual Studio 2026 (MSVC, x64), and those three tests pass. I did not build the other targets from a clean
 checkout. See [README.PS2Recomp.md](README.PS2Recomp.md) for the upstream build instructions.
 
 ## Licence and credits

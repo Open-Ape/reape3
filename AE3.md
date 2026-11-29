@@ -1,6 +1,8 @@
 # Ape Escape 3 (SCUS-97501) on PS2Recomp: my original build
 
-This branch holds my own work on a static recompilation of **Ape Escape 3** (NTSC-U, `SCUS_975.01`), built on
+This document is the record of the build Open-Ape started from. The project page is [README.md](README.md).
+
+This repository holds my own work on a static recompilation of **Ape Escape 3** (NTSC-U, `SCUS_975.01`), built on
 [PS2Recomp](https://github.com/ran-j/PS2Recomp) by ran-j and contributors (base commit `eb8688b`).
 
 It is the project as it stood on **2026-11-29, before I came across
@@ -19,13 +21,13 @@ sources and their address tables) is **not** in this repository: it is derived f
 names and sizes only).
 
 Running the recompiler with those two files is not enough to rebuild the game as I tested it. Three things I
-used are not in this branch: the scripts and manual steps that recovered the game functions the first function
+used are not in this repository: the scripts and manual steps that recovered the game functions the first function
 map missed and wrote the tables that register them, a small hand-written hook that connects the FFmpeg movie
 decoder to the game's movie player, and a script that applies the VU0 flag fix to seven generated functions
 after every regeneration (the recompiler itself still emits the old form). About fifty regression tests that
 link recompiled game functions are left out for the same reason.
 
-This branch is a record of the runtime work. From a clean checkout it configures with the default options, and
+This repository is a record of the runtime work. From a clean checkout it configures with the default options, and
 I built the runtime library, the IOP emulator and three of the tests that need no game code (memory card,
 controller backend, dispatcher) and they pass. I did not build the remaining targets from this copy.
 
@@ -75,7 +77,8 @@ I have not measured the build on any other machine.
   (`ps2xRuntime/include/ps2_vu0_macro_flags.h`). In my build a post-processing script applied it to seven
   generated game functions and removed their writes to vf0. That script and the generated code are not here,
   and the recompiler does not emit the helper yet, so nothing in this repository calls it.
-- **VU1 interpreter optimisations** that keep results bit-identical (commit hints, SSE2 flag path).
+- **VU1 interpreter optimisations** written to keep results bit-identical (commit hints, SSE2 flag path); the
+  arithmetic rewrites were tested against the old code, the rest were not.
 - **GS**: a render thread and an optional GPU backend through parallel-gs (`ps2xRuntime/gs_gpu/`,
   `ps2xRuntime/src/lib/gs/gs_gpu_backend.cpp`).
 - **MPEG-2 movie decoding** through FFmpeg (`MpegRaw8Decoder.inl`; decoder only, the game-specific hook that
@@ -84,11 +87,15 @@ I have not measured the build on any other machine.
 - **Recompiler fixes** (`ps2xRecomp/src/lib/`, shuffle macros in `ps2xRuntime/include/ps2_runtime_macros.h`):
   SQRT.S operand, CVT.W.S saturation, MOVZ/MOVN 64-bit width, PMFHL.LW, the MMI exchange/rotate shuffles
   (PEXEH, PEXCH, PEXEW, PEXCW, PROT3W), function table emission order.
+- **Known open defect, not fixed here**: the recompiler still emits the sign-test branches BLTZ / BLEZ / BGTZ /
+  BGEZ (and their likely and link variants) as 32-bit comparisons (`ps2xRecomp/src/lib/control_flow_emitter.cpp`,
+  unchanged from upstream), where the R5900 tests the full 64-bit register. My generated game code has about
+  3,950 of them. I learned this after the baseline, from the fix list of Yuukii-i/ApeEscape3_Recomp.
 
 ## Credits
 
 - [PS2Recomp](https://github.com/ran-j/PS2Recomp) by ran-j and contributors: the recompiler and runtime this
-  extends. GPL-3.0, as is this branch.
+  extends. GPL-3.0, as is this repository.
 - SIO2 / DualShock 2 device files are adapted from TaylorNAlbarnaz's PS2Recomp fork (noted in the file headers).
 - [parallel-gs](https://github.com/Arntzen-Software/parallel-gs) by Hans-Kristian Arntzen (LGPL-3.0-or-later)
   and Granite (MIT), used through their public API for the optional GPU renderer.
@@ -100,7 +107,12 @@ I have not measured the build on any other machine.
 
 ## Where the work continues
 
-This build is the starting point of **Open-Ape** (see [README.md](README.md)). After finding Yuukii-i's
-project, which runs the game at full speed, I compared the two and decided to keep developing my own build,
-accuracy first. One small fix of mine was also ported to their runtime; it is on the `ae3-fixes` branch of
-`github.com/Enroobs/PS2Recomp`.
+This build is the starting point of **Open-Ape** (see [README.md](README.md)), and the work continues in this
+repository. After finding Yuukii-i's project I built it from source and compared the two: on my PC its hub ran
+at about 60 frames per second, where mine runs at about 12% of real speed. I did not measure it beyond the hub.
+I decided to keep developing my own build, accuracy first.
+
+Separately from Open-Ape, I ported one small fix of mine (controller selection by last use) onto a copy of
+Yuukii-i's runtime, which is their fork of PS2Recomp. It is commit `ede5300` on the `ae3-fixes` branch of
+[Enroobs/PS2Recomp](https://github.com/Enroobs/PS2Recomp), my own fork of their runtime. Open-Ape contains none
+of that project's code.
