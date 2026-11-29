@@ -100,5 +100,7 @@ I have not measured the build on any other machine.
 
 ## Where the work continues
 
-After finding Yuukii-i's project, which runs the game at full speed, I moved my work onto their runtime fork;
-see the `ae3-fixes` branch of this repository. This branch stays as the record of my own build.
+This build is the starting point of **Open-Ape** (see [README.md](README.md)). After finding Yuukii-i's
+project, which runs the game at full speed, I compared the two and decided to keep developing my own build,
+accuracy first. One small fix of mine was also ported to their runtime; it is on the `ae3-fixes` branch of
+`github.com/Enroobs/PS2Recomp`.

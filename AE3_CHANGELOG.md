@@ -31,6 +31,9 @@ behaves:
 
 ### 2026-11-29 (after finding Yuukii-i/ApeEscape3_Recomp)
 
+- The project is named **Open-Ape** and gets its own repository. `README.md` is now the Open-Ape front page
+  (status, what "accuracy first" means, roadmap); the upstream PS2Recomp README is kept as
+  `README.PS2Recomp.md`. No code change.
 - `ps2xRuntime/src/lib/ps2_runtime.cpp`: opt-in diagnostic `PS2X_AE3_FNSET=1`. Every two seconds it lists the
   game functions that started or stopped being called compared with the previous window. Written to compare
   this build with the Yuukii-i build at the hub Data Desk, where their build froze and this one opened the
