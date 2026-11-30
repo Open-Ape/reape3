@@ -49,6 +49,9 @@ namespace
     // (there the cache is keyed by PS2Memory's code generation counter; a replay has no PS2Memory).
     const uint8_t *g_vu1ReplayCode = nullptr;
     uint64_t g_vu1ReplayGeneration = 0;
+    // Bumped whenever any VU1 interpreter rebuilds its decode cache. The block timing cache (Vu1Blocks) keeps
+    // pointers into that cache, so it is only valid for the epoch it was built in.
+    uint64_t g_vu1DecodeEpoch = 0;
 
     constexpr uint64_t kFnvOffset = 0xCBF29CE484222325ull;
     constexpr uint64_t kFnvPrime = 0x100000001B3ull;
@@ -262,6 +265,173 @@ namespace
         bool scannedSafe = false;
     };
     Vu1Eager g_vu1Eager;
+
+    // PS2X_VU1_BLOCKSTATS=1 (measurement only): counts, for every entry into a straight-line block of VU1 code,
+    // the timing situation it is entered in (how many cycles each register / unit is still busy, relative to the
+    // current cycle). Printed when the process ends. Tells how well a per-block timing cache would hit.
+    struct Vu1BlockStats
+    {
+        bool enabled = false;
+        uint32_t lastPc = 0xFFFFFFFFu;
+        uint64_t entries = 0, pairs = 0;
+        std::unordered_map<uint64_t, uint64_t> bySituation; // (pc, situation hash) -> entries
+        std::unordered_map<uint32_t, uint64_t> byPc;
+        Vu1BlockStats()
+        {
+            const char *e = std::getenv("PS2X_VU1_BLOCKSTATS");
+            enabled = e != nullptr && e[0] != '0' && e[0] != 0;
+        }
+        ~Vu1BlockStats() { report(); }
+        void report()
+        {
+            if (!enabled || entries == 0u)
+                return;
+            enabled = false;
+            std::vector<uint64_t> counts;
+            counts.reserve(bySituation.size());
+            for (const auto &kv : bySituation)
+                counts.push_back(kv.second);
+            std::sort(counts.begin(), counts.end(), [](uint64_t a, uint64_t b) { return a > b; });
+            uint64_t once = 0, in16 = 0, in64 = 0, in256 = 0;
+            for (size_t i = 0; i < counts.size(); ++i)
+            {
+                once += counts[i] == 1u ? 1u : 0u;
+                if (i < 16u) in16 += counts[i];
+                if (i < 64u) in64 += counts[i];
+                if (i < 256u) in256 += counts[i];
+            }
+            std::fprintf(stderr, "[vu1-blocks] entries=%llu pairs=%llu (%.1f pairs per entry) distinct-block-starts=%zu distinct-situations=%zu seen-once=%llu coverage: top16=%.1f%% top64=%.1f%% top256=%.1f%%\n",
+                         static_cast<unsigned long long>(entries), static_cast<unsigned long long>(pairs),
+                         static_cast<double>(pairs) / static_cast<double>(entries), byPc.size(), bySituation.size(),
+                         static_cast<unsigned long long>(once), 100.0 * in16 / entries, 100.0 * in64 / entries,
+                         100.0 * in256 / entries);
+        }
+    };
+    Vu1BlockStats g_vu1BlockStats;
+
+    // Block timing cache (PS2X_VU1_BLOCKS=1 together with PS2X_VU1_EAGER=1; replay mode 2).
+    //
+    // When an instruction pair has to wait depends only on which registers / units are still busy, never on
+    // values. So for a straight run of pairs ("block") entered in a given timing situation, the number of cycles
+    // each pair waits is a constant. The first time a block is entered in a situation, the reference loop runs it
+    // and the waits are recorded; afterwards the block is played with those waits and the ready-cycle bookkeeping
+    // (calculatePairReadyCycle / markPairWrites) is skipped. Everything else - the instructions themselves, the
+    // per-cycle commits, XGKICK transfer - runs exactly as before.
+    //
+    // A block ends at a taken branch, before a pair containing XGKICK (how long that waits for the previous
+    // transfer depends on data, so the wait is done dynamically and the situation is taken afterwards), at the
+    // end of the program, and after kMaxSteps pairs. While blocks are played the m_vfReady / m_viReady /
+    // m_accReady arrays are not updated; each record keeps the timing situation after every pair, from which the
+    // arrays are rebuilt whenever the reference loop takes over again.
+    struct Vu1Blocks
+    {
+        static constexpr size_t kMaxSteps = 64u;
+        // Busy cycles relative to "now": [0,128) VF lanes, [128,144) VI, [144,148) ACC, 148 FDIV (0 = idle,
+        // else 1 + cycles), 149/150 EFU slots, 151 EFU resource, 152 pending branch (0 = none, else 1 + delay),
+        // [156,160) pc of the block.
+        struct Situation
+        {
+            uint8_t b[160];
+        };
+        struct Record;
+        struct Step
+        {
+            uint32_t pc;
+            uint32_t stall;
+            const void *decoded; // entry of the interpreter's decode cache
+        };
+        struct Link
+        {
+            uint32_t index;
+            uint32_t pc;
+            Record *to;
+        };
+        struct Record
+        {
+            Situation key{};
+            std::vector<Step> steps;
+            std::vector<Situation> after; // timing part of the situation after each step
+            std::vector<Link> links;      // successors found for (step index, next pc) with no extra waiting
+            bool complete = false;
+        };
+
+        bool envChecked = false;
+        bool envEnabled = false;
+        bool replayOverride = false;
+        bool replayEnabled = false;
+
+        const uint8_t *code = nullptr;
+        uint64_t generation = ~0ull;
+        uint32_t codeSize = 0u;
+        // The interpreter whose decode cache the records point into, and that cache's epoch. A code pointer and
+        // generation alone are not unique: a new PS2Memory can reuse an old one's address and generation count.
+        const void *owner = nullptr;
+        uint64_t epoch = ~0ull;
+        std::unordered_multimap<uint64_t, Record *> index;
+        std::vector<std::unique_ptr<Record>> records;
+
+        Record *current = nullptr;
+        uint32_t position = 0u;
+        bool learning = false;
+        uint32_t lastPc = 0u;
+        // While blocks are played: the timing arrays are equivalent to source->after[sourceIndex] at sourceCycle.
+        bool stale = false;
+        Record *source = nullptr;
+        uint32_t sourceIndex = 0u;
+        uint64_t sourceCycle = 0u;
+
+        uint64_t playedPairs = 0u, learnedPairs = 0u, lookups = 0u, linkHits = 0u, clears = 0u;
+
+        static uint64_t hash(const Situation &s)
+        {
+            uint64_t h = 1469598103934665603ull;
+            for (size_t i = 0; i < sizeof(s.b); i += 8u)
+            {
+                uint64_t word;
+                std::memcpy(&word, s.b + i, sizeof(word));
+                h = (h ^ word) * 1099511628211ull;
+            }
+            return h;
+        }
+        Record *find(const Situation &s)
+        {
+            ++lookups;
+            const auto range = index.equal_range(hash(s));
+            for (auto it = range.first; it != range.second; ++it)
+                if (std::memcmp(it->second->key.b, s.b, sizeof(s.b)) == 0)
+                    return it->second;
+            return nullptr;
+        }
+        Record *create(const Situation &s)
+        {
+            records.push_back(std::make_unique<Record>());
+            Record *record = records.back().get();
+            record->key = s;
+            index.emplace(hash(s), record);
+            return record;
+        }
+        void clear()
+        {
+            index.clear();
+            records.clear();
+            current = nullptr;
+            source = nullptr;
+            stale = false;
+            learning = false;
+            ++clears;
+        }
+        void report()
+        {
+            if (playedPairs + learnedPairs == 0u)
+                return;
+            std::fprintf(stderr, "[vu1-blocks] played-pairs=%llu learned-pairs=%llu records=%zu lookups=%llu link-hits=%llu cache-clears=%llu\n",
+                         static_cast<unsigned long long>(playedPairs), static_cast<unsigned long long>(learnedPairs),
+                         records.size(), static_cast<unsigned long long>(lookups),
+                         static_cast<unsigned long long>(linkHits), static_cast<unsigned long long>(clears));
+            playedPairs = learnedPairs = lookups = linkHits = 0u;
+        }
+    };
+    Vu1Blocks g_vu1Blocks;
 
     // Lazy flag commits (eager path only). Every flag write (FMAC flags, CLIP, FSSET, FCSET) becomes visible
     // exactly four cycles after it is issued, so the writes commit in issue order. Instead of putting each one
@@ -2595,6 +2765,8 @@ void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t cod
     m_cachedCodeSize = codeSize;
     m_cachedCodeGeneration = generation;
     m_decodedCodeCacheValid = true;
+    if (m_unit == Unit::VU1)
+        ++g_vu1DecodeEpoch;
 }
 
 VU1Interpreter::DecodedInstructionPair VU1Interpreter::getDecodedInstructionPairForPc(
@@ -2726,6 +2898,98 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     const uint64_t budgetEnd = m_cycle + maxCycles;
     bool programEnded = false;
     const bool eagerRegisters = m_unit == Unit::VU1 && g_vu1Eager.runActive;
+
+    // ---- block timing cache (see Vu1Blocks) ----
+    Vu1Blocks &blocks = g_vu1Blocks;
+    bool blocksOn = false;
+    if (eagerRegisters && vuCode != nullptr)
+    {
+        if (!blocks.envChecked)
+        {
+            blocks.envChecked = true;
+            const char *value = std::getenv("PS2X_VU1_BLOCKS");
+            blocks.envEnabled = value != nullptr && value[0] == '1';
+        }
+        const bool wanted = blocks.replayOverride ? blocks.replayEnabled : blocks.envEnabled;
+        const bool tracked = memory != nullptr && vuCode == memory->getVU1Code();
+        const bool replayCode = memory == nullptr && vuCode == g_vu1ReplayCode;
+        if (wanted && (tracked || replayCode))
+        {
+            const uint64_t generation = replayCode ? g_vu1ReplayGeneration : memory->getVU1CodeGeneration();
+            (void)getDecodedInstructionPairForPc(vuCode, codeSize, memory, 0u); // the decode cache is this code's
+            if (blocks.code != vuCode || blocks.generation != generation || blocks.codeSize != codeSize ||
+                blocks.owner != this || blocks.epoch != g_vu1DecodeEpoch)
+            {
+                blocks.clear();
+                blocks.code = vuCode;
+                blocks.generation = generation;
+                blocks.codeSize = codeSize;
+                blocks.owner = this;
+                blocks.epoch = g_vu1DecodeEpoch;
+            }
+            blocksOn = true;
+        }
+    }
+    const bool blocksWereOn = blocksOn;
+    blocks.current = nullptr;
+    blocks.learning = false;
+    blocks.stale = false;
+    const auto busyByte = [this](uint64_t ready) -> uint8_t
+    {
+        return ready > m_cycle ? static_cast<uint8_t>(std::min<uint64_t>(ready - m_cycle, 255u)) : uint8_t{0};
+    };
+    // Timing part of the situation, from the (valid) ready arrays.
+    const auto timingFromArrays = [&](Vu1Blocks::Situation &s)
+    {
+        for (uint32_t reg = 0; reg < 32u; ++reg)
+            for (uint32_t lane = 0; lane < 4u; ++lane)
+                s.b[reg * 4u + lane] = busyByte(m_vfReady[reg][lane]);
+        for (uint32_t reg = 0; reg < 16u; ++reg)
+            s.b[128u + reg] = busyByte(m_viReady[reg]);
+        for (uint32_t lane = 0; lane < 4u; ++lane)
+            s.b[144u + lane] = busyByte(m_accReady[lane]);
+    };
+    // The full situation "now": timing from the arrays, or from the last played step when the arrays are stale.
+    const auto currentSituation = [&]() -> Vu1Blocks::Situation
+    {
+        Vu1Blocks::Situation s{};
+        if (blocks.stale)
+        {
+            const Vu1Blocks::Situation &from = blocks.source->after[blocks.sourceIndex];
+            const uint64_t waited = m_cycle - blocks.sourceCycle;
+            for (uint32_t i = 0; i < 148u; ++i)
+                s.b[i] = from.b[i] > waited ? static_cast<uint8_t>(from.b[i] - waited) : uint8_t{0};
+        }
+        else
+            timingFromArrays(s);
+        s.b[148] = m_fdiv.valid ? static_cast<uint8_t>(1u + busyByte(m_fdiv.readyCycle) % 255u) : uint8_t{0};
+        s.b[149] = m_efu[0].valid ? static_cast<uint8_t>(1u + busyByte(m_efu[0].readyCycle) % 255u) : uint8_t{0};
+        s.b[150] = m_efu[1].valid ? static_cast<uint8_t>(1u + busyByte(m_efu[1].readyCycle) % 255u) : uint8_t{0};
+        s.b[151] = busyByte(m_efuResourceReady);
+        s.b[152] = m_state.branchPending ? static_cast<uint8_t>(1u + (m_state.branchDelay & 0x7Fu)) : uint8_t{0};
+        const uint32_t pc = m_state.pc;
+        std::memcpy(s.b + 156, &pc, sizeof(pc));
+        return s;
+    };
+    // Rebuilds the ready arrays from the last played step (before the reference loop takes over).
+    const auto materializeTiming = [&]()
+    {
+        if (!blocks.stale)
+            return;
+        const Vu1Blocks::Situation &from = blocks.source->after[blocks.sourceIndex];
+        const uint64_t base = blocks.sourceCycle;
+        for (uint32_t reg = 0; reg < 32u; ++reg)
+            for (uint32_t lane = 0; lane < 4u; ++lane)
+                m_vfReady[reg][lane] = base + from.b[reg * 4u + lane];
+        for (uint32_t reg = 0; reg < 16u; ++reg)
+            m_viReady[reg] = base + from.b[128u + reg];
+        for (uint32_t lane = 0; lane < 4u; ++lane)
+            m_accReady[lane] = base + from.b[144u + lane];
+        if (PipelineCommitHint *hint = pipelineCommitHint(this))
+            hint->vfReadyRows = 0xFFFFFFFFu;
+        blocks.stale = false;
+    };
+
     while (m_cycle < budgetEnd && !m_stopRequested)
     {
         commitReadyPipelines();
@@ -2776,26 +3040,181 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                 std::cerr << std::dec << std::endl;
             }
         }
-        const DecodedInstructionPair decoded = getDecodedInstructionPairForPc(vuCode, codeSize, memory, m_state.pc);
-        if (decoded.upperUsage.reserved || decoded.lowerUsage.reserved)
+        if (g_vu1BlockStats.enabled && m_unit == Unit::VU1)
         {
-            reportReservedInstruction(decoded.upperUsage.reserved, decoded.upperUsage.reserved ? decoded.upper : decoded.lower);
-            break;
-        }
-
-        uint64_t readyCycle = calculatePairReadyCycle(decoded);
-        while (readyCycle > m_cycle)
-        {
-            if (readyCycle >= budgetEnd)
+            Vu1BlockStats &stats = g_vu1BlockStats;
+            ++stats.pairs;
+            if (m_state.pc != stats.lastPc + 8u)
             {
-                advanceTo(budgetEnd);
+                uint64_t h = 1469598103934665603ull;
+                const auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+                const auto busy = [&](uint64_t ready) { return ready > m_cycle ? ready - m_cycle : 0ull; };
+                for (const auto &lanes : m_vfReady)
+                    mix(busy(lanes[0]) | (busy(lanes[1]) << 8) | (busy(lanes[2]) << 16) | (busy(lanes[3]) << 24));
+                for (uint64_t ready : m_viReady)
+                    mix(busy(ready));
+                mix(busy(m_accReady[0]) | (busy(m_accReady[1]) << 8) | (busy(m_accReady[2]) << 16) | (busy(m_accReady[3]) << 24));
+                mix(m_fdiv.valid ? 1ull + busy(m_fdiv.readyCycle) : 0ull);
+                for (const ScalarPipelineEntry &entry : m_efu)
+                    mix(entry.valid ? 1ull + busy(entry.readyCycle) : 0ull);
+                mix(busy(m_efuResourceReady));
+                mix(m_xgkick.active ? 1ull : 0ull);
+                mix(m_state.branchPending ? 1ull + m_state.branchDelay : 0ull);
+                ++stats.entries;
+                ++stats.bySituation[h ^ (static_cast<uint64_t>(m_state.pc) << 48)];
+                ++stats.byPc[m_state.pc];
+            }
+            stats.lastPc = m_state.pc;
+        }
+        DecodedInstructionPair slowDecoded;
+        const DecodedInstructionPair *pairPointer = nullptr;
+        bool playedStep = false;
+        if (blocksOn)
+        {
+            bool budgetHit = false;
+            for (;;)
+            {
+                Vu1Blocks::Record *record = blocks.current;
+                if (record != nullptr && !blocks.learning && blocks.position < record->steps.size() &&
+                    record->steps[blocks.position].pc == m_state.pc)
+                {
+                    // Play the next recorded step.
+                    const Vu1Blocks::Step &step = record->steps[blocks.position];
+                    if (m_cycle + step.stall + 2u >= budgetEnd)
+                    {
+                        // Too close to the cycle budget: the reference loop finishes this run.
+                        materializeTiming();
+                        blocks.current = nullptr;
+                        blocksOn = false;
+                        break;
+                    }
+                    if (step.stall != 0u)
+                        advanceTo(m_cycle + step.stall);
+                    pairPointer = static_cast<const DecodedInstructionPair *>(step.decoded);
+                    playedStep = true;
+                    ++blocks.position;
+                    ++blocks.playedPairs;
+                    break;
+                }
+
+                if ((m_state.pc & 7u) != 0u || m_state.pc / 8u >= kMaxDecodedPairs)
+                {
+                    materializeTiming();
+                    if (blocks.learning && blocks.current != nullptr)
+                    {
+                        blocks.current->steps.clear();
+                        blocks.current->after.clear();
+                    }
+                    blocks.current = nullptr;
+                    blocks.learning = false;
+                    blocksOn = false;
+                    break;
+                }
+                slowDecoded = getDecodedInstructionPairForPc(vuCode, codeSize, memory, m_state.pc);
+                const bool kick = !slowDecoded.iBit && slowDecoded.lowerUsage.pipeline == PipelineXgkick;
+                if (record != nullptr && blocks.learning)
+                {
+                    if (record->steps.empty() ||
+                        (record->steps.size() < Vu1Blocks::kMaxSteps && m_state.pc == blocks.lastPc + 8u && !kick))
+                    {
+                        pairPointer = &slowDecoded; // keep recording
+                        break;
+                    }
+                    record->complete = true;
+                    blocks.learning = false;
+                }
+                blocks.current = nullptr;
+
+                // A block boundary. XGKICK first waits for the previous transfer (data dependent).
+                if (kick)
+                {
+                    while (m_xgkick.active && m_cycle < budgetEnd)
+                        advanceOneCycle();
+                    if (m_cycle >= budgetEnd)
+                    {
+                        budgetHit = true;
+                        break;
+                    }
+                }
+                Vu1Blocks::Record *next = nullptr;
+                const bool noExtraWait = blocks.stale && m_cycle == blocks.sourceCycle;
+                if (noExtraWait)
+                {
+                    for (const Vu1Blocks::Link &link : blocks.source->links)
+                        if (link.index == blocks.sourceIndex && link.pc == m_state.pc)
+                        {
+                            next = link.to;
+                            ++blocks.linkHits;
+                            break;
+                        }
+                }
+                Vu1Blocks::Situation situation{};
+                bool haveSituation = false;
+                if (next == nullptr)
+                {
+                    situation = currentSituation();
+                    haveSituation = true;
+                    next = blocks.find(situation);
+                    if (next != nullptr && next->complete && noExtraWait)
+                        blocks.source->links.push_back({blocks.sourceIndex, m_state.pc, next});
+                }
+                if (next != nullptr && next->complete)
+                {
+                    blocks.current = next;
+                    blocks.position = 0u;
+                    continue; // plays its first step
+                }
+                // Not known yet: the reference loop runs the block and records it.
+                if (!haveSituation)
+                    situation = currentSituation();
+                materializeTiming();
+                if (next == nullptr)
+                    next = blocks.create(situation);
+                next->steps.clear();
+                next->after.clear();
+                next->links.clear();
+                next->complete = false;
+                blocks.current = next;
+                blocks.position = 0u;
+                blocks.learning = true;
+                pairPointer = &slowDecoded;
                 break;
             }
-            advanceTo(readyCycle);
-            readyCycle = calculatePairReadyCycle(decoded);
+            if (budgetHit)
+                break;
         }
-        if (m_cycle >= budgetEnd)
-            break;
+        if (pairPointer == nullptr)
+        {
+            slowDecoded = getDecodedInstructionPairForPc(vuCode, codeSize, memory, m_state.pc);
+            pairPointer = &slowDecoded;
+        }
+        const DecodedInstructionPair &decoded = *pairPointer;
+        const uint32_t pairPc = m_state.pc;
+        uint32_t recordedStall = 0u;
+        if (!playedStep)
+        {
+            if (decoded.upperUsage.reserved || decoded.lowerUsage.reserved)
+            {
+                reportReservedInstruction(decoded.upperUsage.reserved, decoded.upperUsage.reserved ? decoded.upper : decoded.lower);
+                break;
+            }
+
+            const uint64_t stallBegin = m_cycle;
+            uint64_t readyCycle = calculatePairReadyCycle(decoded);
+            while (readyCycle > m_cycle)
+            {
+                if (readyCycle >= budgetEnd)
+                {
+                    advanceTo(budgetEnd);
+                    break;
+                }
+                advanceTo(readyCycle);
+                readyCycle = calculatePairReadyCycle(decoded);
+            }
+            if (m_cycle >= budgetEnd)
+                break;
+            recordedStall = static_cast<uint32_t>(m_cycle - stallBegin);
+        }
 
         // Opt-in diagnostic: PS2X_VU1_EXEC_TRACE=<startSeconds>:<triggerPcHex>:<maxLines> writes the
         // state each instruction sees (vu1_exec_trace.txt) from the first time VU1 reaches the trigger
@@ -3010,7 +3429,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             queueViWrite(writtenVi, newVi, latency);
         }
 
-        markPairWrites(decoded);
+        if (!playedStep)
+            markPairWrites(decoded);
         if (writtenVi != 0u && decoded.lowerUsage.delaysNextBranchRead)
             recordViWriteForBranch(writtenVi, oldVi);
 
@@ -3067,8 +3487,45 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         }
 
         advanceOneCycle();
+        if (blocksOn)
+        {
+            if (playedStep)
+            {
+                blocks.stale = true;
+                blocks.source = blocks.current;
+                blocks.sourceIndex = blocks.position - 1u;
+                blocks.sourceCycle = m_cycle;
+            }
+            else if (blocks.learning && blocks.current != nullptr)
+            {
+                Vu1Blocks::Situation after{};
+                timingFromArrays(after);
+                blocks.current->steps.push_back({pairPc, recordedStall, &m_decodedCodeCache[pairPc / 8u]});
+                blocks.current->after.push_back(after);
+                blocks.lastPc = pairPc;
+                ++blocks.learnedPairs;
+            }
+        }
         if (programEnded)
             break;
+    }
+
+    if (blocksWereOn)
+    {
+        // A record that was being made is kept only if the program ended on it; the ready arrays are made valid.
+        if (blocks.learning && blocks.current != nullptr)
+        {
+            if (programEnded && blocksOn && !blocks.current->steps.empty())
+                blocks.current->complete = true;
+            else
+            {
+                blocks.current->steps.clear();
+                blocks.current->after.clear();
+            }
+        }
+        materializeTiming();
+        blocks.current = nullptr;
+        blocks.learning = false;
     }
 
     if (programEnded)
@@ -3160,7 +3617,9 @@ Vu1ReplayResult vu1ReplayCapture(const char *path, GS &gs, unsigned mode)
         g_vu1KickTap.enabled = true;
         g_vu1KickTap.suppressGs = true;
         g_vu1Eager.replayOverride = true;
-        g_vu1Eager.replayEnabled = mode == 1u && programAllowsEager[codeHash];
+        g_vu1Eager.replayEnabled = (mode == 1u || mode == 2u) && programAllowsEager[codeHash];
+        g_vu1Blocks.replayOverride = true;
+        g_vu1Blocks.replayEnabled = mode == 2u && g_vu1Eager.replayEnabled;
         if (g_vu1Eager.replayEnabled)
             ++result.eagerRuns;
         const auto executeBegin = std::chrono::steady_clock::now();
@@ -3170,6 +3629,7 @@ Vu1ReplayResult vu1ReplayCapture(const char *path, GS &gs, unsigned mode)
         const Vu1KickTap tap = g_vu1KickTap;
         g_vu1KickTap = Vu1KickTap{};
         g_vu1Eager.replayOverride = false;
+        g_vu1Blocks.replayOverride = false;
         g_vu1Eager.runActive = false;
         g_vu1Eager.pendingUntil = 0u;
         g_vu1LazyFlags.clear();
@@ -3203,5 +3663,7 @@ Vu1ReplayResult vu1ReplayCapture(const char *path, GS &gs, unsigned mode)
     result.programs = programs.size();
     g_vu1ReplayCode = nullptr;
     std::fclose(file);
+    g_vu1BlockStats.report();
+    g_vu1Blocks.report();
     return result;
 }

@@ -31,6 +31,31 @@ behaves:
 
 ### 2026-11-30
 
+- **VU1 block timing cache** (opt-in, `PS2X_VU1_BLOCKS=1` together with `PS2X_VU1_EAGER=1`).
+  `ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp`, struct `Vu1Blocks`. When an instruction pair has to wait depends
+  only on which registers and units are still busy, never on values. So for a straight run of pairs entered
+  in a given timing situation, the wait before each pair is a constant. The first time a block is entered in
+  a situation the reference loop runs it and records the waits; afterwards it is played with those waits and
+  the per-pair ready-cycle bookkeeping is skipped. The instructions, the per-cycle commits and XGKICK run as
+  before. Blocks end at taken branches, before XGKICK (its wait depends on data and is done dynamically), at
+  the end of the program and after 64 pairs. The cache is bound to the interpreter and its decode cache.
+  Measured first: across three recordings, 71 / 11 / 67 block starts are entered in 85 / 11 / 79 distinct
+  timing situations over 150,000-250,000 entries each (`PS2X_VU1_BLOCKSTATS=1` prints this).
+  Evidence (the recordings are game-derived and not in this repository): replay mode 2 of my three captures
+  (18,000 runs, boot, hub, first stage) gives identical registers, cycle counts, data memory and GS output;
+  23.8 to 26.8 M VU cycles per second against 17 to 20 M for the eager path alone and 12.5 to 16.2 M for the
+  reference path. In my game build one scripted run (boot, hub, Warp Pad, first stage) had no errors and
+  correct frames; speed against the eager-only build, one run each: menus 18.5 -> 21.8 %, first stage
+  14.9 -> 18.1 % of PS2 speed.
+  Test: suite PS2VU1 run with `PS2X_VU1_EAGER=1 PS2X_VU1_BLOCKS=1` gives the same results as with
+  `PS2X_VU1_EAGER=1` alone. Before I bound the cache to the interpreter it failed 3 more cases (a new
+  PS2Memory can reuse an old one's address and code generation, so records were reused for another
+  program); that cannot happen in the game, which has one of each, but it was a real hole.
+- **Correction about the eager path (2026-11-29).** I described it as exact. It is exact for completed
+  programs, which is what the replays check. Suite PS2VU1 with `PS2X_VU1_EAGER=1` fails 6 cases, all of which
+  stop a program after 1 to 3 cycles and check that a result is not yet visible: eager writes VF / ACC at
+  issue. In the game each VU1 run gets a budget of 65,536 cycles and the recorded programs finish in about
+  450 to 4,000, so a run should not be cut off; that is not proven for every scene. It stays opt-in.
 - **Three stale tests corrected.** I had not re-run every suite after the handler-stack move (2026-11-29) and
   the IPU model (2026-11-30), and both had been pushed with a test each still asserting the old behaviour:
   suite PS2GS "sceGsSyncVCallback runs as a scheduler invocation on its callback stack" expected the handler
