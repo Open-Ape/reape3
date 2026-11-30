@@ -3050,9 +3050,152 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     // The cycle whose commits are already done. advanceOneCycle() commits everything due at the new cycle and
     // nothing is queued between it and the next loop pass, so the commit at the top of the loop is only needed
     // on entry (results still in flight from an earlier run or resume).
+    // Fast path for a step played from the block timing cache (see Vu1Blocks). It is the generic loop body below,
+    // specialised to what holds for a played step: eager registers, a complete record whose next step is at this
+    // pc, commits for this cycle already done, no diagnostic switched on. Anything else takes the generic path.
+    static const bool s_fastPathDiagnostics = std::getenv("PS2X_VU1_PC_LOG") != nullptr ||
+                                              std::getenv("PS2X_VU1_EXEC_TRACE") != nullptr;
+    const bool fastPathAllowed = blocksOn && eagerRegisters && !s_fastPathDiagnostics && !g_vu1BlockStats.enabled;
     uint64_t committedCycle = ~0ull;
     while (m_cycle < budgetEnd && !m_stopRequested)
     {
+        if (fastPathAllowed && blocksOn && m_cycle == committedCycle && blocks.current != nullptr && !blocks.learning)
+        {
+            Vu1Blocks::Record *const record = blocks.current;
+            if (blocks.position < record->steps.size())
+            {
+                const Vu1Blocks::Step &step = record->steps[blocks.position];
+                if (step.pc == m_state.pc && m_cycle + step.stall + 2u < budgetEnd)
+                {
+                    ++blocks.position;
+                    ++blocks.playedPairs;
+                    if (step.stall != 0u)
+                        advanceTo(m_cycle + step.stall);
+                    const DecodedInstructionPair &fastPair = *static_cast<const DecodedInstructionPair *>(step.decoded);
+
+                    uint8_t fastVi = 0u;
+                    int32_t fastOldVi = 0;
+                    if (const uint32_t viWriteBits = static_cast<uint32_t>(fastPair.lowerUsage.viWrite) & 0xFFFEu; viWriteBits != 0u)
+                    {
+                        fastVi = static_cast<uint8_t>(lowestSetBit(viWriteBits));
+                        fastOldVi = m_state.vi[fastVi];
+                    }
+                    const VfAccess fastUpperWrite = fastPair.upperUsage.vfWrite;
+                    const VfAccess fastLowerWrite = fastPair.lowerUsage.vfWrite;
+                    const bool fastHasUpper = fastUpperWrite.reg != 0u;
+                    const bool fastHasLower = fastLowerWrite.reg != 0u && fastPair.suppressedLowerVf != fastLowerWrite.reg;
+                    const bool fastHasDistinctLower = fastHasLower && (!fastHasUpper || fastLowerWrite.reg != fastUpperWrite.reg);
+
+                    if (!fastPair.iBit && g_vu1LazyFlags.count != 0u)
+                    {
+                        const uint32_t lowerOp = fastPair.lower >> 25;
+                        if (lowerOp >= 0x10u && lowerOp <= 0x1Cu)
+                            g_vu1LazyFlags.applyDue(m_state, m_cycle);
+                    }
+                    if (fastPair.iBit)
+                    {
+                        execUpper(fastPair.upper);
+                        float immediate = 0.0f;
+                        std::memcpy(&immediate, &fastPair.lower, sizeof(immediate));
+                        m_state.i = vuNormalizeOperand(immediate);
+                    }
+                    else if (fastPair.upperVfShadowReg != 0u)
+                    {
+                        float oldVf[4];
+                        float upperVf[4];
+                        std::memcpy(oldVf, m_state.vf[fastPair.upperVfShadowReg], sizeof(oldVf));
+                        execUpper(fastPair.upper);
+                        std::memcpy(upperVf, m_state.vf[fastPair.upperVfShadowReg], sizeof(upperVf));
+                        std::memcpy(m_state.vf[fastPair.upperVfShadowReg], oldVf, sizeof(oldVf));
+                        execLower(fastPair.lower, vuData, dataSize, gs, memory, fastPair.upper);
+                        std::memcpy(m_state.vf[fastPair.upperVfShadowReg], upperVf, sizeof(upperVf));
+                    }
+                    else
+                    {
+                        execUpper(fastPair.upper);
+                        execLower(fastPair.lower, vuData, dataSize, gs, memory, fastPair.upper);
+                    }
+                    m_viBranchBackupValid = false;
+                    {
+                        uint64_t until = g_vu1Eager.pendingUntil;
+                        if (fastHasUpper && fastUpperWrite.lanes != 0u)
+                            until = std::max(until, m_cycle + (fastPair.upperUsage.vfLatency != 0u ? fastPair.upperUsage.vfLatency
+                                                                                                    : fastPair.upperUsage.latency));
+                        if (fastHasDistinctLower && fastLowerWrite.lanes != 0u)
+                            until = std::max(until, m_cycle + (fastPair.lowerUsage.vfLatency != 0u ? fastPair.lowerUsage.vfLatency
+                                                                                                    : fastPair.lowerUsage.latency));
+                        if (fastPair.upperUsage.accWrite != 0u)
+                            until = std::max(until, m_cycle + kAccForwardLatency);
+                        g_vu1Eager.pendingUntil = until;
+                    }
+                    if (fastVi != 0u)
+                    {
+                        const int32_t newVi = m_state.vi[fastVi];
+                        m_state.vi[fastVi] = fastOldVi;
+                        queueViWrite(fastVi, newVi,
+                                     fastPair.lowerUsage.viLatency != 0u ? fastPair.lowerUsage.viLatency : fastPair.lowerUsage.latency);
+                        if (fastPair.lowerUsage.delaysNextBranchRead)
+                            recordViWriteForBranch(fastVi, fastOldVi);
+                    }
+                    m_state.vf[0][0] = 0.0f;
+                    m_state.vf[0][1] = 0.0f;
+                    m_state.vf[0][2] = 0.0f;
+                    m_state.vf[0][3] = 1.0f;
+                    m_state.vi[0] = 0;
+
+                    uint32_t nextPc = m_state.pc + 8u;
+                    if (nextPc >= codeSize)
+                        nextPc = 0u;
+                    m_state.pc = nextPc;
+                    if (m_state.branchPending)
+                    {
+                        if (m_state.branchDelay == 0u)
+                        {
+                            m_state.pc = m_state.branchTarget & microAddressMask();
+                            m_state.branchPending = false;
+                        }
+                        else
+                            --m_state.branchDelay;
+                    }
+                    const bool dHalt = fastPair.dBit && m_state.dBitEnabled;
+                    const bool tHalt = fastPair.tBit && m_state.tBitEnabled;
+                    const bool haltBit = dHalt || tHalt;
+                    const bool haltBranch = haltBit && fastPair.lowerUsage.pipeline == PipelineBranch;
+                    if (m_state.haltAfterDelaySlot)
+                    {
+                        m_state.stoppedByD = m_pendingHaltD;
+                        m_state.stoppedByT = m_pendingHaltT;
+                        programEnded = true;
+                    }
+                    else if (m_state.ebit)
+                        programEnded = true;
+                    else if (haltBit && !haltBranch)
+                    {
+                        m_state.stoppedByD = dHalt;
+                        m_state.stoppedByT = tHalt;
+                        programEnded = true;
+                    }
+                    else if (fastPair.eBit)
+                        m_state.ebit = true;
+                    else if (haltBranch)
+                    {
+                        m_state.haltAfterDelaySlot = true;
+                        m_pendingHaltD = dHalt;
+                        m_pendingHaltT = tHalt;
+                    }
+
+                    advanceOneCycle();
+                    committedCycle = m_cycle;
+                    blocks.stale = true;
+                    blocks.source = record;
+                    blocks.sourceIndex = blocks.position - 1u;
+                    blocks.sourceCycle = m_cycle;
+                    if (programEnded)
+                        break;
+                    continue;
+                }
+            }
+        }
         if (m_cycle != committedCycle)
             commitReadyPipelines();
         if (m_state.pc + 8u > codeSize)
