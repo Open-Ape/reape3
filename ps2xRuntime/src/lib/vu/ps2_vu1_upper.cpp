@@ -50,6 +50,13 @@ namespace
 void VU1Interpreter::execUpper(uint32_t instr)
 {
     m_currentUpperInstruction = instr;
+    // NOP (special opcodes 0x2F / 0x30) touches nothing else; return before normalising twelve operands for it.
+    if ((instr & 0x3Cu) == 0x3Cu)
+    {
+        const uint32_t special = (instr & 0x3u) | ((instr >> 4) & 0x7Cu);
+        if (special == 0x2Fu || special == 0x30u)
+            return;
+    }
     uint8_t dest = DEST(instr);
     uint8_t ft = FT(instr);
     uint8_t fs = FS(instr);
