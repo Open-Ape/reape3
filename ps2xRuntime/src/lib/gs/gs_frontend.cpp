@@ -1705,6 +1705,43 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
         t.csm = static_cast<uint8_t>((value >> 55) & 0x1);
         t.csa = static_cast<uint8_t>((value >> 56) & 0x1F);
         t.cld = static_cast<uint8_t>((value >> 61) & 0x7);
+        // TEX1.MTBA: a TEX0 write (not TEX2) makes the GS compute the base addresses of mipmap levels 1-3 itself
+        // and overwrite MIPTBP1. Rule as PCSX2 implements it (not checked against a console): only the texture
+        // width counts (TBW and TH are ignored), the width must be 32..1024 texels (..512 for 32-bit formats),
+        // depth formats are excluded, and consecutive levels are at least one block apart.
+        // PS2X_GS_MTBA=0 switches this off (the behaviour before 2026-11-30).
+        {
+            static const bool mtbaEnabled = []
+            {
+                const char *e = std::getenv("PS2X_GS_MTBA");
+                return !(e && e[0] == '0');
+            }();
+            uint32_t bitsPerPixel = 32u;
+            switch (t.psm)
+            {
+            case 0x02: case 0x0A: bitsPerPixel = 16u; break; // CT16, CT16S
+            case 0x13: bitsPerPixel = 8u; break;             // T8
+            case 0x14: bitsPerPixel = 4u; break;             // T4
+            default: break;                                  // CT32, CT24, T8H, T4HL, T4HH
+            }
+            const uint32_t maxTw = bitsPerPixel < 32u ? 10u : 9u;
+            if (mtbaEnabled && ((m_ctx[ci].tex1 >> 9) & 1u) != 0u && t.tw >= 5u && t.tw <= maxTw && (t.psm & 0x30u) != 0x30u)
+            {
+                const uint32_t width = 1u << t.tw;
+                uint32_t bufferWidth = std::max<uint32_t>(1u, width >> 6);
+                uint32_t blocks = (width * width * (bitsPerPixel >> 2)) >> 9;
+                uint64_t table = 0u;
+                uint32_t base = t.tbp0;
+                for (int level = 0; level < 3; ++level)
+                {
+                    base += blocks;
+                    bufferWidth = std::max<uint32_t>(bufferWidth >> 1, 1u);
+                    blocks = std::max<uint32_t>(blocks >> 2, 1u);
+                    table |= (static_cast<uint64_t>(base & 0x3FFFu) | (static_cast<uint64_t>(bufferWidth & 0x3Fu) << 14)) << (20 * level);
+                }
+                m_ctx[ci].miptbp1 = table;
+            }
+        }
         m_backend->LoadClut(t, m_texclut);
         break;
     }

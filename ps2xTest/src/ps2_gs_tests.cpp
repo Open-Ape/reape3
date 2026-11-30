@@ -3143,6 +3143,90 @@ void register_ps2_gs_tests()
                      "TW/TH values above 10 should address a 1024-pixel texture instead of growing beyond GS limits");
         });
 
+        tc.Run("TEX0 write with TEX1.MTBA generates the mipmap base addresses", [](TestCase &t)
+        {
+            // Records the draw state the front end hands to a renderer.
+            struct RecordingBackend final : GSRasterBackend
+            {
+                std::vector<GSPrimitiveBatch> *batches = nullptr;
+                void Initialize(uint8_t *, uint32_t) override {}
+                void Reset() override {}
+                void Submit(const GSPrimitiveBatch &batch) override { batches->push_back(batch); }
+                void LoadClut(const GSTex0Reg &, const GSTexClutReg &) override {}
+                void BeginTransfer(const GSTransferCommand &) override {}
+                void UploadImage(const uint8_t *, uint32_t) override {}
+                void Flush() override {}
+                void TextureFlush() override {}
+                void Sync(GSSyncReason) override {}
+                PresentationFrame Present(const GSPresentationRequest &) override { return {}; }
+                bool ClearFramebuffer(const GSContext &, uint32_t) override { return false; }
+                uint32_t ConsumeLocalToHostBytes(uint8_t *, uint32_t) override { return 0u; }
+                uint32_t ReadVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) const override { return 0u; }
+                void WriteVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override {}
+                void SnapshotVram(std::vector<uint8_t> &) const override {}
+                GSTransferSnapshot GetTransferSnapshot() const override { return {}; }
+            };
+
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
+            std::vector<GSPrimitiveBatch> batches;
+            auto backend = std::make_unique<RecordingBackend>();
+            backend->batches = &batches;
+            gs.setRasterBackend(std::move(backend));
+
+            const auto tex0 = [](uint32_t tbp, uint32_t tbw, uint32_t psm, uint32_t tw, uint32_t th)
+            {
+                return static_cast<uint64_t>(tbp) | (static_cast<uint64_t>(tbw) << 14) |
+                       (static_cast<uint64_t>(psm) << 20) | (static_cast<uint64_t>(tw) << 26) |
+                       (static_cast<uint64_t>(th) << 30);
+            };
+            const auto table = [](uint32_t p1, uint32_t w1, uint32_t p2, uint32_t w2, uint32_t p3, uint32_t w3)
+            {
+                return static_cast<uint64_t>(p1) | (static_cast<uint64_t>(w1) << 14) |
+                       (static_cast<uint64_t>(p2) << 20) | (static_cast<uint64_t>(w2) << 34) |
+                       (static_cast<uint64_t>(p3) << 40) | (static_cast<uint64_t>(w3) << 54);
+            };
+            const auto drawPoint = [&]()
+            {
+                gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_POINT) | (1ull << 4)); // TME
+                gs.writeRegister(GS_REG_RGBAQ, 0x3F80000000000000ull);
+                gs.writeRegister(GS_REG_XYZ2, 0ull);
+                return batches.empty() ? ~0ull : batches.back().state.context.miptbp1;
+            };
+            constexpr uint64_t kStale = 0x0123456789ull;
+            constexpr uint64_t kMtba = 1ull << 9;
+
+            // Without MTBA the register keeps what the game wrote.
+            gs.writeRegister(GS_REG_MIPTBP1_1, kStale);
+            gs.writeRegister(GS_REG_TEX1_1, 0ull);
+            gs.writeRegister(GS_REG_TEX0_1, tex0(0x3520u, 4u, GS_PSM_T8, 8u, 8u));
+            t.Equals(drawPoint(), kStale, "without MTBA a TEX0 write must leave MIPTBP1 alone");
+
+            // 256-wide 8-bit texture: level 0 is 256 blocks; the levels follow at +256, +64, +16.
+            gs.writeRegister(GS_REG_TEX1_1, kMtba);
+            t.Equals(drawPoint(), kStale, "writing TEX1 alone must not generate the table");
+            gs.writeRegister(GS_REG_TEX0_1, tex0(0x3520u, 4u, GS_PSM_T8, 8u, 8u));
+            t.Equals(drawPoint(), table(0x3620u, 2u, 0x3660u, 1u, 0x3670u, 1u),
+                     "256-wide 8-bit texture: levels at +256, +64, +16 blocks, buffer widths 2, 1, 1");
+
+            // Only the width counts: a 64 x 128 8-bit texture is sized as 64 x 64 (16 blocks), widths stay 1.
+            gs.writeRegister(GS_REG_TEX0_1, tex0(0x31C0u, 2u, GS_PSM_T8, 6u, 7u));
+            t.Equals(drawPoint(), table(0x31D0u, 1u, 0x31D4u, 1u, 0x31D5u, 1u),
+                     "64-wide 8-bit texture: levels at +16, +4, +1 blocks; TBW and TH are ignored");
+
+            // Narrower than 32 texels: no generation.
+            gs.writeRegister(GS_REG_MIPTBP1_1, kStale);
+            gs.writeRegister(GS_REG_TEX0_1, tex0(0x2000u, 1u, GS_PSM_T8, 4u, 4u));
+            t.Equals(drawPoint(), kStale, "textures narrower than 32 texels must not trigger MTBA");
+
+            // TEX2 does not trigger it either.
+            gs.writeRegister(GS_REG_TEX2_1, static_cast<uint64_t>(GS_PSM_T8) << 20);
+            t.Equals(drawPoint(), kStale, "a TEX2 write must not trigger MTBA");
+
+            gs.setRasterBackend(nullptr);
+        });
+
         tc.Run("GS backend replacement preserves canonical local memory", [](TestCase &t)
         {
             std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);

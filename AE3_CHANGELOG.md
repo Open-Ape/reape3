@@ -31,6 +31,26 @@ behaves:
 
 ### 2026-11-30
 
+- **Automatic mipmap addresses (TEX1.MTBA)** (fixes missing / miscoloured windmill spokes and sails in the
+  first stage with the GPU renderer). `ps2xRuntime/src/lib/gs/gs_frontend.cpp`: with MTBA set, a TEX0 write
+  makes the GS compute the base addresses of mipmap levels 1 to 3 itself. The front end never did, so
+  MIPTBP1 stayed stale. The CPU renderer has no mipmapping and always samples level 0, so it looked right;
+  the GPU renderer (parallel-gs) samples the smaller levels for distant objects and read them from the
+  stale addresses. `gs_gpu_backend.cpp` now sends TEX1 before TEX0 and re-sends MIPTBP1 after every TEX0
+  write, because parallel-gs regenerates its own table on that write.
+  The rule is the one PCSX2 implements (taken from a description of its source, no code copied): only the
+  texture width counts, widths 32 to 1024 texels (512 for 32-bit formats), not depth formats, not on TEX2.
+  It is not checked against a console. `PS2X_GS_MTBA=0` switches it off.
+  Test: suite PS2GS, "TEX0 write with TEX1.MTBA generates the mipmap base addresses"; it passes, and
+  fails with `PS2X_GS_MTBA=0`.
+  How it was found: the user saw the windmills wrong. Running both renderers side by side on the same
+  commands and texture memory showed a draw-side fault in the GPU path. I first suspected palettes; an
+  audit and an experiment switch ruled that out. Printing the draw state of everything in the windmill's
+  screen area showed mipmapped textures with MTBA set.
+  Checked in my game build: brown spokes and white sails in four frames over 50 seconds, the same as the
+  CPU renderer; the user confirmed it looks fine. Other distant objects and other stages were not checked.
+  Diagnostics added on the way (GPU renderer, all opt-in): `PS2X_GS_GPU_VERIFY_DUMP_EVERY` /
+  `PS2X_GS_GPU_VERIFY_DUMP_DIR`, `PS2X_GS_GPU_CLUT_AUDIT`, `PS2X_GS_GPU_CLUT_INDEXED_ONLY`, `PS2X_GS_GPU_BOX`.
 - **Image Processing Unit (IPU) model** (fixes a white screen after choosing a stage at the Warp Pad).
   `ps2xRuntime/include/runtime/ps2_ipu.h` (new), glue in `ps2xRuntime/src/lib/ps2_memory.cpp`, interrupt
   delivery in `ps2_runtime.cpp`. The runtime used to store the IPU's registers and do nothing else. Ape
