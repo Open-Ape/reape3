@@ -31,6 +31,15 @@ behaves:
 
 ### 2026-11-30
 
+- **VU1 eager path: stores in their own list, idle cycles skipped at program end** (`ps2_vu1_core.cpp`, with
+  `PS2X_VU1_EAGER=1`). Stores now wait in a small list of their own and become visible at the same cycle
+  boundary as before (issue + 1, before PATH1 reads its next quadword), without the general store pipeline's slot
+  search and commit bookkeeping. When a program ends with nothing queued and no PATH1 transfer running, only the
+  latency of eagerly applied writes and lazy flag entries is left; those cycles have no per-cycle work, so the
+  flush moves the clock straight to the last of them instead of stepping each one (same final cycle count).
+  Evidence: the three VU1 captures replay with 0 mismatches in all three modes; with the block cache (mode 2)
+  37.1 / 33.5 / 38.7 -> 39.1 / 33.9 / 40.3 M VU cycles/s. One scripted game run (boot, hub, Warp Pad, first stage,
+  threaded settings): 6,144 deferred jobs, 0 mismatches, no errors, about 0.5-1.5 points faster.
 - **VIF1 / VU1 work on a worker thread, with the guest's view unchanged** (opt-in: `PS2X_VIF1_DEFER=1`, and
   `PS2X_VIF1_THREAD=1` for the thread). New `ps2xRuntime/src/lib/ps2_vif1_deferred.h`; implementation in
   `ps2_vif1_interpreter.cpp`; hooks in `ps2_memory.cpp`, `ps2_runtime.cpp`, `Kernel/Stubs/GS.cpp`,

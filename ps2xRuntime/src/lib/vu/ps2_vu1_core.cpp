@@ -547,6 +547,24 @@ namespace
     };
     Vu1LazyFlags g_vu1LazyFlags;
 
+    // Eager path: VU1 stores wait in this small list instead of the store pipeline. A store becomes visible at the
+    // next cycle boundary (ready = issue + 1), before PATH1 reads its next quadword, exactly as from the pipeline;
+    // only the slot search, the commit hint and the per-kind scan are saved.
+    struct Vu1EagerStore
+    {
+        uint64_t readyCycle;
+        uint32_t address;
+        uint32_t words[4];
+        uint8_t laneMask;
+    };
+    struct Vu1EagerStores
+    {
+        static constexpr uint32_t kCapacity = 8u;
+        Vu1EagerStore entries[kCapacity];
+        uint32_t count = 0u;
+    };
+    Vu1EagerStores g_vu1EagerStores;
+
     bool vu1ProgramAllowsEager(const uint8_t *code, uint32_t codeSize)
     {
         for (uint32_t pc = 0; pc + 8u <= codeSize; pc += 8u)
@@ -827,6 +845,8 @@ void VU1Interpreter::resetScheduler()
     }
     m_fdiv = {};
     m_efu = {};
+    if (m_unit == Unit::VU1)
+        g_vu1EagerStores.count = 0u; // like the store pipeline, a new program start drops pending stores
     resetXgkickControl(m_xgkick);
     m_viReady = {};
     m_accReady = {};
@@ -1852,6 +1872,15 @@ void VU1Interpreter::queueStore(uint32_t address, const uint32_t words[4], uint8
             std::cerr << (m_state.vi[reg] & 0xFFFF) << (reg == 15 ? "" : ",");
         std::cerr << std::dec << std::endl;
     }
+    if (m_unit == Unit::VU1 && g_vu1Eager.runActive && g_vu1EagerStores.count < Vu1EagerStores::kCapacity)
+    {
+        Vu1EagerStore &entry = g_vu1EagerStores.entries[g_vu1EagerStores.count++];
+        entry.readyCycle = m_cycle + 1u;
+        entry.address = address;
+        std::memcpy(entry.words, words, sizeof(entry.words));
+        entry.laneMask = laneMask;
+        return;
+    }
     for (PendingStore &store : m_storePipeline)
     {
         if (!store.valid)
@@ -1948,6 +1977,32 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
 
 void VU1Interpreter::commitReadyPipelines()
 {
+    if (m_unit == Unit::VU1 && g_vu1EagerStores.count != 0u)
+    {
+        Vu1EagerStores &stores = g_vu1EagerStores;
+        uint32_t kept = 0u;
+        for (uint32_t i = 0; i < stores.count; ++i)
+        {
+            const Vu1EagerStore &store = stores.entries[i];
+            if (store.readyCycle > m_cycle)
+            {
+                stores.entries[kept++] = store;
+                continue;
+            }
+            if (m_activeVuData && store.address + 16u <= m_activeVuDataSize)
+            {
+                uint32_t oldWords[4]{};
+                std::memcpy(oldWords, m_activeVuData + store.address, sizeof(oldWords));
+                for (uint32_t component = 0; component < 4u; ++component)
+                {
+                    if ((store.laneMask & laneForComponent(component)) != 0u)
+                        oldWords[component] = store.words[component];
+                }
+                std::memcpy(m_activeVuData + store.address, oldWords, sizeof(oldWords));
+            }
+        }
+        stores.count = kept;
+    }
     PipelineCommitHint *hint = pipelineCommitHint(this);
     if (hint && m_cycle < hint->next)
         return; // nothing pending can be due before hint->next
@@ -2210,6 +2265,8 @@ bool VU1Interpreter::pipelinesPending() const
 {
     if (m_fdiv.valid || m_xgkick.active)
         return true;
+    if (m_unit == Unit::VU1 && g_vu1EagerStores.count != 0u)
+        return true;
     // An eagerly applied VF / ACC write counts as pending for as long as the queued one would have.
     if (m_unit == Unit::VU1 && (g_vu1Eager.pendingUntil > m_cycle || g_vu1LazyFlags.pendingAfter(m_cycle)))
         return true;
@@ -2240,7 +2297,7 @@ void VU1Interpreter::flushPipelines()
     // cycle's commit has nothing to do and pipelinesPending() stays true because the transfer is active, so the
     // cycles can be stepped directly: the same cycle count, the same per-cycle transfer progress, no re-scan.
     const auto onlyTransferInFlight = [this]() {
-        if (m_fdiv.valid)
+        if (m_fdiv.valid || (m_unit == Unit::VU1 && g_vu1EagerStores.count != 0u))
             return false;
         for (const ScalarPipelineEntry &entry : m_efu)
             if (entry.valid)
@@ -2273,6 +2330,22 @@ void VU1Interpreter::flushPipelines()
                 progressXgkick();
             }
             continue;
+        }
+        if (!m_xgkick.active && m_unit == Unit::VU1 && onlyTransferInFlight())
+        {
+            // Nothing queued and no transfer: what keeps the run "pending" is only an eagerly applied write or a
+            // lazy flag entry whose ready cycle has not come yet. Their cycles have no per-cycle work (commits find
+            // nothing, flags are applied at the end of run()), so the clock moves straight to the last of them.
+            uint64_t until = g_vu1Eager.pendingUntil;
+            if (g_vu1LazyFlags.count != 0u)
+                until = std::max(until, g_vu1LazyFlags.entries[(g_vu1LazyFlags.head + g_vu1LazyFlags.count - 1u) %
+                                                               Vu1LazyFlags::kCapacity].readyCycle);
+            if (until > m_cycle)
+            {
+                m_cycle = until;
+                m_state.cycles = m_cycle;
+                continue;
+            }
         }
         advanceOneCycle();
     }
