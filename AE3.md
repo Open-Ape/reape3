@@ -1,6 +1,6 @@
 # Ape Escape 3 (SCUS-97501) on PS2Recomp: my original build
 
-This document is the record of the build Open-Ape started from. The project page is [README.md](README.md).
+This document is the record of the build reape3 (Open-Ape) started from. The project page is [README.md](README.md).
 
 This repository holds my own work on a static recompilation of **Ape Escape 3** (NTSC-U, `SCUS_975.01`), built on
 [PS2Recomp](https://github.com/ran-j/PS2Recomp) by ran-j and contributors (base commit `eb8688b`).
@@ -109,12 +109,12 @@ I have not measured the build on any other machine.
 
 ## Where the work continues
 
-This build is the starting point of **Open-Ape** (see [README.md](README.md)), and the work continues in this
+This build is the starting point of **reape3** (part of Open-Ape) (see [README.md](README.md)), and the work continues in this
 repository. After finding Yuukii-i's project I built it from source and compared the two: on my PC its hub ran
 at about 60 frames per second, where mine runs at about 12% of real speed. I did not measure it beyond the hub.
 I decided to keep developing my own build, accuracy first.
 
-Separately from Open-Ape, I ported one small fix of mine (controller selection by last use) onto a copy of
+Separately from reape3, I ported one small fix of mine (controller selection by last use) onto a copy of
 Yuukii-i's runtime, which is their fork of PS2Recomp. It is commit `ede5300` on the `ae3-fixes` branch of
-[Enroobs/PS2Recomp](https://github.com/Enroobs/PS2Recomp), my own fork of their runtime. Open-Ape contains none
+[Enroobs/PS2Recomp](https://github.com/Enroobs/PS2Recomp), my own fork of their runtime. reape3 contains none
 of that project's code.

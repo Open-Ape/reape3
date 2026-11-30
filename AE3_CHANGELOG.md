@@ -1,4 +1,4 @@
-# Changelog: Open-Ape
+# Changelog: reape3 (Open-Ape)
 
 Updates to the project, newest first. The tag `before-yuukii-2026-11-29` is the baseline.
 
@@ -31,6 +31,9 @@ behaves:
 
 ### 2026-11-30
 
+- **New home and names.** The repository moved from `Enroobs/Open-Ape` to the new Open-Ape organization
+  and is now called **reape3** (`github.com/Open-Ape/reape3`; GitHub redirects the old address). Open-Ape is the
+  umbrella name, and the launcher will carry it; reape3 is the Ape Escape 3 recompilation. No code change.
 - **VU1 eager path: stores in their own list, idle cycles skipped at program end** (`ps2_vu1_core.cpp`, with
   `PS2X_VU1_EAGER=1`). Stores now wait in a small list of their own and become visible at the same cycle
   boundary as before (issue + 1, before PATH1 reads its next quadword), without the general store pipeline's slot

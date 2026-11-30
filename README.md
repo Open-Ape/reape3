@@ -1,4 +1,7 @@
-# Open-Ape
+# reape3
+
+**reape3** is the Ape Escape 3 recompilation of [Open-Ape](https://github.com/Open-Ape), my umbrella
+project for the Ape Escape games on PC; "Open-Ape" will also be the name of the launcher.
 
 An accuracy-first project to bring **Ape Escape 3** (PlayStation 2, NTSC-U `SCUS_975.01`) to PC.
 
@@ -9,7 +12,7 @@ program and no game files.
 The goal is behaviour identical to a real PS2, and in the long run a matching decompilation. My own build is
 not there yet: it is slow (see the status below).
 
-Open-Ape is an unofficial project. It is not affiliated with or endorsed by Sony Interactive Entertainment.
+reape3 and Open-Ape are unofficial projects. They are not affiliated with or endorsed by Sony Interactive Entertainment.
 Ape Escape is the property of Sony Interactive Entertainment; the names Ape Escape and PlayStation are used
 here only to identify the game and the console this software targets.
 
@@ -102,11 +105,11 @@ that state; [AE3.md](AE3.md) and the changelog explain how it was fixed and why 
 ## Related projects
 
 - [PS2Recomp](https://github.com/ran-j/PS2Recomp) by ran-j and contributors is the recompiler and runtime
-  Open-Ape is built on. Its original README is kept as [README.PS2Recomp.md](README.PS2Recomp.md).
+  reape3 is built on. Its original README is kept as [README.PS2Recomp.md](README.PS2Recomp.md).
 - [Yuukii-i/ApeEscape3_Recomp](https://github.com/Yuukii-i/ApeEscape3_Recomp) is a separate recompilation of the
   same game. Built on my PC, it ran the hub at about 60 frames per second, where my build runs at about 12% of
   real speed; its README reports working sound. The speed figure is from the hub only, and the sound claim is
-  from its README, not from a measurement of mine. Open-Ape is independent of it and sets its own priorities,
+  from its README, not from a measurement of mine. reape3 is independent of it and sets its own priorities,
   described above; it uses none of that project's files. Comparing the two builds taught me things: for
   example, the sign-test bug at the top of the roadmap (now fixed) was found by checking that project's list of fixes
   against my generated code. Anything learned this way is credited in the changelog when it is used.
