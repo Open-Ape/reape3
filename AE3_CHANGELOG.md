@@ -31,6 +31,49 @@ behaves:
 
 ### 2026-11-29 (after finding Yuukii-i/ApeEscape3_Recomp)
 
+- **Handler stacks no longer live in game memory** (fixes a black screen when entering the hub's shopping
+  area). `ps2xRuntime/src/lib/ps2_runtime.cpp`: the stacks the runtime runs guest interrupt and callback
+  handlers on were carved out of the game's memory, just below the root thread's stack. The game keeps its
+  2 MiB disc streaming buffer exactly there, so handler frames overwrote a few dozen bytes of whatever file
+  was streaming through it. The shopping area's pack is large enough to pass through those bytes: its
+  compressed data was damaged, the game's in-place unpacking came out 94 bytes short, and the texture list
+  ran off its end. The stacks are now in kernel RAM below the game image (0x000A0000 to 0x00100000, 24
+  stacks), where the console keeps its own.
+  Test: `ps2xTest/src/async_stack_regression.cpp` (target `ps2x_stack_regression`), rewritten for the new
+  placement; it fails before the change and passes after it. The earlier version of that test asserted the
+  old placement.
+  How it was found: I ran into the black screen while playing. The route was then scripted, the compressed
+  file captured as delivered together with a memory snapshot, the file unpacked with zlib on the host, and
+  the two compared.
+  The disc data and the game's unpacker were both correct; the streaming buffer differed from the delivered
+  data in two places, each holding handler stack frames. I first suspected the 64-bit branch fix and then
+  the timing of the disc reads; a run of the pre-fix build and an ordered event log ruled both out.
+  Checked in my game build: the scripted route now enters the shopping area. Nothing beyond its first text
+  box was played.
+- **VU1 record / replay harness and a first exact speed-up.**
+  `ps2xRuntime/include/runtime/ps2_vu1_capture.h`, `ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp`:
+  `PS2X_VU1_CAPTURE=<file>` records VU1 microprogram runs (registers, program, data memory before; registers,
+  cycle count, data-memory hash and a hash of the GS output after); `vu1ReplayCapture()` re-runs them and
+  compares everything. `PS2X_VU1_REPLAY=<file>` makes the runner replay a capture, print timing and exit.
+  With that in place, `PS2X_VU1_EAGER=1` enables an alternative register path: VF / ACC writes are applied
+  at once instead of being queued, and flag writes are applied lazily, while stall timing, stores, integer
+  registers and Q / P stay on the exact path. Programs containing the one instruction form that reads VF
+  lanes it does not declare stay on the reference path. On my two captures (12,000 runs, 3 programs) the
+  eager path gives identical registers, cycle counts, data memory and GS output, and is 27 to 41% faster in
+  replay; in the game the hub went from about 13.6% to 16.5% of real speed. It is off by default. The
+  captures are game-derived and are not in this repository, so the replay test only runs when
+  `PS2X_VU1_REPLAY` points at a capture.
+- Smaller items: `PS2X_HOST_CONTROLLER_OFF=1` makes a run ignore physical controllers (`ps2_pad.cpp`; a
+  controller is read by every running copy of the game, which steered an unattended test run once);
+  `PS2X_TEST_SUITE=<name>` runs one test suite (`ps2xTest/include/MiniTest.h`); diagnostics
+  `PS2X_AE3_CALLDUMP`, `PS2X_DUMP_RAM`, `PS2X_DUMP_IOP_WRITES`, a per-frame integrity check for
+  `PS2X_WRITE_WATCH`, and two switches that turn the IOP heap and RPC priority changes back off
+  (`PS2X_IOP_HEAP_GAP=0`, `PS2X_IOP_RPC_PRIORITY=0`).
+- Found by running each test suite on its own: the full test program crashes in one old RPC test, so the
+  suites sorted after it had not been running in full runs. Run alone, every suite passes except that test
+  and one old recompiler test.
+- In my game build only (not in this repository): 1,388 game functions that the function map lacked were
+  recovered from the unmapped stretches of the game's code, after a pause-menu entry jumped to one of them.
 - **Reverb.** `ps2xIOP/src/emulator/devices/iop_spu2.{h,cpp}`: each core's reverb unit now runs. Voices routed
   to the effect mix (and, on core 1, the external input) go through the documented reverb formula in the
   core's effect area of sound RAM, at half the sample rate with the 39-tap resampling filter, and come back

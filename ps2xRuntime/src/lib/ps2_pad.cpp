@@ -235,8 +235,12 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     // The explicit XInput backend keeps its fixed slot; the default backend follows the last-used pad.
     const int kGamepad = explicitIndex >= 0 ? explicitIndex : requestXInput ? 0 : activeGamepadIndex();
     PSXInputState native;
-    const bool useXInput = requestXInput && ps2ReadXInputState(kGamepad, native);
-    const bool useGamepad = !requestXInput && IsGamepadAvailable(kGamepad);
+    // PS2X_HOST_CONTROLLER_OFF=1: ignore physical controllers. Unattended test runs set it, because a
+    // controller is read by every running copy of the game: someone playing in another copy would otherwise
+    // steer the test as well. Scripted input (PS2X_SCRIPTED_PAD) is unaffected.
+    static const bool hostControllerOff = std::getenv("PS2X_HOST_CONTROLLER_OFF") != nullptr;
+    const bool useXInput = !hostControllerOff && requestXInput && ps2ReadXInputState(kGamepad, native);
+    const bool useGamepad = !hostControllerOff && !requestXInput && IsGamepadAvailable(kGamepad);
     auto clearBit = [&btns](uint16_t mask)
     { btns &= ~mask; };
 

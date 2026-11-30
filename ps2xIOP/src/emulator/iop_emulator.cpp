@@ -918,7 +918,10 @@ namespace ps2x::iop::detail
             ModuleLoadResult result{true, -1, -1};
             const IopImageLoadResult loaded = IopModuleLoader::load(image, memory, moduleCursor);
             moduleCursor = loaded.nextModuleCursor;
-            memory.setModuleEnd(moduleCursor);
+            // PS2X_IOP_HEAP_GAP=0 (diagnostic): keep the heap out of the space above the modules, as before.
+            static const bool heapGap = []() { const char *e = std::getenv("PS2X_IOP_HEAP_GAP"); return !(e && e[0] == '0'); }();
+            if (heapGap)
+                memory.setModuleEnd(moduleCursor);
             if (!loaded)
             {
                 if (loaded.error == IopImageLoadError::InvalidElf)

@@ -3,8 +3,12 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_vu1_detail.h"
+#include "runtime/ps2_vu1_capture.h"
 
 #include <algorithm>
+#include <memory>
+#include <unordered_map>
+#include <vector>
 #include <bit>
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -28,6 +32,327 @@
 
 namespace
 {
+    // ---- Record / replay of VU1 runs (runtime/ps2_vu1_capture.h) -------------------------------------------------
+    // XGKICK output tap: while enabled, every packet handed to the GS is folded into a hash. Replay also
+    // suppresses the hand-over itself, so a replayed run draws nothing.
+    struct Vu1KickTap
+    {
+        bool enabled = false;
+        bool suppressGs = false;
+        uint64_t hash = 0;
+        uint32_t packets = 0;
+        uint64_t bytes = 0;
+    };
+    Vu1KickTap g_vu1KickTap;
+
+    // Program image a replay is running, so the decode cache works for it as it does for the game's VU1 memory
+    // (there the cache is keyed by PS2Memory's code generation counter; a replay has no PS2Memory).
+    const uint8_t *g_vu1ReplayCode = nullptr;
+    uint64_t g_vu1ReplayGeneration = 0;
+
+    constexpr uint64_t kFnvOffset = 0xCBF29CE484222325ull;
+    constexpr uint64_t kFnvPrime = 0x100000001B3ull;
+    uint64_t fnv1a(const uint8_t *data, size_t size, uint64_t hash = kFnvOffset)
+    {
+        for (size_t i = 0; i < size; ++i)
+            hash = (hash ^ data[i]) * kFnvPrime;
+        return hash;
+    }
+
+    // The registers as bytes, field by field (no padding, no cycle counter: cycles are compared as a difference).
+    constexpr size_t kVu1StateBytes = 32u * 16u + 16u * 4u + 16u + 12u + 20u + 6u + 8u + 1u + 8u;
+    template <typename T>
+    void putValue(uint8_t *&out, const T &value)
+    {
+        std::memcpy(out, &value, sizeof(T));
+        out += sizeof(T);
+    }
+    template <typename T>
+    void getValue(const uint8_t *&in, T &value)
+    {
+        std::memcpy(&value, in, sizeof(T));
+        in += sizeof(T);
+    }
+    void serializeVu1State(const VU1State &s, uint8_t *out)
+    {
+        putValue(out, s.vf);
+        putValue(out, s.vi);
+        putValue(out, s.acc);
+        putValue(out, s.q);
+        putValue(out, s.p);
+        putValue(out, s.i);
+        putValue(out, s.r);
+        putValue(out, s.pc);
+        putValue(out, s.mac);
+        putValue(out, s.clip);
+        putValue(out, s.status);
+        for (bool flag : {s.ebit, s.haltAfterDelaySlot, s.dBitEnabled, s.tBitEnabled, s.stoppedByD, s.stoppedByT})
+            *out++ = flag ? 1u : 0u;
+        putValue(out, s.top);
+        putValue(out, s.itop);
+        *out++ = s.branchPending ? 1u : 0u;
+        putValue(out, s.branchTarget);
+        putValue(out, s.branchDelay);
+    }
+    void deserializeVu1State(VU1State &s, const uint8_t *in)
+    {
+        getValue(in, s.vf);
+        getValue(in, s.vi);
+        getValue(in, s.acc);
+        getValue(in, s.q);
+        getValue(in, s.p);
+        getValue(in, s.i);
+        getValue(in, s.r);
+        getValue(in, s.pc);
+        getValue(in, s.mac);
+        getValue(in, s.clip);
+        getValue(in, s.status);
+        for (bool *flag : {&s.ebit, &s.haltAfterDelaySlot, &s.dBitEnabled, &s.tBitEnabled, &s.stoppedByD, &s.stoppedByT})
+            *flag = *in++ != 0u;
+        getValue(in, s.top);
+        getValue(in, s.itop);
+        s.branchPending = *in++ != 0u;
+        getValue(in, s.branchTarget);
+        getValue(in, s.branchDelay);
+    }
+
+    constexpr char kVu1CaptureMagic[8] = {'V', 'U', '1', 'C', 'A', 'P', '0', '1'};
+
+    struct Vu1Capture
+    {
+        std::FILE *out = nullptr;
+        bool checked = false;
+        bool started = false;
+        double after = 0.0;
+        uint64_t count = 3000u;
+        uint64_t every = 1u;
+        uint64_t seen = 0u;
+        uint64_t written = 0u;
+        std::chrono::steady_clock::time_point t0;
+        std::vector<uint64_t> codeHashes;
+        // The run being recorded.
+        bool recording = false;
+        uint64_t cycleBefore = 0u;
+        std::vector<uint8_t> record;
+
+        bool wants()
+        {
+            if (!checked)
+            {
+                checked = true;
+                const char *path = std::getenv("PS2X_VU1_CAPTURE");
+                if (path && *path)
+                {
+                    if (const char *value = std::getenv("PS2X_VU1_CAPTURE_AFTER"))
+                        after = std::atof(value);
+                    if (const char *value = std::getenv("PS2X_VU1_CAPTURE_COUNT"))
+                        count = std::strtoull(value, nullptr, 10);
+                    if (const char *value = std::getenv("PS2X_VU1_CAPTURE_EVERY"))
+                        every = std::max<uint64_t>(std::strtoull(value, nullptr, 10), 1u);
+                    out = std::fopen(path, "wb");
+                    if (out)
+                        std::fwrite(kVu1CaptureMagic, 1, sizeof(kVu1CaptureMagic), out);
+                    else
+                        std::fprintf(stderr, "[vu1-capture] cannot open the capture file\n");
+                }
+            }
+            if (!out)
+                return false;
+            if (!started)
+            {
+                started = true;
+                t0 = std::chrono::steady_clock::now();
+            }
+            if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < after)
+                return false;
+            return (seen++ % every) == 0u;
+        }
+
+        template <typename T>
+        void add(const T &value)
+        {
+            const auto *bytes = reinterpret_cast<const uint8_t *>(&value);
+            record.insert(record.end(), bytes, bytes + sizeof(T));
+        }
+
+        void begin(const VU1State &state, uint64_t cycle, const uint8_t *code, uint32_t codeSize, const uint8_t *data,
+                   uint32_t dataSize, uint32_t startPc, uint32_t top, uint32_t itop, uint32_t maxCycles)
+        {
+            const uint64_t codeHash = fnv1a(code, codeSize);
+            if (std::find(codeHashes.begin(), codeHashes.end(), codeHash) == codeHashes.end())
+            {
+                codeHashes.push_back(codeHash);
+                std::fputc('C', out);
+                std::fwrite(&codeHash, sizeof(codeHash), 1, out);
+                std::fwrite(&codeSize, sizeof(codeSize), 1, out);
+                std::fwrite(code, 1, codeSize, out);
+            }
+            record.clear();
+            add(codeHash);
+            add(startPc);
+            add(top);
+            add(itop);
+            add(maxCycles);
+            add(dataSize);
+            uint8_t blob[kVu1StateBytes];
+            serializeVu1State(state, blob);
+            record.insert(record.end(), blob, blob + sizeof(blob));
+            record.insert(record.end(), data, data + dataSize);
+            cycleBefore = cycle;
+            recording = true;
+            g_vu1KickTap = Vu1KickTap{};
+            g_vu1KickTap.enabled = true;
+        }
+
+        void end(const VU1State &state, uint64_t cycle, const uint8_t *data, uint32_t dataSize)
+        {
+            uint8_t blob[kVu1StateBytes];
+            serializeVu1State(state, blob);
+            record.insert(record.end(), blob, blob + sizeof(blob));
+            add(static_cast<uint64_t>(cycle - cycleBefore));
+            add(fnv1a(data, dataSize));
+            add(g_vu1KickTap.hash);
+            add(g_vu1KickTap.packets);
+            add(g_vu1KickTap.bytes);
+            g_vu1KickTap.enabled = false;
+            recording = false;
+            std::fputc('R', out);
+            std::fwrite(record.data(), 1, record.size(), out);
+            if (++written >= count)
+            {
+                std::fclose(out);
+                out = nullptr;
+                std::fprintf(stderr, "[vu1-capture] %llu runs recorded, %llu programs\n",
+                             static_cast<unsigned long long>(written), static_cast<unsigned long long>(codeHashes.size()));
+            }
+            else if ((written & 0xFFu) == 0u)
+                std::fflush(out);
+        }
+    };
+    Vu1Capture g_vu1Capture;
+
+    // ---- Eager VF / ACC writes (VU1 only; opt-in with PS2X_VU1_EAGER=1) ------------------------------------------
+    // The reference path saves a written VF register or ACC, lets the instruction write it, puts the old value
+    // back and queues the new one until its ready cycle. Nothing can observe the difference between that and
+    // leaving the new value in place, as long as every reader is held back until the ready cycle: a pair does not
+    // issue before m_vfReady / m_accReady of everything it declares as read (calculatePairReadyCycle), a later
+    // write to the same lane replaces an earlier pending one either way, and at the end of a program every queue
+    // is flushed. So the eager path keeps the new value, records only when the last such write would have
+    // committed (so the end-of-program flush still takes the same number of cycles), and leaves everything else
+    // on the exact path: stall timing, flags, Q/P, stores, integer registers.
+    //
+    // The one instruction form that reads VF lanes it does not declare is OPMULA / OPMSUB with a destination
+    // mask other than xyz or none (they always read x, y and z of both operands). A program image containing
+    // one is run on the reference path. Whether the eager path is equivalent for a given program is checked by
+    // replaying recorded runs (runtime/ps2_vu1_capture.h, mode 1).
+    //
+    // Known difference: if a run stops because its cycle budget ran out (not because the program ended), VF / ACC
+    // already hold values the reference path would commit a few cycles into the continued run.
+    struct Vu1Eager
+    {
+        bool envChecked = false;
+        bool envEnabled = false;
+        bool replayOverride = false; // set by vu1ReplayCapture for the duration of one run
+        bool replayEnabled = false;
+        bool runActive = false;      // decided at execute(), kept for resume()
+        uint64_t pendingUntil = 0;   // latest ready cycle of an eagerly applied write
+        // Safety of the program image last looked at in the game (keyed by code generation).
+        const uint8_t *scannedCode = nullptr;
+        uint64_t scannedGeneration = ~0ull;
+        bool scannedSafe = false;
+    };
+    Vu1Eager g_vu1Eager;
+
+    // Lazy flag commits (eager path only). Every flag write (FMAC flags, CLIP, FSSET, FCSET) becomes visible
+    // exactly four cycles after it is issued, so the writes commit in issue order. Instead of putting each one
+    // in a pipeline slot that is scanned every cycle, the eager path appends it to this queue and applies the
+    // due entries only where the difference can be seen: before an instruction that reads or sets flags
+    // (lower opcodes 0x10..0x1C), before a divide result commits (it updates the status register too), and
+    // when a run stops. An entry still counts as pending until its ready cycle, so the end-of-program flush
+    // takes the same number of cycles.
+    struct Vu1LazyFlag
+    {
+        uint64_t readyCycle = 0;
+        uint64_t issueCycle = 0;
+        uint32_t mac = 0;
+        uint32_t status = 0;
+        uint32_t extraSticky = 0;
+        uint32_t clip = 0;
+        bool writesMac = false;
+        bool writesStatus = false;
+        bool writesSticky = false;
+        bool writesClip = false;
+    };
+    struct Vu1LazyFlags
+    {
+        static constexpr uint32_t kCapacity = 16u; // at most two writes per cycle stay queued for four cycles
+        Vu1LazyFlag entries[kCapacity];
+        uint32_t head = 0;
+        uint32_t count = 0;
+
+        void clear() { head = count = 0u; }
+        Vu1LazyFlag &at(uint32_t index) { return entries[(head + index) % kCapacity]; }
+        // Applies every entry that is due at `cycle`, oldest first: the same updates as commitReadyPipelines().
+        void applyDue(VU1State &state, uint64_t cycle)
+        {
+            while (count != 0u && entries[head].readyCycle <= cycle)
+            {
+                const Vu1LazyFlag &entry = entries[head];
+                if (entry.writesMac)
+                    state.mac = entry.mac;
+                if (entry.writesStatus)
+                {
+                    const uint32_t current = entry.status & 0xFu;
+                    state.status = (state.status & 0xFF0u) | current | ((current | entry.extraSticky) << 6);
+                }
+                if (entry.writesSticky)
+                    state.status = (state.status & 0x03Fu) | (entry.status & 0xFC0u);
+                if (entry.writesClip)
+                    state.clip = entry.clip;
+                head = (head + 1u) % kCapacity;
+                --count;
+            }
+        }
+        // nullptr when the queue is full even after applying what is due (cannot happen with a four-cycle latency).
+        Vu1LazyFlag *push(VU1State &state, uint64_t cycle)
+        {
+            if (count == kCapacity)
+                applyDue(state, cycle);
+            if (count == kCapacity)
+                return nullptr;
+            Vu1LazyFlag &entry = entries[(head + count) % kCapacity];
+            ++count;
+            entry = Vu1LazyFlag{};
+            entry.issueCycle = cycle;
+            entry.readyCycle = cycle + 4u;
+            return &entry;
+        }
+        [[nodiscard]] bool pendingAfter(uint64_t cycle) const
+        {
+            return count != 0u && entries[(head + count - 1u) % kCapacity].readyCycle > cycle;
+        }
+    };
+    Vu1LazyFlags g_vu1LazyFlags;
+
+    bool vu1ProgramAllowsEager(const uint8_t *code, uint32_t codeSize)
+    {
+        for (uint32_t pc = 0; pc + 8u <= codeSize; pc += 8u)
+        {
+            uint32_t upper = 0;
+            std::memcpy(&upper, code + pc + 4u, sizeof(upper));
+            const uint32_t op = upper & 0x3Fu;
+            bool outerProduct = op == 0x2Eu; // OPMSUB
+            if (op >= 0x3Cu)
+                outerProduct = ((upper & 3u) | ((upper >> 4) & 0x7Cu)) == 0x2Eu; // OPMULA
+            if (!outerProduct)
+                continue;
+            const uint32_t lanes = DEST(upper) & 0xEu;
+            if (lanes != 0u && lanes != 0xEu)
+                return false;
+        }
+        return true;
+    }
+
     // Earliest readyCycle of any pending pipeline entry, per interpreter instance (VU0, VU1). Lets
     // commitReadyPipelines() skip its 51-slot scan on the many cycles where nothing can be due yet. Kept here instead
     // of as a member so VU1Interpreter's layout (embedded by value in PS2Runtime, which recompiled game code is built
@@ -1061,6 +1386,21 @@ void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
         status |= flags;
     }
 
+    if (m_unit == Unit::VU1 && g_vu1Eager.runActive)
+    {
+        if (Vu1LazyFlag *lazy = g_vu1LazyFlags.push(m_state, m_cycle))
+        {
+            lazy->mac = mac;
+            lazy->status = status;
+            lazy->extraSticky = extraSticky;
+            lazy->writesMac = true;
+            lazy->writesStatus = true;
+        }
+        else
+            reportReservedInstruction(true, 0xFFFFFFFFu);
+        return;
+    }
+
     FlagPipelineEntry *entry = nullptr;
     for (FlagPipelineEntry &candidate : m_flagPipeline)
     {
@@ -1106,6 +1446,20 @@ void VU1Interpreter::applyFmacDestAcc(float *result, uint8_t dest)
 
 void VU1Interpreter::queueFsset(uint16_t immediate)
 {
+    if (m_unit == Unit::VU1 && g_vu1Eager.runActive)
+    {
+        for (uint32_t i = 0; i < g_vu1LazyFlags.count; ++i)
+            if (g_vu1LazyFlags.at(i).issueCycle == m_cycle)
+                g_vu1LazyFlags.at(i).writesStatus = false;
+        if (Vu1LazyFlag *lazy = g_vu1LazyFlags.push(m_state, m_cycle))
+        {
+            lazy->status = static_cast<uint32_t>(immediate) & 0xFC0u;
+            lazy->writesSticky = true;
+        }
+        else
+            reportReservedInstruction(false, 0xFFFFFFFEu);
+        return;
+    }
     for (FlagPipelineEntry &entry : m_flagPipeline)
     {
         if (entry.valid && entry.issueCycle == m_cycle)
@@ -1132,6 +1486,17 @@ void VU1Interpreter::queueFsset(uint16_t immediate)
 void VU1Interpreter::queueClip(uint32_t clip)
 {
     m_workingClip = ((m_workingClip << 6) | (clip & 0x3Fu)) & 0xFFFFFFu;
+    if (m_unit == Unit::VU1 && g_vu1Eager.runActive)
+    {
+        if (Vu1LazyFlag *lazy = g_vu1LazyFlags.push(m_state, m_cycle))
+        {
+            lazy->clip = m_workingClip;
+            lazy->writesClip = true;
+        }
+        else
+            reportReservedInstruction(true, 0xFFFFFFFDu);
+        return;
+    }
     for (FlagPipelineEntry &entry : m_flagPipeline)
     {
         if (!entry.valid)
@@ -1152,6 +1517,20 @@ void VU1Interpreter::queueClip(uint32_t clip)
 void VU1Interpreter::queueFcset(uint32_t clip)
 {
     m_workingClip = clip & 0xFFFFFFu;
+    if (m_unit == Unit::VU1 && g_vu1Eager.runActive)
+    {
+        for (uint32_t i = 0; i < g_vu1LazyFlags.count; ++i)
+            if (g_vu1LazyFlags.at(i).issueCycle == m_cycle)
+                g_vu1LazyFlags.at(i).writesClip = false;
+        if (Vu1LazyFlag *lazy = g_vu1LazyFlags.push(m_state, m_cycle))
+        {
+            lazy->clip = m_workingClip;
+            lazy->writesClip = true;
+        }
+        else
+            reportReservedInstruction(false, 0xFFFFFFFAu);
+        return;
+    }
     for (FlagPipelineEntry &entry : m_flagPipeline)
     {
         if (entry.valid && entry.issueCycle == m_cycle)
@@ -1373,6 +1752,8 @@ void VU1Interpreter::commitReadyPipelines()
 
     if (m_fdiv.valid && !later(m_fdiv.readyCycle))
     {
+        if (m_unit == Unit::VU1 && g_vu1LazyFlags.count != 0u)
+            g_vu1LazyFlags.applyDue(m_state, m_cycle); // flag writes commit before the divide's status bits
         m_state.q = m_fdiv.value;
         const uint32_t currentDi = m_fdiv.statusDi & 0x30u;
         m_state.status = (m_state.status & 0xFCFu) | currentDi | (currentDi << 6);
@@ -1526,6 +1907,20 @@ void VU1Interpreter::finishXgkick()
     if (!m_xgkick.active)
         return;
 
+    if (g_vu1KickTap.enabled && m_unit == Unit::VU1)
+    {
+        const uint32_t size = m_xgkick.totalBytes;
+        g_vu1KickTap.hash = fnv1a(reinterpret_cast<const uint8_t *>(&size), sizeof(size),
+                                  g_vu1KickTap.packets == 0u ? kFnvOffset : g_vu1KickTap.hash);
+        g_vu1KickTap.hash = fnv1a(m_xgkick.packet.data(), size, g_vu1KickTap.hash);
+        ++g_vu1KickTap.packets;
+        g_vu1KickTap.bytes += size;
+    }
+    if (g_vu1KickTap.enabled && g_vu1KickTap.suppressGs && m_unit == Unit::VU1)
+    {
+        m_xgkick.active = false;
+        return;
+    }
     if (m_activeMemory)
         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
     else if (m_activeGs)
@@ -1588,6 +1983,9 @@ void VU1Interpreter::advanceTo(uint64_t targetCycle)
 bool VU1Interpreter::pipelinesPending() const
 {
     if (m_fdiv.valid || m_xgkick.active)
+        return true;
+    // An eagerly applied VF / ACC write counts as pending for as long as the queued one would have.
+    if (m_unit == Unit::VU1 && (g_vu1Eager.pendingUntil > m_cycle || g_vu1LazyFlags.pendingAfter(m_cycle)))
         return true;
     for (const ScalarPipelineEntry &entry : m_efu)
         if (entry.valid)
@@ -2208,10 +2606,12 @@ VU1Interpreter::DecodedInstructionPair VU1Interpreter::getDecodedInstructionPair
     const bool trackedVu1Code = memory != nullptr &&
                                 ((m_unit == Unit::VU1 && vuCode == memory->getVU1Code()) ||
                                  (m_unit == Unit::VU0 && vuCode == memory->getVU0Code()));
-    if (!trackedVu1Code)
+    const bool replayCode = memory == nullptr && m_unit == Unit::VU1 && vuCode != nullptr && vuCode == g_vu1ReplayCode;
+    if (!trackedVu1Code && !replayCode)
         return decodeInstructionPair(vuCode, pc);
 
-    const uint64_t generation = m_unit == Unit::VU1 ? memory->getVU1CodeGeneration() : memory->getVU0CodeGeneration();
+    const uint64_t generation = replayCode ? g_vu1ReplayGeneration
+                                           : (m_unit == Unit::VU1 ? memory->getVU1CodeGeneration() : memory->getVU0CodeGeneration());
     if (!m_decodedCodeCacheValid ||
         m_cachedVuCode != vuCode ||
         m_cachedMemory != memory ||
@@ -2259,7 +2659,45 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
     m_state.vf[0][1] = 0.0f;
     m_state.vf[0][2] = 0.0f;
     m_state.vf[0][3] = 1.0f;
+    if (m_unit == Unit::VU1)
+    {
+        Vu1Eager &eager = g_vu1Eager;
+        eager.pendingUntil = 0u;
+        g_vu1LazyFlags.clear(); // like resetScheduler(): a new program start drops whatever was still pending
+        if (eager.replayOverride)
+        {
+            eager.runActive = eager.replayEnabled; // the replay has scanned the program itself
+        }
+        else
+        {
+            if (!eager.envChecked)
+            {
+                eager.envChecked = true;
+                const char *value = std::getenv("PS2X_VU1_EAGER");
+                eager.envEnabled = value != nullptr && value[0] == '1';
+            }
+            eager.runActive = false;
+            if (eager.envEnabled && vuCode != nullptr && memory != nullptr && vuCode == memory->getVU1Code())
+            {
+                const uint64_t generation = memory->getVU1CodeGeneration();
+                if (eager.scannedCode != vuCode || eager.scannedGeneration != generation)
+                {
+                    eager.scannedCode = vuCode;
+                    eager.scannedGeneration = generation;
+                    eager.scannedSafe = vu1ProgramAllowsEager(vuCode, codeSize);
+                }
+                eager.runActive = eager.scannedSafe;
+            }
+        }
+    }
+    // Recording for replay (PS2X_VU1_CAPTURE). Not while a replay is running (the tap is then already on).
+    const bool capture = m_unit == Unit::VU1 && vuCode != nullptr && vuData != nullptr && !g_vu1KickTap.enabled &&
+                         g_vu1Capture.wants();
+    if (capture)
+        g_vu1Capture.begin(m_state, m_cycle, vuCode, codeSize, vuData, dataSize, startPC, top, itop, maxCycles);
     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+    if (capture)
+        g_vu1Capture.end(m_state, m_cycle, vuData, dataSize);
 }
 
 void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
@@ -2287,6 +2725,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
     const uint64_t budgetEnd = m_cycle + maxCycles;
     bool programEnded = false;
+    const bool eagerRegisters = m_unit == Unit::VU1 && g_vu1Eager.runActive;
     while (m_cycle < budgetEnd && !m_stopRequested)
     {
         commitReadyPipelines();
@@ -2467,12 +2906,22 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         float newLowerVf[4]{};
         float oldAcc[4]{};
         float newAcc[4]{};
-        if (hasUpperWrite)
-            std::memcpy(oldUpperVf, m_state.vf[upperWrite.reg], sizeof(oldUpperVf));
-        if (hasDistinctLowerWrite)
-            std::memcpy(oldLowerVf, m_state.vf[lowerWrite.reg], sizeof(oldLowerVf));
-        if (decoded.upperUsage.accWrite != 0u)
-            std::memcpy(oldAcc, m_state.acc, sizeof(oldAcc));
+        if (!eagerRegisters)
+        {
+            if (hasUpperWrite)
+                std::memcpy(oldUpperVf, m_state.vf[upperWrite.reg], sizeof(oldUpperVf));
+            if (hasDistinctLowerWrite)
+                std::memcpy(oldLowerVf, m_state.vf[lowerWrite.reg], sizeof(oldLowerVf));
+            if (decoded.upperUsage.accWrite != 0u)
+                std::memcpy(oldAcc, m_state.acc, sizeof(oldAcc));
+        }
+
+        if (eagerRegisters && !decoded.iBit && g_vu1LazyFlags.count != 0u)
+        {
+            const uint32_t lowerOp = decoded.lower >> 25;
+            if (lowerOp >= 0x10u && lowerOp <= 0x1Cu)
+                g_vu1LazyFlags.applyDue(m_state, m_cycle);
+        }
 
         if (decoded.iBit)
         {
@@ -2508,7 +2957,21 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
 
         m_viBranchBackupValid = false;
 
-        if (hasUpperWrite)
+        if (eagerRegisters)
+        {
+            // The new values stay in place; remember only until when the queued writes would have been pending.
+            uint64_t until = g_vu1Eager.pendingUntil;
+            if (hasUpperWrite && upperWrite.lanes != 0u)
+                until = std::max(until, m_cycle + (decoded.upperUsage.vfLatency != 0u ? decoded.upperUsage.vfLatency
+                                                                                    : decoded.upperUsage.latency));
+            if (hasDistinctLowerWrite && lowerWrite.lanes != 0u)
+                until = std::max(until, m_cycle + (decoded.lowerUsage.vfLatency != 0u ? decoded.lowerUsage.vfLatency
+                                                                                    : decoded.lowerUsage.latency));
+            if (decoded.upperUsage.accWrite != 0u)
+                until = std::max(until, m_cycle + kAccForwardLatency);
+            g_vu1Eager.pendingUntil = until;
+        }
+        else if (hasUpperWrite)
         {
             std::memcpy(newUpperVf, m_state.vf[upperWrite.reg], sizeof(newUpperVf));
             std::memcpy(m_state.vf[upperWrite.reg], oldUpperVf, sizeof(oldUpperVf));
@@ -2518,7 +2981,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                     : decoded.upperUsage.latency;
             queueVfWrite(upperWrite.reg, upperWrite.lanes, newUpperVf, latency);
         }
-        if (hasDistinctLowerWrite)
+        if (!eagerRegisters && hasDistinctLowerWrite)
         {
             std::memcpy(newLowerVf, m_state.vf[lowerWrite.reg], sizeof(newLowerVf));
             std::memcpy(m_state.vf[lowerWrite.reg], oldLowerVf, sizeof(oldLowerVf));
@@ -2527,7 +2990,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                                          : decoded.lowerUsage.latency;
             queueVfWrite(lowerWrite.reg, lowerWrite.lanes, newLowerVf, latency);
         }
-        if (decoded.upperUsage.accWrite != 0u)
+        if (!eagerRegisters && decoded.upperUsage.accWrite != 0u)
         {
             std::memcpy(newAcc, m_state.acc, sizeof(newAcc));
             std::memcpy(m_state.acc, oldAcc, sizeof(oldAcc));
@@ -2616,7 +3079,129 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         m_pendingHaltD = false;
         m_pendingHaltT = false;
     }
+    if (m_unit == Unit::VU1 && g_vu1LazyFlags.count != 0u)
+        g_vu1LazyFlags.applyDue(m_state, m_cycle);
     m_state.cycles = m_cycle;
     if (useVuRounding && previousRoundingMode != -1)
         std::fesetround(previousRoundingMode);
+}
+
+// ---- Replay of recorded VU1 runs (runtime/ps2_vu1_capture.h) ---------------------------------------------------
+Vu1ReplayResult vu1ReplayCapture(const char *path, GS &gs, unsigned mode)
+{
+    Vu1ReplayResult result;
+    std::FILE *file = path ? std::fopen(path, "rb") : nullptr;
+    if (!file)
+        return result;
+    char magic[sizeof(kVu1CaptureMagic)] = {};
+    if (std::fread(magic, 1, sizeof(magic), file) != sizeof(magic) || std::memcmp(magic, kVu1CaptureMagic, sizeof(magic)) != 0)
+    {
+        std::fclose(file);
+        return result;
+    }
+    result.opened = true;
+
+    std::unordered_map<uint64_t, std::vector<uint8_t>> programs;
+    std::unordered_map<uint64_t, bool> programAllowsEager;
+    auto interpreter = std::make_unique<VU1Interpreter>(VU1Interpreter::Unit::VU1);
+    std::vector<uint8_t> data;
+    uint64_t previousCycles = 0u;
+    const auto readExact = [&](void *out, size_t size) { return std::fread(out, 1, size, file) == size; };
+
+    for (;;)
+    {
+        const int tag = std::fgetc(file);
+        if (tag == 'C')
+        {
+            uint64_t hash = 0;
+            uint32_t size = 0;
+            if (!readExact(&hash, sizeof(hash)) || !readExact(&size, sizeof(size)) || size > 0x100000u)
+                break;
+            std::vector<uint8_t> image(size);
+            if (!readExact(image.data(), size))
+                break;
+            programAllowsEager[hash] = vu1ProgramAllowsEager(image.data(), size);
+            programs[hash] = std::move(image);
+            continue;
+        }
+        if (tag != 'R')
+            break;
+
+        uint64_t codeHash = 0;
+        uint32_t startPc = 0, top = 0, itop = 0, maxCycles = 0, dataSize = 0;
+        uint8_t before[kVu1StateBytes];
+        uint8_t expected[kVu1StateBytes];
+        uint64_t expectedCycles = 0, expectedDataHash = 0, expectedKickHash = 0, expectedKickBytes = 0;
+        uint32_t expectedKickPackets = 0;
+        if (!readExact(&codeHash, sizeof(codeHash)) || !readExact(&startPc, sizeof(startPc)) || !readExact(&top, sizeof(top)) ||
+            !readExact(&itop, sizeof(itop)) || !readExact(&maxCycles, sizeof(maxCycles)) ||
+            !readExact(&dataSize, sizeof(dataSize)) || dataSize > 0x100000u || !readExact(before, sizeof(before)))
+            break;
+        data.resize(dataSize);
+        if (!readExact(data.data(), dataSize) || !readExact(expected, sizeof(expected)) ||
+            !readExact(&expectedCycles, sizeof(expectedCycles)) || !readExact(&expectedDataHash, sizeof(expectedDataHash)) ||
+            !readExact(&expectedKickHash, sizeof(expectedKickHash)) ||
+            !readExact(&expectedKickPackets, sizeof(expectedKickPackets)) ||
+            !readExact(&expectedKickBytes, sizeof(expectedKickBytes)))
+            break;
+        const auto program = programs.find(codeHash);
+        if (program == programs.end())
+            break;
+        // The stored image itself (a microprogram cannot write its own code memory), announced to the decode cache.
+        const std::vector<uint8_t> &image = program->second;
+        if (g_vu1ReplayCode != image.data())
+        {
+            g_vu1ReplayCode = image.data();
+            ++g_vu1ReplayGeneration;
+        }
+
+        deserializeVu1State(interpreter->state(), before);
+        g_vu1KickTap = Vu1KickTap{};
+        g_vu1KickTap.enabled = true;
+        g_vu1KickTap.suppressGs = true;
+        g_vu1Eager.replayOverride = true;
+        g_vu1Eager.replayEnabled = mode == 1u && programAllowsEager[codeHash];
+        if (g_vu1Eager.replayEnabled)
+            ++result.eagerRuns;
+        const auto executeBegin = std::chrono::steady_clock::now();
+        interpreter->execute(const_cast<uint8_t *>(image.data()), static_cast<uint32_t>(image.size()), data.data(), dataSize,
+                             gs, nullptr, startPc, top, itop, maxCycles);
+        result.executeSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - executeBegin).count();
+        const Vu1KickTap tap = g_vu1KickTap;
+        g_vu1KickTap = Vu1KickTap{};
+        g_vu1Eager.replayOverride = false;
+        g_vu1Eager.runActive = false;
+        g_vu1Eager.pendingUntil = 0u;
+        g_vu1LazyFlags.clear();
+
+        uint8_t after[kVu1StateBytes];
+        serializeVu1State(interpreter->state(), after);
+        const uint64_t cycles = interpreter->state().cycles - previousCycles;
+        previousCycles = interpreter->state().cycles;
+        uint32_t what = 0u;
+        if (std::memcmp(after, expected, sizeof(after)) != 0)
+            what |= 1u;
+        if (cycles != expectedCycles)
+            what |= 2u;
+        if (fnv1a(data.data(), dataSize) != expectedDataHash)
+            what |= 4u;
+        if (tap.hash != expectedKickHash || tap.packets != expectedKickPackets || tap.bytes != expectedKickBytes)
+            what |= 8u;
+        if (what != 0u)
+        {
+            if (result.mismatches == 0u)
+            {
+                result.firstMismatch = result.runs;
+                result.firstMismatchWhat = what;
+            }
+            ++result.mismatches;
+        }
+        ++result.runs;
+        result.cycles += cycles;
+        result.gsBytes += tap.bytes;
+    }
+    result.programs = programs.size();
+    g_vu1ReplayCode = nullptr;
+    std::fclose(file);
+    return result;
 }

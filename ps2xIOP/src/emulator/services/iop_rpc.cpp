@@ -458,7 +458,9 @@ namespace ps2x::iop::detail
             }
         }
         // The handler runs as the server thread would: with its stack and its priority.
-        m_kernel.setRpcCallPriority(serverPriority);
+        // PS2X_IOP_RPC_PRIORITY=0 (diagnostic): the old fixed call priority instead of the server thread's.
+        static const bool serverPriorityEnabled = []() { const char *e = std::getenv("PS2X_IOP_RPC_PRIORITY"); return !(e && e[0] == '0'); }();
+        m_kernel.setRpcCallPriority(serverPriorityEnabled ? serverPriority : 0u);
         const auto returned = executor.executeRpcFunction(server.function,
                                                                request.function,
                                                                server.buffer,

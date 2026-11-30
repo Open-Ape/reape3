@@ -23,6 +23,7 @@ gives you.
 |---|---|
 | Boot, logos, opening movies (picture) | Works |
 | Title, name entry, character select, tutorial stage, hub | Reached and played |
+| Hub shopping area | Loads (fixed 2026-11-29; before that, a black screen). Only its first text box was seen |
 | Saving and loading (memory card) | Works: the game's own card code runs; saving at the hub and loading back were verified |
 | Controller | Tested with a PS5 DualSense; follows the controller that was last used |
 | Sound | Plays. The game's own sound driver runs against an emulated SPU2. A 73-second recording (logos, title, loading a save, hub) was judged correct by ear, and reverb is audible in a second recording. At the current speed, live playback comes in bursts with gaps |
@@ -72,6 +73,9 @@ C++ by a tool and runs against a runtime that stands in for the console.
    details that the documentation leaves open are my choices and are not checked against a console (see the
    changelog).
 3. **Speed**: generated native code for the vector unit, verified bit-identical against the exact interpreter.
+   Started: a record / replay harness that checks any faster path against recorded runs, and a first exact
+   speed-up of the interpreter (off by default, roughly a fifth faster in the hub). The generated code itself
+   is not started.
 
 **Track 2: matching decompilation (not started).** Source code that compiles back to the original game's code
 byte for byte, so that "1:1" becomes a number that can be checked: the share of the game's code that matches.

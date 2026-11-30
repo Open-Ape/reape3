@@ -14,6 +14,7 @@
 #include "ps2_iop_host.h"
 #include "ps2x/iop/iop_subsystem.h"
 #include "ps2x/iop/iop_audio.h"
+#include "runtime/ps2_vu1_capture.h"
 
 #include <iostream>
 #include <stdexcept>
@@ -189,6 +190,10 @@ namespace
     constexpr uint32_t kGuestHeapDefaultAlignment = 16u;
     constexpr uint32_t kGuestHeapSafetyPad = 0x1000u;
     constexpr uint32_t kGuestHeapHardLimit = 0x01F00000u;
+// Arena for the stacks guest interrupt / callback handlers run on: kernel RAM just below the game image.
+// Low kernel memory (tables, mirrors) stays untouched; 0x60000 bytes hold 24 stacks of 0x4000.
+static constexpr uint32_t kAsyncCallbackArenaFloor = 0x000A0000u;
+static constexpr uint32_t kAsyncCallbackArenaTop = 0x00100000u;
 
     constexpr uint32_t COP0_CAUSE_EXCCODE_MASK = 0x0000007Cu;
     constexpr uint32_t COP0_CAUSE_BD = 0x80000000u;
@@ -619,8 +624,8 @@ PS2Runtime::PS2Runtime()
     m_guestHeapLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
     m_guestHeapSuggestedBase = kGuestHeapDefaultBase;
     m_guestHeapConfigured = false;
-    m_asyncCallbackStackFloor = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
-    m_asyncCallbackStackTop = PS2_RAM_SIZE;
+    m_asyncCallbackStackFloor = kAsyncCallbackArenaFloor;
+    m_asyncCallbackStackTop = kAsyncCallbackArenaTop;
 }
 
 void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
@@ -824,6 +829,39 @@ bool PS2Runtime::syncCoreSubsystems()
     resetIop();
     m_vu0.reset();
     m_vu1.reset();
+
+    // Benchmark / check mode: PS2X_VU1_REPLAY=<capture file> replays recorded VU1 runs (runtime/ps2_vu1_capture.h)
+    // instead of starting the game, prints the result and the time, and exits with 0 only if every run matched.
+    // PS2X_VU1_REPLAY_MODE selects the execution path (0 = reference interpreter), PS2X_VU1_REPLAY_REPEAT the
+    // number of passes (default 3; the fastest is reported).
+    if (const char *replayPath = std::getenv("PS2X_VU1_REPLAY"); replayPath && *replayPath)
+    {
+        const char *modeText = std::getenv("PS2X_VU1_REPLAY_MODE");
+        const char *repeatText = std::getenv("PS2X_VU1_REPLAY_REPEAT");
+        const unsigned mode = modeText ? static_cast<unsigned>(std::strtoul(modeText, nullptr, 10)) : 0u;
+        const unsigned repeat = repeatText ? std::max(1u, static_cast<unsigned>(std::strtoul(repeatText, nullptr, 10))) : 3u;
+        Vu1ReplayResult result;
+        double best = 0.0;
+        for (unsigned pass = 0; pass < repeat; ++pass)
+        {
+            result = vu1ReplayCapture(replayPath, m_gs, mode);
+            const double seconds = result.executeSeconds;
+            if (pass == 0u || seconds < best)
+                best = seconds;
+            if (!result.opened || result.mismatches != 0u)
+                break;
+        }
+        std::printf("[vu1-replay] mode=%u opened=%d runs=%llu eagerRuns=%llu programs=%llu cycles=%llu gsBytes=%llu "
+                    "mismatches=%llu firstMismatch=%lld what=0x%x bestSeconds=%.4f cyclesPerSecond=%.0f\n",
+                    mode, result.opened ? 1 : 0, static_cast<unsigned long long>(result.runs),
+                    static_cast<unsigned long long>(result.eagerRuns),
+                    static_cast<unsigned long long>(result.programs), static_cast<unsigned long long>(result.cycles),
+                    static_cast<unsigned long long>(result.gsBytes), static_cast<unsigned long long>(result.mismatches),
+                    result.mismatches ? static_cast<long long>(result.firstMismatch) : -1LL, result.firstMismatchWhat, best,
+                    best > 0.0 ? static_cast<double>(result.cycles) / best : 0.0);
+        std::fflush(stdout);
+        std::_Exit(result.opened && result.runs != 0u && result.mismatches == 0u ? 0 : 3);
+    }
 
     m_boundRdram = rdram;
     m_boundGSVram = gsVram;
@@ -1097,9 +1135,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath, const std::string &cdImageP
     }
     {
         std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
-        const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
-        m_asyncCallbackStackFloor = std::min(std::max(hardLimit, suggestedHeapBase), PS2_RAM_SIZE);
-        m_asyncCallbackStackTop = PS2_RAM_SIZE;
+        m_asyncCallbackStackFloor = kAsyncCallbackArenaFloor;
+        m_asyncCallbackStackTop = kAsyncCallbackArenaTop;
     }
 
     LoadedModule module;
@@ -1595,6 +1632,66 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
     ctx->pc = targetPc;
     const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
 
+    // Diagnostic: PS2X_AE3_CALLDUMP=<hex entry>[,<hex entry>...] prints, for each call of those guest functions,
+    // a0..a3, ra, the EE context (one per thread) and the first 48 bytes a0 and a1 point at.
+    // PS2X_AE3_CALLDUMP_RANGE=<hex entry>:<lo>:<hi> does the same for one more function, but only for calls whose
+    // a0 lies in [lo, hi) (e.g. memcpy into one buffer). Capped at 6000 lines.
+    {
+        struct CallDump
+        {
+            std::vector<uint32_t> targets;
+            uint32_t rangeTarget = 0u, rangeLo = 0u, rangeHi = 0u;
+            CallDump()
+            {
+                if (const char *e = std::getenv("PS2X_AE3_CALLDUMP"))
+                {
+                    char *cursor = const_cast<char *>(e);
+                    while (*cursor)
+                    {
+                        char *next = nullptr;
+                        const unsigned long value = std::strtoul(cursor, &next, 16);
+                        if (next == cursor)
+                            break;
+                        targets.push_back(static_cast<uint32_t>(value));
+                        cursor = *next == ',' ? next + 1 : next;
+                    }
+                }
+                if (const char *e = std::getenv("PS2X_AE3_CALLDUMP_RANGE"))
+                {
+                    unsigned a = 0, b = 0, c = 0;
+                    if (std::sscanf(e, "%x:%x:%x", &a, &b, &c) == 3)
+                    {
+                        rangeTarget = a;
+                        rangeLo = b;
+                        rangeHi = c;
+                    }
+                }
+            }
+        };
+        static const CallDump s_callDump;
+        if ((!s_callDump.targets.empty() || s_callDump.rangeTarget != 0u) && isCall) [[unlikely]]
+        {
+            const auto reg = [&](int index) { return static_cast<uint32_t>(_mm_extract_epi32(ctx->r[index], 0)); };
+            bool wanted = std::find(s_callDump.targets.begin(), s_callDump.targets.end(), targetPc) != s_callDump.targets.end();
+            if (!wanted && targetPc == s_callDump.rangeTarget)
+                wanted = reg(4) >= s_callDump.rangeLo && reg(4) < s_callDump.rangeHi;
+            static std::atomic<uint32_t> s_lines{0};
+            if (wanted && s_lines.fetch_add(1) < 6000u)
+            {
+                char text[2][48 * 2 + 1] = {{0}, {0}};
+                for (int which = 0; which < 2; ++which)
+                {
+                    const uint32_t address = reg(4 + which) & 0x1FFFFFFFu;
+                    if (address + 48u <= PS2_RAM_SIZE)
+                        for (uint32_t i = 0; i < 48u; ++i)
+                            std::snprintf(text[which] + 2u * i, 3u, "%02x", rdram[address + i]);
+                }
+                std::fprintf(stderr, "[calldump] fn=0x%x from=0x%x ctx=%p a0=0x%x a1=0x%x a2=0x%x a3=0x%x ra=0x%x [a0]=%s [a1]=%s\n",
+                             targetPc, sourcePc, static_cast<void *>(ctx), reg(4), reg(5), reg(6), reg(7), reg(31), text[0], text[1]);
+            }
+        }
+    }
+
     // AE3 diagnostic (PS2X_AE3_FNSET=1): every 2 s compare the set of guest functions called in that window with
     // the previous window and list the ones that started (+) and stopped (-). Same output as the probe added to
     // the reference build, for side-by-side comparison.
@@ -1930,22 +2027,11 @@ void PS2Runtime::handleSyscall(uint8_t *rdram, R5900Context *ctx, uint32_t encod
                                    ? encodedSyscallId
                                    : getRegU32(ctx, 3); // $v1 / $3 is the EE kernel syscall number
 
-    // SetupThread declares the root thread's explicit stack before any IRQ
-    // callbacks run. Keep the descending callback arena below that region.
-    // AE3 declares [0x1FA0000, 0x2000000); previously the first IRQ stack
-    // started at 0x1FFFFF0 and overwrote the root frame's saved return address.
-    if (syscallId == 0x3Cu)
-    {
-        const uint32_t stackBase = getRegU32(ctx, 5);
-        const int32_t stackSize = static_cast<int32_t>(getRegU32(ctx, 6));
-        if (stackBase != 0u && stackSize > 0 &&
-            static_cast<uint64_t>(stackBase) + static_cast<uint32_t>(stackSize) <= PS2_RAM_SIZE)
-        {
-            std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
-            if (static_cast<uint64_t>(stackBase) + static_cast<uint32_t>(stackSize) > m_asyncCallbackStackFloor)
-                m_asyncCallbackStackTop = std::min(m_asyncCallbackStackTop, stackBase & ~0xFu);
-        }
-    }
+    // The stacks for guest interrupt / callback handlers live in kernel RAM (kAsyncCallbackArenaFloor ..
+    // kAsyncCallbackArenaTop, below the game image), as the console kernel's own stacks do. They used to be
+    // carved out of the game's memory: first at the very top of RAM (overwriting the root thread's frames),
+    // then just below the root stack declared by SetupThread - which is where AE3 keeps its 2 MiB disc
+    // streaming buffer ([0x1DA0000, 0x1FA0000)), so handler frames corrupted files streaming through it.
 
     if (ps2_syscalls::dispatchNumericSyscall(syscallId, rdram, ctx, this))
     {
@@ -2899,6 +2985,39 @@ void PS2Runtime::run()
             requestStop();
             break;
         }
+        // PS2X_WRITE_WATCH integrity check: whoever writes the watched range (guest code, the IOP side, a runtime
+        // stub, a DMA transfer), a change shows up here within one host frame, with the time and the guest pc.
+        if (g_ps2WriteWatchLo < g_ps2WriteWatchHi && g_ps2WriteWatchHi <= PS2_RAM_SIZE &&
+            g_ps2WriteWatchHi - g_ps2WriteWatchLo <= 0x10000u)
+        {
+            static std::vector<uint8_t> s_watchSnapshot;
+            static uint32_t s_watchReports = 0u;
+            const uint8_t *watched = m_memory.getRDRAM() + g_ps2WriteWatchLo;
+            const size_t watchedSize = g_ps2WriteWatchHi - g_ps2WriteWatchLo;
+            if (s_watchSnapshot.size() != watchedSize)
+                s_watchSnapshot.assign(watched, watched + watchedSize);
+            else if (std::memcmp(s_watchSnapshot.data(), watched, watchedSize) != 0)
+            {
+                size_t first = 0;
+                size_t changed = 0;
+                for (size_t i = 0; i < watchedSize; ++i)
+                    if (s_watchSnapshot[i] != watched[i])
+                    {
+                        if (changed++ == 0)
+                            first = i;
+                    }
+                uint32_t before = 0, after = 0;
+                const size_t word = first & ~size_t{3};
+                std::memcpy(&before, s_watchSnapshot.data() + word, std::min<size_t>(4, watchedSize - word));
+                std::memcpy(&after, watched + word, std::min<size_t>(4, watchedSize - word));
+                if (s_watchReports++ < 200u)
+                    std::fprintf(stderr, "[write-watch:changed] t=%.2fs bytes=%zu first=0x%x old=0x%08x new=0x%08x guestPc=0x%x guestRa=0x%x\n",
+                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - diagnosticStart).count(),
+                                 changed, static_cast<uint32_t>(g_ps2WriteWatchLo + word), before, after,
+                                 m_debugPc.load(std::memory_order_relaxed), m_debugRa.load(std::memory_order_relaxed));
+                s_watchSnapshot.assign(watched, watched + watchedSize);
+            }
+        }
         {
             const uint64_t dispfb = m_memory.gs().dispfb1;
             if (dispfb != meterLastDispfb)
@@ -3089,6 +3208,15 @@ void PS2Runtime::run()
         std::cerr << "[probe:host-guest-heap] base=0x" << std::hex << guestHeapBase()
                   << " end=0x" << guestHeapEnd() << " limit=0x" << guestHeapLimit()
                   << std::dec << '\n';
+        // PS2X_DUMP_RAM=<file>: write the whole EE RAM when the run ends (diagnostic).
+        if (const char *dumpPath = std::getenv("PS2X_DUMP_RAM"); dumpPath && *dumpPath)
+        {
+            if (std::FILE *dump = std::fopen(dumpPath, "wb"))
+            {
+                std::fwrite(m_memory.getRDRAM(), 1, PS2_RAM_SIZE, dump);
+                std::fclose(dump);
+            }
+        }
         // Read-only, post-join evidence for isolated loading-stall probes.
         // These are ordinary RDRAM reads, never device-register accesses.
         if (std::getenv("PS2X_DIAGNOSTIC_FRAME"))

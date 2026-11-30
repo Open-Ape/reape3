@@ -8,6 +8,15 @@
 #include <stdexcept>
 #include <vector>
 
+// Where the runtime puts the stacks it runs guest interrupt / callback handlers on.
+//
+// On the console those stacks belong to the kernel and live in kernel RAM (below 0x00100000, where no game
+// is loaded). A game owns everything from its image up to its root stack. The runtime used to carve the
+// handler stacks out of the top of that range, just below the root stack. Ape Escape 3 puts its 2 MiB disc
+// streaming buffer exactly there ([0x1DA0000, 0x1FA0000)); handler frames then overwrote the tail of whatever
+// file was streaming through it, which corrupted the shopping area's compressed pack (wrong texture list,
+// black screen).
+
 static void require(bool ok, const char *message)
 {
     if (!ok)
@@ -23,39 +32,43 @@ int main()
         auto runtime = std::make_unique<PS2Runtime>();
         auto ctx = std::make_unique<R5900Context>();
         std::vector<uint8_t> ram(PS2_RAM_SIZE);
+        constexpr uint32_t kGameBase = 0x00100000u; // nothing of the game lives below this
         constexpr uint32_t rootBase = 0x01FA0000u;
         constexpr uint32_t rootSize = 0x00060000u;
-        constexpr uint32_t savedRa = 0x01FFFFC0u;
-        constexpr uint64_t expectedRa = 0x0015B730u;
+        constexpr uint32_t kStack = 0x4000u;
         SET_GPR_U32(ctx.get(), 3, 0x3Cu);
         SET_GPR_U32(ctx.get(), 5, rootBase);
         SET_GPR_U32(ctx.get(), 6, rootSize);
         runtime->handleSyscall(ram.data(), ctx.get(), 0u);
         require(GPR_U32(ctx.get(), 2) == PS2_RAM_SIZE, "SetupThread SP changed");
 
-        const uint32_t irqTop = runtime->reserveAsyncCallbackStack(0x4000u, 16u);
-        require(irqTop == rootBase - 0x10u, "IRQ stack overlaps root stack");
-        std::memcpy(ram.data() + savedRa, &expectedRa, sizeof(expectedRa));
-        const uint64_t callbackRa = 0u;
-        std::memcpy(ram.data() + irqTop - 0x30u, &callbackRa, sizeof(callbackRa));
-        uint64_t actualRa = 0;
-        std::memcpy(&actualRa, ram.data() + savedRa, sizeof(actualRa));
-        require(actualRa == expectedRa, "callback overwrote root return address");
+        // A handler stack of `kStack` bytes ends at top + 0x10 and starts at top + 0x10 - kStack.
+        const uint32_t irqTop = runtime->reserveAsyncCallbackStack(kStack, 16u);
+        require(irqTop != 0u, "no callback stack available");
+        require(irqTop + 0x10u <= kGameBase, "callback stack lies in memory the game owns");
+        require(irqTop + 0x10u >= kStack, "callback stack wraps below address 0");
 
         // Repeating setup must not reclaim an already allocated callback stack.
         runtime->handleSyscall(ram.data(), ctx.get(), 0x3Cu);
-        const uint32_t nextTop = runtime->reserveAsyncCallbackStack(0x4000u, 16u);
-        require(nextTop == irqTop - 0x4000u, "SetupThread reset callback allocation");
+        const uint32_t nextTop = runtime->reserveAsyncCallbackStack(kStack, 16u);
+        require(nextTop == irqTop - kStack, "SetupThread reset callback allocation");
         require(runtime->reserveAsyncCallbackStack(PS2_RAM_SIZE, 16u) == 0u,
                 "oversized callback allocation should fail");
+
         uint32_t count = 2;
-        while (const uint32_t top = runtime->reserveAsyncCallbackStack(0x4000u, 16u))
+        uint32_t lowest = nextTop;
+        while (const uint32_t top = runtime->reserveAsyncCallbackStack(kStack, 16u))
         {
-            require(top < rootBase && top >= 0x01F00000u, "callback escaped its arena");
-            require(++count <= 40u, "callback arena failed to exhaust");
+            require(top + 0x10u <= kGameBase, "callback stack escaped the kernel area");
+            require(top == lowest - kStack, "callback stacks are not disjoint and contiguous");
+            lowest = top;
+            require(++count <= 64u, "callback arena failed to exhaust");
         }
-        require(count == 40u, "unexpected protected callback arena capacity");
-        std::cout << "PASS: SetupThread preserves root stack; 40 disjoint callback stacks; safe exhaustion\n";
+        require(count >= 16u, "too few callback stacks (threads x nesting depth need room)");
+        // The lowest stack must stay clear of the kernel tables the runtime keeps in low memory.
+        require(lowest + 0x10u - kStack >= 0x000A0000u, "callback arena reaches into the low kernel tables");
+        std::cout << "PASS: " << count << " disjoint callback stacks, all in kernel RAM below 0x100000; "
+                  << "none in game memory; safe exhaustion\n";
         return 0;
     }
     catch (const std::exception &e)

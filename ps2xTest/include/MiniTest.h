@@ -5,6 +5,7 @@
 #include <map>
 #include <iostream>
 #include <exception>
+#include <cstdlib>
 
 class TestCase;
 using TestRunnerCallback = std::function<void(TestCase&)>;
@@ -129,6 +130,12 @@ public:
         {
             const std::string& suiteName = c.first;
             const TestCaseCallback& suiteCallback = c.second;
+
+            // PS2X_TEST_SUITE=<name>: run only the suite with exactly this name.
+            if (const char* only = std::getenv("PS2X_TEST_SUITE"); only && *only && suiteName != only)
+            {
+                continue;
+            }
 
             std::cout << "\n[Suite]: " << suiteName << std::endl;
 

@@ -4,6 +4,10 @@
 #include "runtime/gs/ps2_gs_psmct32.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_vu1.h"
+#include "runtime/ps2_vu1_capture.h"
+
+#include <cstdio>
+#include <cstdlib>
 
 #include <cmath>
 #include <cstdint>
@@ -217,6 +221,33 @@ void register_ps2_vu1_tests()
 {
     MiniTest::Case("PS2VU1", [](TestCase &tc)
     {
+        tc.Run("recorded VU1 runs replay identically (set PS2X_VU1_REPLAY to a capture file)", [](TestCase &t)
+        {
+            // The capture file comes from the game (PS2X_VU1_CAPTURE) and is not part of the repository, so
+            // without the variable this case only reports that it did not run.
+            const char *path = std::getenv("PS2X_VU1_REPLAY");
+            if (path == nullptr || *path == 0)
+            {
+                std::printf("      (not run: PS2X_VU1_REPLAY is not set)\n");
+                return;
+            }
+            Vu1Fixture fx;
+            t.IsTrue(fx.initialize(), "fixture initialize should succeed");
+            const Vu1ReplayResult result = vu1ReplayCapture(path, fx.gs, 0u);
+            std::printf("      replay: %llu runs, %llu programs, %llu VU cycles, %llu GS bytes, %llu mismatches",
+                        static_cast<unsigned long long>(result.runs), static_cast<unsigned long long>(result.programs),
+                        static_cast<unsigned long long>(result.cycles), static_cast<unsigned long long>(result.gsBytes),
+                        static_cast<unsigned long long>(result.mismatches));
+            if (result.mismatches != 0u)
+                std::printf(" (first at run %llu, what=0x%x)", static_cast<unsigned long long>(result.firstMismatch),
+                            result.firstMismatchWhat);
+            std::printf("\n");
+            t.IsTrue(result.opened, "the capture file opens and has the expected header");
+            t.IsTrue(result.runs != 0u, "the capture file holds at least one run");
+            t.Equals(static_cast<uint32_t>(result.mismatches), 0u,
+                     "every replayed run reproduces the recorded registers, cycle count, data memory and GS output");
+        });
+
         tc.Run("upper ADD applies the destination mask", [](TestCase &t)
         {
             Vu1Fixture fx;

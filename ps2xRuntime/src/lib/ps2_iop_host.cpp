@@ -8,6 +8,9 @@
 #include "Kernel/Stubs/MemoryCard.h"
 #include "Kernel/Syscalls/Common.h"
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
@@ -185,6 +188,42 @@ bool PS2IopHostAdapter::writeGuest(uint32_t address, const void *source, size_t 
     {
         uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
         ps2TraceGuestRangeWrite(rdram, address, static_cast<uint32_t>(size), "IopHost::writeGuest", nullptr);
+        // PS2X_DUMP_IOP_WRITES=<file> (diagnostic): append every IOP -> EE write of at least 256 bytes made after
+        // PS2X_DUMP_IOP_WRITES_AFTER seconds as {u32 address, u32 size, bytes}; this is the file data the game loads.
+        {
+            struct IopWriteDump
+            {
+                std::FILE *file = nullptr;
+                double after = 0.0;
+                std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+                IopWriteDump()
+                {
+                    if (const char *path = std::getenv("PS2X_DUMP_IOP_WRITES"); path && *path)
+                        file = std::fopen(path, "wb");
+                    if (const char *value = std::getenv("PS2X_DUMP_IOP_WRITES_AFTER"))
+                        after = std::atof(value);
+                }
+            };
+            static IopWriteDump s_dump;
+            if (s_dump.file && size >= 256u &&
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - s_dump.start).count() >= s_dump.after)
+            {
+                const uint32_t header[2] = {address, static_cast<uint32_t>(size)};
+                std::fwrite(header, sizeof(header), 1, s_dump.file);
+                std::fwrite(source, 1, size, s_dump.file);
+                std::fflush(s_dump.file);
+                if (size >= 0x400u) // order relative to other stderr diagnostics
+                    std::fprintf(stderr, "[iop-write] addr=0x%x size=0x%zx%c", address, size, 10);
+            }
+        }
+        // PS2X_WRITE_WATCH also covers writes the IOP side makes into EE memory (file data, RPC replies).
+        if (const uint32_t watched = address & 0x1FFFFFFFu;
+            watched + size > g_ps2WriteWatchLo && watched < g_ps2WriteWatchHi)
+        {
+            uint64_t head = 0;
+            std::memcpy(&head, source, std::min<size_t>(size, sizeof(head)));
+            logGuestWriteForDiagnostics(address, static_cast<uint32_t>(size), head, 0u, "IopHost::writeGuest", 0u);
+        }
         std::memcpy(destination, source, size);
     }
     return true;
@@ -201,6 +240,9 @@ bool PS2IopHostAdapter::zeroGuest(uint32_t address, size_t size)
     {
         uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
         ps2TraceGuestRangeWrite(rdram, address, static_cast<uint32_t>(size), "IopHost::zeroGuest", nullptr);
+        if (const uint32_t watched = address & 0x1FFFFFFFu;
+            watched + size > g_ps2WriteWatchLo && watched < g_ps2WriteWatchHi)
+            logGuestWriteForDiagnostics(address, static_cast<uint32_t>(size), 0u, 0u, "IopHost::zeroGuest", 0u);
         std::memset(destination, 0, size);
     }
     return true;
