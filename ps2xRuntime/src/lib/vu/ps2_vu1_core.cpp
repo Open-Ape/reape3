@@ -367,8 +367,20 @@ namespace
         // generation alone are not unique: a new PS2Memory can reuse an old one's address and generation count.
         const void *owner = nullptr;
         uint64_t epoch = ~0ull;
-        std::unordered_multimap<uint64_t, Record *> index;
-        std::vector<std::unique_ptr<Record>> records;
+        // One set of records per program image. Games swap microprograms (MPG uploads bump the code generation even
+        // when the same program comes back), so the records are kept per program contents and found again by
+        // comparing the whole image. Records point into the owner's decode cache, whose entries are a pure function
+        // of the code bytes, so they stay right whenever the same image is loaded again.
+        struct Program
+        {
+            std::vector<uint8_t> image;
+            std::unordered_multimap<uint64_t, Record *> index;
+            std::vector<std::unique_ptr<Record>> records;
+        };
+        static constexpr size_t kMaxPrograms = 64u;
+        std::unordered_multimap<uint64_t, std::unique_ptr<Program>> programs;
+        Program *program = nullptr;
+        uint64_t programSwitches = 0u, programsCreated = 0u;
 
         Record *current = nullptr;
         uint32_t position = 0u;
@@ -396,7 +408,7 @@ namespace
         Record *find(const Situation &s)
         {
             ++lookups;
-            const auto range = index.equal_range(hash(s));
+            const auto range = program->index.equal_range(hash(s));
             for (auto it = range.first; it != range.second; ++it)
                 if (std::memcmp(it->second->key.b, s.b, sizeof(s.b)) == 0)
                     return it->second;
@@ -404,16 +416,42 @@ namespace
         }
         Record *create(const Situation &s)
         {
-            records.push_back(std::make_unique<Record>());
-            Record *record = records.back().get();
+            program->records.push_back(std::make_unique<Record>());
+            Record *record = program->records.back().get();
             record->key = s;
-            index.emplace(hash(s), record);
+            program->index.emplace(hash(s), record);
             return record;
+        }
+        // Selects (or creates) the record set for this program image.
+        void selectProgram(const uint8_t *image, uint32_t size)
+        {
+            uint64_t h = 1469598103934665603ull ^ size;
+            for (uint32_t i = 0; i + 8u <= size; i += 8u)
+            {
+                uint64_t word;
+                std::memcpy(&word, image + i, sizeof(word));
+                h = (h ^ word) * 1099511628211ull;
+            }
+            ++programSwitches;
+            const auto range = programs.equal_range(h);
+            for (auto it = range.first; it != range.second; ++it)
+                if (it->second->image.size() == size && std::memcmp(it->second->image.data(), image, size) == 0)
+                {
+                    program = it->second.get();
+                    return;
+                }
+            if (programs.size() >= kMaxPrograms)
+                programs.clear();
+            auto fresh = std::make_unique<Program>();
+            fresh->image.assign(image, image + size);
+            program = fresh.get();
+            programs.emplace(h, std::move(fresh));
+            ++programsCreated;
         }
         void clear()
         {
-            index.clear();
-            records.clear();
+            programs.clear();
+            program = nullptr;
             current = nullptr;
             source = nullptr;
             stale = false;
@@ -424,11 +462,15 @@ namespace
         {
             if (playedPairs + learnedPairs == 0u)
                 return;
-            std::fprintf(stderr, "[vu1-blocks] played-pairs=%llu learned-pairs=%llu records=%zu lookups=%llu link-hits=%llu cache-clears=%llu\n",
+            size_t recordCount = 0u;
+            for (const auto &entry : programs)
+                recordCount += entry.second->records.size();
+            std::fprintf(stderr, "[vu1-blocks] played-pairs=%llu learned-pairs=%llu records=%zu programs=%zu program-switches=%llu programs-created=%llu lookups=%llu link-hits=%llu cache-clears=%llu\n",
                          static_cast<unsigned long long>(playedPairs), static_cast<unsigned long long>(learnedPairs),
-                         records.size(), static_cast<unsigned long long>(lookups),
+                         recordCount, programs.size(), static_cast<unsigned long long>(programSwitches),
+                         static_cast<unsigned long long>(programsCreated), static_cast<unsigned long long>(lookups),
                          static_cast<unsigned long long>(linkHits), static_cast<unsigned long long>(clears));
-            playedPairs = learnedPairs = lookups = linkHits = 0u;
+            playedPairs = learnedPairs = lookups = linkHits = programSwitches = programsCreated = 0u;
         }
     };
     Vu1Blocks g_vu1Blocks;
@@ -604,6 +646,8 @@ namespace
             return &g_pipelineCommitHints[0];
         if (g_pipelineCommitHints[1].owner == owner)
             return &g_pipelineCommitHints[1];
+        if (g_pipelineCommitHints[2].owner == owner) // the replay's interpreter (slot given back after each pass)
+            return &g_pipelineCommitHints[2];
         return pipelineCommitHintSlow(owner);
     }
 
@@ -620,6 +664,15 @@ namespace
         x.issueCycle = 0u;
         x.active = false;
         x.currentTagEop = false;
+    }
+
+    // Gives an instance's hint slot back (the replay creates a new interpreter per pass; without this, after eight
+    // passes every later instance would get no slot and fall back to full scans, which skews benchmarks).
+    void releasePipelineCommitHint(const void *owner) noexcept
+    {
+        for (PipelineCommitHint &hint : g_pipelineCommitHints)
+            if (hint.owner == owner)
+                hint = PipelineCommitHint{};
     }
 
     void notePipelineReady(const void *owner, uint64_t readyCycle) noexcept
@@ -2917,10 +2970,14 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         {
             const uint64_t generation = replayCode ? g_vu1ReplayGeneration : memory->getVU1CodeGeneration();
             (void)getDecodedInstructionPairForPc(vuCode, codeSize, memory, 0u); // the decode cache is this code's
+            if (blocks.owner != this || blocks.program == nullptr)
+                blocks.clear(); // records point into another interpreter's decode cache
             if (blocks.code != vuCode || blocks.generation != generation || blocks.codeSize != codeSize ||
-                blocks.owner != this || blocks.epoch != g_vu1DecodeEpoch)
+                blocks.owner != this || blocks.epoch != g_vu1DecodeEpoch || blocks.program == nullptr)
             {
-                blocks.clear();
+                blocks.selectProgram(vuCode, codeSize);
+                blocks.current = nullptr;
+                blocks.source = nullptr;
                 blocks.code = vuCode;
                 blocks.generation = generation;
                 blocks.codeSize = codeSize;
@@ -3662,6 +3719,9 @@ Vu1ReplayResult vu1ReplayCapture(const char *path, GS &gs, unsigned mode)
     }
     result.programs = programs.size();
     g_vu1ReplayCode = nullptr;
+    releasePipelineCommitHint(interpreter.get());
+    if (g_vu1Blocks.owner == interpreter.get())
+        g_vu1Blocks.owner = nullptr; // records point into this interpreter's decode cache
     std::fclose(file);
     g_vu1BlockStats.report();
     g_vu1Blocks.report();
