@@ -16,6 +16,7 @@
 #include "ps2x/iop/iop_audio.h"
 #include "runtime/ps2_vu1_capture.h"
 #include "runtime/ps2_ipu.h"
+#include "ps2_vif1_deferred.h"
 
 #include <iostream>
 #include <stdexcept>
@@ -793,40 +794,73 @@ bool PS2Runtime::syncCoreSubsystems()
     m_memory.setGifArbiter(&m_gifArbiter);
     m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
                                  {
-                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
-                                     if (!cpuContext)
+                                     // On the VIF1 worker thread (ps2_vif1_deferred.h) the EE context is not touched: FBRST
+                                     // comes from the kick and the VPU_STAT D/T bits are applied on the EE thread later.
+                                     const bool onVif1Worker = ps2x::vif1defer::t_onWorker;
+                                     R5900Context *cpuContext =
+                                         onVif1Worker ? nullptr : (m_eeScheduler ? m_eeScheduler->currentContext() : nullptr);
+                                     if (!cpuContext && !onVif1Worker)
                                      {
                                          cpuContext = &m_cpuContext;
                                      }
+                                     const uint32_t vu1Fbrst = onVif1Worker ? ps2x::vif1defer::g_kickFbrst : cpuContext->vu0_fbrst;
                                      m_vu1.state().dBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
+                                         (vu1Fbrst & (1u << 10)) != 0u;
                                      m_vu1.state().tBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                         (vu1Fbrst & (1u << 11)) != 0u;
                                      m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                    m_gs, &m_memory, startPC, top, itop, 65536);
-                                     cpuContext->vu0_vpu_stat =
-                                         (cpuContext->vu0_vpu_stat & ~0x0600u) |
-                                         (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
-                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
+                                     const uint32_t vu1DtBits = (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
+                                                                (m_vu1.state().stoppedByT ? 0x0400u : 0u);
+                                     if (onVif1Worker)
+                                     {
+                                         ps2x::vif1defer::g_jobVpuBits = vu1DtBits;
+                                         ps2x::vif1defer::g_jobVpuSet = true;
+                                     }
+                                     else
+                                         cpuContext->vu0_vpu_stat = (cpuContext->vu0_vpu_stat & ~0x0600u) | vu1DtBits; });
     m_memory.setVu1MscntCallback([this](uint32_t top, uint32_t itop)
                                  {
-                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
-                                     if (!cpuContext)
+                                     // On the VIF1 worker thread (ps2_vif1_deferred.h) the EE context is not touched: FBRST
+                                     // comes from the kick and the VPU_STAT D/T bits are applied on the EE thread later.
+                                     const bool onVif1Worker = ps2x::vif1defer::t_onWorker;
+                                     R5900Context *cpuContext =
+                                         onVif1Worker ? nullptr : (m_eeScheduler ? m_eeScheduler->currentContext() : nullptr);
+                                     if (!cpuContext && !onVif1Worker)
                                      {
                                          cpuContext = &m_cpuContext;
                                      }
+                                     const uint32_t vu1Fbrst = onVif1Worker ? ps2x::vif1defer::g_kickFbrst : cpuContext->vu0_fbrst;
                                      m_vu1.state().dBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
+                                         (vu1Fbrst & (1u << 10)) != 0u;
                                      m_vu1.state().tBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                         (vu1Fbrst & (1u << 11)) != 0u;
                                      m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                   m_gs, &m_memory, top, itop, 65536);
-                                     cpuContext->vu0_vpu_stat =
-                                         (cpuContext->vu0_vpu_stat & ~0x0600u) |
-                                         (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
-                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
+                                     const uint32_t vu1DtBits = (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
+                                                                (m_vu1.state().stoppedByT ? 0x0400u : 0u);
+                                     if (onVif1Worker)
+                                     {
+                                         ps2x::vif1defer::g_jobVpuBits = vu1DtBits;
+                                         ps2x::vif1defer::g_jobVpuSet = true;
+                                     }
+                                     else
+                                         cpuContext->vu0_vpu_stat = (cpuContext->vu0_vpu_stat & ~0x0600u) | vu1DtBits; });
+    ps2x::vif1defer::g_hooks.user = this;
+    ps2x::vif1defer::g_hooks.currentContext = [](void *user) -> void * {
+        auto *runtime = static_cast<PS2Runtime *>(user);
+        R5900Context *context = runtime->m_eeScheduler ? runtime->m_eeScheduler->currentContext() : nullptr;
+        return context != nullptr ? context : &runtime->m_cpuContext;
+    };
+    ps2x::vif1defer::g_hooks.readFbrst = [](void *context) -> uint32_t {
+        return static_cast<R5900Context *>(context)->vu0_fbrst;
+    };
+    ps2x::vif1defer::g_hooks.applyVpuStat = [](void *context, uint32_t dtBits) {
+        auto *cpu = static_cast<R5900Context *>(context);
+        cpu->vu0_vpu_stat = (cpu->vu0_vpu_stat & ~0x0600u) | dtBits;
+    };
     resetIop();
     m_vu0.reset();
     m_vu1.reset();

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 #include <bit>
@@ -620,6 +621,8 @@ namespace
 
     PS2X_VU_NOINLINE PipelineCommitHint *pipelineCommitHintSlow(const void *owner) noexcept
     {
+        static std::mutex s_allocation; // VU0 (EE thread) and VU1 (VIF1 worker thread) may both get here
+        std::lock_guard<std::mutex> lock(s_allocation);
         for (PipelineCommitHint &hint : g_pipelineCommitHints)
             if (hint.owner == owner)
                 return &hint;
@@ -3026,9 +3029,12 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         }
     }
     const bool blocksWereOn = blocksOn;
-    blocks.current = nullptr;
-    blocks.learning = false;
-    blocks.stale = false;
+    if (m_unit == Unit::VU1) // the cache is VU1's; VU0 may run at the same time on another thread
+    {
+        blocks.current = nullptr;
+        blocks.learning = false;
+        blocks.stale = false;
+    }
     const auto busyByte = [this](uint64_t ready) -> uint8_t
     {
         return ready > m_cycle ? static_cast<uint8_t>(std::min<uint64_t>(ready - m_cycle, 255u)) : uint8_t{0};

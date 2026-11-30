@@ -1,3 +1,4 @@
+#include "../../../ps2_vif1_deferred.h"
 #include <algorithm>
 #include <cctype>
 
@@ -1892,6 +1893,7 @@ namespace
     {
         if (!runtime || !pairs || !runtime->syncCoreSubsystems())
             return;
+        ps2x::vif1defer::flush(runtime->memory()); // GS state must not overtake a deferred VIF1 job
         for (size_t i = 0; i < pairCount; ++i)
         {
             runtime->gs().writeRegister(static_cast<uint8_t>(pairs[i].reg & 0xFFu), pairs[i].value);

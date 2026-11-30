@@ -31,6 +31,34 @@ behaves:
 
 ### 2026-11-30
 
+- **VIF1 / VU1 work on a worker thread, with the guest's view unchanged** (opt-in: `PS2X_VIF1_DEFER=1`, and
+  `PS2X_VIF1_THREAD=1` for the thread). New `ps2xRuntime/src/lib/ps2_vif1_deferred.h`; implementation in
+  `ps2_vif1_interpreter.cpp`; hooks in `ps2_memory.cpp`, `ps2_runtime.cpp`, `Kernel/Stubs/GS.cpp`,
+  `Kernel/Stubs/Helpers/Support.h`.
+  The rule (from a review in a second session): the guest must see exactly what it sees today, so nothing it
+  can read may depend on host timing. At a channel 1 chain kick the chain is copied (as before) and the VIF1
+  parser runs once in a registers-only pass, which produces every guest-visible value (VIF1 registers,
+  the PATH3 mask, the INTC latch) without touching VU memory, running VU1 or sending GS data. The DMA then
+  completes at once, as before. The full pass runs later from the saved parser state, on the EE thread or
+  on a worker, and must end with exactly the registers the guest was shown; the guest's VIF1 register writes
+  made in between are recorded and replayed after it, and the result must equal the guest's view again.
+  The EE waits for the job at every access to what the job produces or consumes: VU1 memory, the VIF1 and
+  GIF FIFOs, GS privileged registers, GIF register writes, the next channel 1 or 2 kick, every `sceGs*`
+  library function, and a VIF1 reset while PATH3 is masked. Reads of VIF1 / GIF / channel registers are
+  answered from the guest's view.
+  How the design was chosen: a measurement mode (`PS2X_VIF1_OVERLAP=1`) showed that after each kick the game
+  first reads VIF1_MARK, writes VIF1_FBRST, then polls D1_CHCR and VIF1_STAT, and only then (about 15-26 ms
+  later in the hub) touches the GS CSR; so predicting those registers is what makes overlap possible at all.
+  Found on the way: `VU1Interpreter::run` reset the VU1 block cache's state at the start of every run of
+  either vector unit; with VU0 on the EE thread and VU1 on the worker that cleared VU1's record mid-run
+  (crash during the intro movie in the first threaded run). It is now done for VU1 only. Queued jobs are
+  bound to their PS2Memory (run before it is set up again, dropped when it is destroyed).
+  Evidence (my game build): about 6,100 jobs per run, the comparisons above found no difference; boot, hub,
+  Warp Pad and first stage played by a script without errors. Speed against the same build without the
+  worker, one run each: menus 24.6 -> 27.8 %, first stage 20.8 -> 24.1 % of PS2 speed.
+  Tests: every suite gives the same results as before in the default (synchronous) mode. With deferral on,
+  suite PS2Memory stops in a test that inspects a GIF callback directly after a kick, from host code that no
+  guest access orders: such host-side checks assume the synchronous mode, which stays the default.
 - **VU1 block timing cache** (opt-in, `PS2X_VU1_BLOCKS=1` together with `PS2X_VU1_EAGER=1`).
   `ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp`, struct `Vu1Blocks`. When an instruction pair has to wait depends
   only on which registers and units are still busy, never on values. So for a straight run of pairs entered

@@ -1,4 +1,5 @@
 #include "Common.h"
+#include "../../ps2_vif1_deferred.h"
 #include "GS.h"
 #include "ps2_log.h"
 #include "runtime/gs/ps2_gs_common.h"
@@ -372,6 +373,8 @@ namespace ps2_stubs
 
     void sceGifPkAddGsAD(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         const uint32_t stateAddr = getRegU32(ctx, 4);
         uint32_t currentAddr = 0u;
         if (!tryReadWordFromGuest(rdram, runtime, stateAddr, currentAddr))
@@ -388,6 +391,8 @@ namespace ps2_stubs
 
     void sceGifPkAddGsData(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         const uint32_t stateAddr = getRegU32(ctx, 4);
         uint32_t currentAddr = 0u;
         if (!tryReadWordFromGuest(rdram, runtime, stateAddr, currentAddr))
@@ -401,12 +406,16 @@ namespace ps2_stubs
 
     void sceGifPkCloseGifTag(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         (void)ctx;
         closePacketGifTag(rdram, runtime, getRegU32(ctx, 4), 12u);
     }
 
     void sceGifPkCnt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         const uint32_t stateAddr = getRegU32(ctx, 4);
         const uint32_t countValue = getRegU32(ctx, 5);
         const uint32_t extraValue = getRegU32(ctx, 6);
@@ -426,6 +435,8 @@ namespace ps2_stubs
 
     void sceGifPkEnd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         const uint32_t stateAddr = getRegU32(ctx, 4);
         const uint32_t countValue = getRegU32(ctx, 5);
         const uint32_t extraValue = getRegU32(ctx, 6);
@@ -445,16 +456,22 @@ namespace ps2_stubs
 
     void sceGifPkInit(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         initPacketBuilderState(rdram, ctx, runtime);
     }
 
     void sceGifPkOpenGifTag(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         openPacketGifTag(rdram, ctx, runtime, getRegU32(ctx, 4), 12u);
     }
 
     void sceGifPkRef(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         const uint32_t stateAddr = getRegU32(ctx, 4);
         const uint32_t refAddr = getRegU32(ctx, 5) & 0x9FFFFFFFu;
         const uint32_t tagWord = getRegU32(ctx, 9) | getRegU32(ctx, 6) | 0x30000000u;
@@ -473,6 +490,8 @@ namespace ps2_stubs
 
     void sceGifPkRefLoadImage(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         const uint32_t stateAddr = getRegU32(ctx, 4);
         const uint32_t dbp = getRegU32(ctx, 5) & 0xFFFFu;
         const uint32_t dpsm = getRegU32(ctx, 6) & 0xFFu;
@@ -577,21 +596,29 @@ namespace ps2_stubs
 
     void sceGifPkReset(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         resetPacketBuilderState(rdram, ctx, runtime);
     }
 
     void sceGifPkReserve(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         setReturnU32(ctx, reservePacketBuilderWords(rdram, runtime, getRegU32(ctx, 4), getRegU32(ctx, 5)));
     }
 
     void sceGifPkTerminate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         setReturnU32(ctx, terminatePacketBuilderState(rdram, ctx, runtime));
     }
 
     void sceGsExecLoadImage(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         uint32_t imgAddr = getRegU32(ctx, 4);
         uint32_t srcAddr = getRegU32(ctx, 5);
 
@@ -669,6 +696,8 @@ namespace ps2_stubs
 
     void sceGsExecStoreImage(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         uint32_t imgAddr = getRegU32(ctx, 4);
         uint32_t dstAddr = getRegU32(ctx, 5);
 
@@ -753,12 +782,16 @@ namespace ps2_stubs
 
     void sceGsGetGParam(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         uint32_t addr = writeGsGParamToScratch(runtime);
         setReturnU32(ctx, addr);
     }
 
     void sceGsPutDispEnv(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         uint32_t envAddr = getRegU32(ctx, 4);
         GsDispEnvMem env{};
         if (!readGsDispEnv(rdram, envAddr, env))
@@ -772,6 +805,8 @@ namespace ps2_stubs
 
     void sceGsPutDrawEnv(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         uint32_t envAddr = getRegU32(ctx, 4);
         GsRegPairMem pairs[8]{};
         if (!readGsRegPairs(rdram, envAddr, pairs, 8u))
@@ -785,6 +820,8 @@ namespace ps2_stubs
 
     void sceGsResetGraph(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         uint32_t mode = getRegU32(ctx, 4);
         uint32_t interlace = getRegU32(ctx, 5);
         uint32_t omode = getRegU32(ctx, 6);
@@ -855,11 +892,15 @@ namespace ps2_stubs
 
     void sceGsResetPath(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         setReturnS32(ctx, 0);
     }
 
     void sceGsSetDefClear(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         (void)rdram;
         (void)ctx;
         (void)runtime;
@@ -868,6 +909,8 @@ namespace ps2_stubs
 
     void sceGsSetDefDBuffDc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         const uint32_t envAddr = getRegU32(ctx, 4);
         uint32_t psm = getRegU32(ctx, 5);
         uint32_t w = getRegU32(ctx, 6);
@@ -939,6 +982,8 @@ namespace ps2_stubs
 
     void sceGsSetDefDBuff(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         const uint32_t envAddr = getRegU32(ctx, 4);
         uint32_t psm = getRegU32(ctx, 5);
         uint32_t w = getRegU32(ctx, 6);
@@ -998,6 +1043,8 @@ namespace ps2_stubs
 
     void sceGsSetDefDispEnv(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         uint32_t envAddr = getRegU32(ctx, 4);
         uint32_t psm = getRegU32(ctx, 5);
         uint32_t w = getRegU32(ctx, 6);
@@ -1021,6 +1068,8 @@ namespace ps2_stubs
 
     void sceGsSetDefDrawEnv(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         uint32_t envAddr = getRegU32(ctx, 4);
         uint32_t param_2 = getRegU32(ctx, 5);
         int32_t w = static_cast<int32_t>(static_cast<int16_t>(getRegU32(ctx, 6) & 0xFFFF));
@@ -1064,6 +1113,8 @@ namespace ps2_stubs
 
     void sceGsSetDefDrawEnv2(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         uint32_t envAddr = getRegU32(ctx, 4);
         uint32_t param_2 = getRegU32(ctx, 5);
         int32_t w = static_cast<int32_t>(static_cast<int16_t>(getRegU32(ctx, 6) & 0xFFFF));
@@ -1107,6 +1158,8 @@ namespace ps2_stubs
 
     void sceGsSetDefLoadImage(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         uint32_t imgAddr = getRegU32(ctx, 4);
         const GsSetDefImageArgs args = decodeGsSetDefImageArgs(rdram, ctx);
 
@@ -1125,11 +1178,15 @@ namespace ps2_stubs
 
     void sceGsSetDefStoreImage(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         sceGsSetDefLoadImage(rdram, ctx, runtime);
     }
 
     void sceGsSwapDBuffDc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         const uint32_t envAddr = getRegU32(ctx, 4);
         const uint32_t which = getRegU32(ctx, 5) & 1u;
 
@@ -1188,6 +1245,8 @@ namespace ps2_stubs
 
     void sceGsSwapDBuff(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         const uint32_t envAddr = getRegU32(ctx, 4);
         const uint32_t which = getRegU32(ctx, 5) & 1u;
 
@@ -1213,6 +1272,8 @@ namespace ps2_stubs
 
     void sceGsSyncPath(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         int32_t mode = static_cast<int32_t>(getRegU32(ctx, 4));
         auto &mem = runtime->memory();
 
@@ -1280,6 +1341,8 @@ namespace ps2_stubs
 
     void sceGsSyncV(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         ps2_syscalls::WaitVSyncTick(rdram,
                                     ctx,
                                     runtime,
@@ -1288,6 +1351,8 @@ namespace ps2_stubs
 
     void sceGsSyncVCallback(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         const uint32_t newCallback = getRegU32(ctx, 4);
         const uint32_t callerPc = ctx ? ctx->pc : 0u;
         const uint32_t callerRa = ctx ? getRegU32(ctx, 31) : 0u;
@@ -1318,6 +1383,8 @@ namespace ps2_stubs
 
     void sceGszbufaddr(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         (void)rdram;
         uint32_t param_1 = getRegU32(ctx, 4);
         int32_t w = static_cast<int32_t>(static_cast<int16_t>(getRegU32(ctx, 6) & 0xFFFF));
@@ -1364,6 +1431,8 @@ namespace ps2_stubs
 
     void Ps2SwapDBuff(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         static int logCount = 0;
         if (logCount < 8)
         {
@@ -1375,6 +1444,8 @@ namespace ps2_stubs
 
     void sceVif1PkAddGsAD(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         const uint32_t stateAddr = getRegU32(ctx, 4);
         uint32_t currentAddr = 0u;
         if (!tryReadWordFromGuest(rdram, runtime, stateAddr, currentAddr))
@@ -1399,6 +1470,8 @@ namespace ps2_stubs
 
     void sceVif1PkAlign(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         alignPacketBuilderState(rdram,
                                 runtime,
                                 getRegU32(ctx, 4),
@@ -1408,6 +1481,8 @@ namespace ps2_stubs
 
     void sceVif1PkCall(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         const uint32_t stateAddr = getRegU32(ctx, 4);
         const uint32_t refAddr = getRegU32(ctx, 5) & 0x9FFFFFFFu;
         const uint32_t tagWord = getRegU32(ctx, 6) | 0x50000000u;
@@ -1426,6 +1501,8 @@ namespace ps2_stubs
 
     void sceVif1PkCloseDirectCode(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         const uint32_t stateAddr = getRegU32(ctx, 4);
         uint32_t currentAddr = 0u;
         uint32_t openAddr = 0u;
@@ -1452,12 +1529,16 @@ namespace ps2_stubs
 
     void sceVif1PkCloseGifTag(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         (void)ctx;
         closePacketGifTag(rdram, runtime, getRegU32(ctx, 4), 20u);
     }
 
     void sceVif1PkCnt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         const uint32_t stateAddr = getRegU32(ctx, 4);
         const uint32_t tagWord = getRegU32(ctx, 5) | 0x10000000u;
         const uint32_t packetAddr = terminatePacketBuilderState(rdram, ctx, runtime);
@@ -1475,6 +1556,8 @@ namespace ps2_stubs
 
     void sceVif1PkEnd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         const uint32_t stateAddr = getRegU32(ctx, 4);
         const uint32_t tagWord = getRegU32(ctx, 5) | 0x70000000u;
         const uint32_t packetAddr = terminatePacketBuilderState(rdram, ctx, runtime);
@@ -1492,12 +1575,16 @@ namespace ps2_stubs
 
     void sceVif1PkInit(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         initPacketBuilderState(rdram, ctx, runtime);
         writeGuestU32(rdram, runtime, getRegU32(ctx, 4) + 20u, 0u);
     }
 
     void sceVif1PkOpenDirectCode(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         const uint32_t stateAddr = getRegU32(ctx, 4);
         alignPacketBuilderState(rdram, runtime, stateAddr, 2u, 3u);
 
@@ -1515,17 +1602,23 @@ namespace ps2_stubs
 
     void sceVif1PkOpenGifTag(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         openPacketGifTag(rdram, ctx, runtime, getRegU32(ctx, 4), 20u);
     }
 
     void sceVif1PkReset(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         resetPacketBuilderState(rdram, ctx, runtime);
         writeGuestU32(rdram, runtime, getRegU32(ctx, 4) + 20u, 0u);
     }
 
     void sceVif1PkReserve(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         const uint32_t stateAddr = getRegU32(ctx, 4);
         const uint32_t wordCount = getRegU32(ctx, 5);
         uint32_t currentAddr = 0u;
@@ -1536,6 +1629,8 @@ namespace ps2_stubs
 
     void sceVif1PkTerminate(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (runtime) // GS state below must not overtake a deferred VIF1 job
+            ps2x::vif1defer::flush(runtime->memory());
         setReturnU32(ctx, terminatePacketBuilderState(rdram, ctx, runtime));
     }
 }

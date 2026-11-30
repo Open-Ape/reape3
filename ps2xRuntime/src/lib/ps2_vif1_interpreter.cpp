@@ -1,4 +1,11 @@
 // Based on Blackline Interactive implementation
+#include "ps2_vif1_deferred.h"
+#include "runtime/gs/ps2_gif_arbiter.h"
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
 #include "runtime/ps2_memory.h"
 #include <cstdio>
 #include <cstdlib>
@@ -39,6 +46,286 @@ namespace
     uint32_t s_vif1DirectRemainingQw = 0u;
     bool s_vif1DirectRemainingHl = false;
 
+    uint32_t pendingGifImageQwc(const uint8_t *data, uint32_t sizeBytes);
+}
+
+// ---- Deferred VIF1 processing (ps2_vif1_deferred.h) -----------------------------------------------------------
+namespace ps2x::vif1defer
+{
+    thread_local int g_pass = 0;
+    bool g_pending = false;
+    bool g_inFlight = false;
+    VIFRegisters g_guestRegs{};
+    bool g_guestPath3Masked = false;
+    thread_local bool t_onWorker = false;
+    RuntimeHooks g_hooks;
+    uint32_t g_kickFbrst = 0u;
+    bool g_jobVpuSet = false;
+    uint32_t g_jobVpuBits = 0u;
+
+    namespace
+    {
+        struct ParserState
+        {
+            VIFRegisters regs{};
+            uint32_t directQw = 0u;
+            bool directHl = false;
+            uint32_t path2ImageQwc = 0u;
+            bool path2DirectHl = false;
+            bool path3Masked = false;
+        };
+        struct Job
+        {
+            std::vector<uint8_t> data;
+            ParserState before;      // parser state at the kick, before the registers-only pass
+            VIFRegisters guestRegs{}; // what the registers-only pass ended with
+            bool guestPath3Masked = false;
+            std::vector<std::pair<uint32_t, uint32_t>> writes; // guest VIF1 register writes since the kick
+            PS2Memory *memory = nullptr;                        // the memory the job belongs to
+            std::chrono::steady_clock::time_point queuedAt{};
+        };
+        Job g_job;
+        bool g_flushing = false;
+        void *g_kickContext = nullptr;
+
+        // The worker thread: runs one job at a time (the full pass), the EE waits for it at the next fence.
+        struct Worker
+        {
+            std::mutex mutex;
+            std::condition_variable wake, done;
+            bool hasJob = false, finished = false;
+            PS2Memory *memory = nullptr;
+            std::thread thread;
+            Worker()
+            {
+            }
+            ~Worker()
+            {
+                if (thread.joinable())
+                    thread.detach(); // process exit: nothing to hand back
+            }
+        };
+        Worker g_worker;
+
+        bool threadEnabled()
+        {
+            static const bool on = [] {
+                const char *value = std::getenv("PS2X_VIF1_THREAD");
+                const char *capture = std::getenv("PS2X_VU1_CAPTURE");
+                return value != nullptr && value[0] == '1' && (capture == nullptr || capture[0] == 0);
+            }();
+            return on;
+        }
+        uint64_t g_deferred = 0u, g_flushed = 0u, g_mismatches = 0u, g_replayedWrites = 0u;
+        double g_pendingSeconds = 0.0;
+        std::unordered_map<int, uint64_t> g_flushReasons; // physical address >> 12 of the access that waited (0 = kick)
+
+        ParserState capture(const PS2Memory &memory)
+        {
+            ParserState s;
+            s.regs = memory.vif1_regs;
+            s.directQw = s_vif1DirectRemainingQw;
+            s.directHl = s_vif1DirectRemainingHl;
+            s.path2ImageQwc = memory.m_vif1PendingPath2ImageQwc;
+            s.path2DirectHl = memory.m_vif1PendingPath2DirectHl;
+            s.path3Masked = memory.m_path3Masked;
+            return s;
+        }
+        void restore(PS2Memory &memory, const ParserState &s)
+        {
+            memory.vif1_regs = s.regs;
+            s_vif1DirectRemainingQw = s.directQw;
+            s_vif1DirectRemainingHl = s.directHl;
+            memory.m_vif1PendingPath2ImageQwc = s.path2ImageQwc;
+            memory.m_vif1PendingPath2DirectHl = s.path2DirectHl;
+            memory.m_path3Masked = s.path3Masked;
+        }
+    }
+
+    namespace
+    {
+        void restoreAndRun(PS2Memory &memory)
+        {
+            restore(memory, g_job.before);
+            g_pass = 2;
+            memory.processVIF1Data(g_job.data.data(), static_cast<uint32_t>(g_job.data.size()));
+            g_pass = 0;
+            if (memory.m_gifArbiter)
+                memory.m_gifArbiter->drain();
+        }
+
+        void workerMain()
+        {
+            t_onWorker = true;
+            for (;;)
+            {
+                PS2Memory *memory = nullptr;
+                {
+                    std::unique_lock<std::mutex> lock(g_worker.mutex);
+                    g_worker.wake.wait(lock, [] { return g_worker.hasJob; });
+                    g_worker.hasJob = false;
+                    memory = g_worker.memory;
+                }
+                restoreAndRun(*memory);
+                {
+                    std::lock_guard<std::mutex> lock(g_worker.mutex);
+                    g_worker.finished = true;
+                }
+                g_worker.done.notify_one();
+            }
+        }
+    }
+
+    bool enabled()
+    {
+        static const bool on = [] {
+            const char *value = std::getenv("PS2X_VIF1_DEFER");
+            return value != nullptr && value[0] == '1';
+        }();
+        return on;
+    }
+
+    bool tryDefer(PS2Memory &memory, std::vector<uint8_t> &data)
+    {
+        if (!enabled() || g_flushing || data.empty())
+            return false;
+        flush(memory); // one job at a time, in order
+        g_job.data.swap(data);
+        g_job.before = capture(memory);
+        g_pass = 1;
+        memory.processVIF1Data(g_job.data.data(), static_cast<uint32_t>(g_job.data.size()));
+        g_pass = 0;
+        g_job.guestRegs = memory.vif1_regs;
+        g_job.guestPath3Masked = memory.m_path3Masked;
+        g_job.writes.clear();
+        g_job.memory = &memory;
+        g_job.queuedAt = std::chrono::steady_clock::now();
+        g_jobVpuSet = false;
+        g_pending = true;
+        ++g_deferred;
+        if (threadEnabled() && g_hooks.currentContext != nullptr && g_hooks.readFbrst != nullptr)
+        {
+            g_kickContext = g_hooks.currentContext(g_hooks.user);
+            g_kickFbrst = g_kickContext != nullptr ? g_hooks.readFbrst(g_kickContext) : 0u;
+            // The guest view takes over before the worker touches the parser state.
+            g_guestRegs = memory.vif1_regs;
+            g_guestPath3Masked = memory.m_path3Masked;
+            g_inFlight = true;
+            {
+                std::lock_guard<std::mutex> lock(g_worker.mutex);
+                if (!g_worker.thread.joinable())
+                    g_worker.thread = std::thread(workerMain);
+                g_worker.memory = &memory;
+                g_worker.finished = false;
+                g_worker.hasJob = true;
+            }
+            g_worker.wake.notify_one();
+        }
+        return true;
+    }
+
+    void recordVif1Write(PS2Memory &memory, uint32_t address, uint32_t value)
+    {
+        if (!g_pending || g_flushing)
+            return;
+        // A reset with PATH3 masked releases held PATH3 packets: that GS output must stay behind the job's.
+        if (address == 0x10003C10u && (value & 1u) != 0u && memory.m_path3Masked)
+        {
+            flush(memory, 0x10003);
+            return;
+        }
+        g_job.writes.emplace_back(address, value);
+    }
+
+    void forget(PS2Memory &memory)
+    {
+        if (!g_pending || g_job.memory != &memory)
+            return;
+        if (g_inFlight)
+        {
+            std::unique_lock<std::mutex> lock(g_worker.mutex);
+            g_worker.done.wait(lock, [] { return g_worker.finished; });
+            g_inFlight = false;
+        }
+        g_pending = false;
+        g_job.data.clear();
+        g_job.memory = nullptr;
+    }
+
+    void flush(PS2Memory &caller, int reason)
+    {
+        if (!g_pending || g_flushing)
+            return;
+        (void)caller;
+        PS2Memory &memory = *g_job.memory; // the job runs against the memory it was queued on
+        g_flushing = true;
+        g_pending = false;
+        g_pendingSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - g_job.queuedAt).count();
+        ++g_flushReasons[reason];
+        ParserState shown;
+        if (g_inFlight)
+        {
+            {
+                std::unique_lock<std::mutex> lock(g_worker.mutex);
+                g_worker.done.wait(lock, [] { return g_worker.finished; });
+            }
+            g_inFlight = false;
+            shown.regs = g_guestRegs;
+            shown.path3Masked = g_guestPath3Masked;
+            if (g_jobVpuSet && g_hooks.applyVpuStat != nullptr && g_kickContext != nullptr)
+                g_hooks.applyVpuStat(g_kickContext, g_jobVpuBits);
+        }
+        else
+        {
+            shown = capture(memory);
+            restoreAndRun(memory);
+        }
+        ++g_flushed;
+        // The full pass must end where the registers-only pass ended ...
+        const bool regsSame = std::memcmp(&memory.vif1_regs, &g_job.guestRegs, sizeof(VIFRegisters)) == 0;
+        const bool path3Same = memory.m_path3Masked == g_job.guestPath3Masked;
+        // ... and with the guest's writes replayed in order, where the guest view is now.
+        for (const auto &write : g_job.writes)
+            memory.writeIORegister(write.first, write.second);
+        g_replayedWrites += g_job.writes.size();
+        const bool shownSame = std::memcmp(&memory.vif1_regs, &shown.regs, sizeof(VIFRegisters)) == 0 &&
+                               memory.m_path3Masked == shown.path3Masked;
+        if (!regsSame || !path3Same || !shownSame)
+        {
+            ++g_mismatches;
+            if (g_mismatches <= 20u)
+            {
+                std::fprintf(stderr, "[vif1-defer] MISMATCH #%llu (job %llu): stat 0x%x/0x%x mark 0x%x/0x%x top 0x%x/0x%x tops 0x%x/0x%x row0 0x%x/0x%x path3 %d/%d shown-changed=%d\n",
+                             static_cast<unsigned long long>(g_mismatches), static_cast<unsigned long long>(g_flushed),
+                             memory.vif1_regs.stat, g_job.guestRegs.stat, memory.vif1_regs.mark, g_job.guestRegs.mark,
+                             memory.vif1_regs.top, g_job.guestRegs.top, memory.vif1_regs.tops, g_job.guestRegs.tops,
+                             memory.vif1_regs.row[0], g_job.guestRegs.row[0], memory.m_path3Masked ? 1 : 0,
+                             g_job.guestPath3Masked ? 1 : 0, shownSame ? 0 : 1);
+                if (!shownSame)
+                    std::fprintf(stderr, "[vif1-defer]   after %zu replayed writes: stat 0x%x / shown 0x%x, mark 0x%x / 0x%x\n",
+                                 g_job.writes.size(), memory.vif1_regs.stat, shown.regs.stat, memory.vif1_regs.mark,
+                                 shown.regs.mark);
+            }
+        }
+        if ((g_flushed & 0x3FFu) == 0u)
+        {
+            std::fprintf(stderr, "[vif1-defer] deferred=%llu flushed=%llu mismatches=%llu replayed-writes=%llu mean-pending=%.0fus waits:",
+                         static_cast<unsigned long long>(g_deferred), static_cast<unsigned long long>(g_flushed),
+                         static_cast<unsigned long long>(g_mismatches), static_cast<unsigned long long>(g_replayedWrites),
+                         1e6 * g_pendingSeconds / 1024.0);
+            for (const auto &r : g_flushReasons)
+                std::fprintf(stderr, " %05x=%llu", r.first, static_cast<unsigned long long>(r.second));
+            std::fputs("\n", stderr);
+            g_flushReasons.clear();
+            g_pendingSeconds = 0.0;
+        }
+        g_job.data.clear();
+        g_flushing = false;
+    }
+}
+
+namespace
+{
     uint32_t pendingGifImageQwc(const uint8_t *data, uint32_t sizeBytes)
     {
         if (!data || sizeBytes < 16u)
@@ -350,6 +637,8 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
     // uploaded "NOP, DIRECT n" as the first 8 bytes of every texture and CLUT).
     const auto submitPath2 = [this](const uint8_t *payload, uint32_t qw, bool directHl)
     {
+        if (ps2x::vif1defer::g_pass == 1)
+            return; // registers-only pass: the deferred pass sends it (its image-split state is restored then)
         uint32_t doneQw = 0u;
         if (m_vif1PendingPath2ImageQwc != 0u)
         {
@@ -429,7 +718,8 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             // Device interrupt status is latched independently of the EE mask.
             // The scheduler delivers it after command processing, never by
             // writing a game's completion flag directly.
-            m_ioRegisters[0x1000F000u] |= 1u << 5u; // INTC_STAT: VIF1
+            if (ps2x::vif1defer::g_pass != 2) // a deferred pass: the registers-only pass latched it at the kick
+                m_ioRegisters[0x1000F000u] |= 1u << 5u; // INTC_STAT: VIF1
         }
 
         if (opcode == VIF_NOP)
@@ -472,7 +762,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             // VIF command docs: MSKPATH3 uses IMMEDIATE bit 15.
             const bool wasMasked = m_path3Masked;
             m_path3Masked = (imm & 0x8000u) != 0u;
-            if (wasMasked && !m_path3Masked)
+            if (wasMasked && !m_path3Masked && ps2x::vif1defer::g_pass != 1)
                 flushMaskedPath3Packets();
             continue;
         }
@@ -502,7 +792,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
             vif1_regs.stat ^= (1u << 7); // toggle DBF
 
-            if (m_vu1MscalCallback)
+            if (m_vu1MscalCallback && ps2x::vif1defer::g_pass != 1)
                 m_vu1MscalCallback(startPC, runTop, runItop);
             continue;
         }
@@ -520,7 +810,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
             vif1_regs.stat ^= (1u << 7); // toggle DBF
 
-            if (m_vu1MscntCallback)
+            if (m_vu1MscntCallback && ps2x::vif1defer::g_pass != 1)
                 m_vu1MscntCallback(runTop, runItop);
             continue;
         }
@@ -560,7 +850,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 uint32_t copyBytes = mpgBytes;
                 if (destAddr + copyBytes > PS2_VU1_CODE_SIZE)
                     copyBytes = PS2_VU1_CODE_SIZE - destAddr;
-                if (pos + copyBytes <= sizeBytes)
+                if (pos + copyBytes <= sizeBytes && ps2x::vif1defer::g_pass != 1)
                 {
                     std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
                     markVU1CodeModified();
@@ -869,7 +1159,8 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     if (!handledFormat && decoded && !maskEnable && (vif1_regs.mode == 0u || vif1_regs.mode == 3u))
                     {
                         uint32_t copyBytes = (bytesPerVector < 16u) ? bytesPerVector : 16u;
-                        std::memcpy(m_vu1Data + destOff, srcVec, copyBytes);
+                        if (ps2x::vif1defer::g_pass != 1)
+                            std::memcpy(m_vu1Data + destOff, srcVec, copyBytes);
                         continue;
                     }
 
@@ -921,7 +1212,8 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                         lanes[field] = writeVal;
                     }
 
-                    std::memcpy(m_vu1Data + destOff, lanes, sizeof(lanes));
+                    if (ps2x::vif1defer::g_pass != 1)
+                        std::memcpy(m_vu1Data + destOff, lanes, sizeof(lanes));
                 }
             }
             pos += totalBytes;

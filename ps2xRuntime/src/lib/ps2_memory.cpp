@@ -1,3 +1,4 @@
+#include "ps2_vif1_deferred.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_address.h"
 #include "runtime/gs/gs_frontend.h"
@@ -350,6 +351,7 @@ PS2Memory::PS2Memory()
 
 PS2Memory::~PS2Memory()
 {
+    ps2x::vif1defer::forget(*this);
     if (m_rdram)
     {
         delete[] m_rdram;
@@ -399,6 +401,7 @@ PS2Memory::~PS2Memory()
 
 bool PS2Memory::initialize(size_t ramSize)
 {
+    ps2x::vif1defer::flush(*this); // a queued VIF1 job runs before the memory is set up again
     auto cleanup = [this]()
     {
         delete[] m_rdram;
@@ -633,6 +636,129 @@ bool PS2Memory::isScratchpad(uint32_t address) const
     return ps2IsScratchpadAddress(address);
 }
 
+
+// ---- Measurement only: how much a VIF1 worker thread could overlap with the EE (PS2X_VIF1_OVERLAP=1) ----------------
+// For each DMA channel 1 kick it measures W, the host time spent processing it (VIF1 parsing, VU1 runs, GS submits),
+// and T, the host time from the end of the kick to the EE's first access to something a worker would own (VIF1 /
+// GIF registers, the VIF1 FIFO, channel 1 registers, VU1 memory, GS privileged registers, or the next channel 1 kick).
+// min(W, T) summed is an upper bound of what moving that work to another thread could save. Printed every 10 s.
+namespace
+{
+    struct Vif1Overlap
+    {
+        bool enabled = false;
+        bool open = false;
+        std::chrono::steady_clock::time_point kickEnd{}, lastReport = std::chrono::steady_clock::now();
+        double work = 0.0;            // W of the open kick (seconds)
+        double sumWork = 0.0, sumOverlap = 0.0, sumGap = 0.0;
+        uint64_t kicks = 0, ch2Kicks = 0, fences[8] = {};
+        std::unordered_map<uint64_t, uint64_t> fenceSites; // (write << 32 | physical address) -> count
+        Vif1Overlap()
+        {
+            const char *e = std::getenv("PS2X_VIF1_OVERLAP");
+            enabled = e != nullptr && e[0] == '1';
+        }
+        static int classify(uint32_t phys)
+        {
+            if (phys >= 0x10003000u && phys < 0x10003100u) return 0; // GIF registers
+            if (phys >= 0x10003C00u && phys < 0x10004000u) return 1; // VIF1 registers
+            if (phys >= 0x10005000u && phys < 0x10005010u) return 2; // VIF1 FIFO
+            if (phys >= 0x10009000u && phys < 0x10009100u) return 3; // channel 1 registers
+            if (phys >= 0x11008000u && phys < 0x11010000u) return 4; // VU1 code / data
+            if (phys >= 0x12000000u && phys < 0x12002000u) return 5; // GS privileged
+            return -1;
+        }
+        void fence(int reason)
+        {
+            if (!open)
+                return;
+            const double gap = std::chrono::duration<double>(std::chrono::steady_clock::now() - kickEnd).count();
+            sumGap += gap;
+            sumOverlap += gap < work ? gap : work;
+            ++fences[reason];
+            open = false;
+        }
+        void report()
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration<double>(now - lastReport).count() < 10.0)
+                return;
+            const double window = std::chrono::duration<double>(now - lastReport).count();
+            lastReport = now;
+            std::fprintf(stderr, "[vif1-overlap] window=%.1fs kicks=%llu ch2=%llu work=%.3fs (%.1f%%) overlap-bound=%.3fs (%.1f%%) mean-gap=%.1fus fences gif=%llu vif1reg=%llu fifo=%llu ch1=%llu vu1mem=%llu gspriv=%llu nextkick=%llu\n",
+                         window, static_cast<unsigned long long>(kicks), static_cast<unsigned long long>(ch2Kicks),
+                         sumWork, 100.0 * sumWork / window, sumOverlap, 100.0 * sumOverlap / window,
+                         kicks ? 1e6 * sumGap / kicks : 0.0,
+                         static_cast<unsigned long long>(fences[0]), static_cast<unsigned long long>(fences[1]),
+                         static_cast<unsigned long long>(fences[2]), static_cast<unsigned long long>(fences[3]),
+                         static_cast<unsigned long long>(fences[4]), static_cast<unsigned long long>(fences[5]),
+                         static_cast<unsigned long long>(fences[6]));
+            for (const auto &site : fenceSites)
+                std::fprintf(stderr, "[vif1-overlap]   first touch %s 0x%08x x%llu\n", (site.first >> 32) ? "write" : "read ",
+                             static_cast<unsigned>(site.first), static_cast<unsigned long long>(site.second));
+            fenceSites.clear();
+            sumWork = sumOverlap = sumGap = 0.0;
+            kicks = ch2Kicks = 0;
+            for (uint64_t &f : fences)
+                f = 0;
+        }
+    };
+    Vif1Overlap g_vif1Overlap;
+
+    // An EE access to physical I/O / VU address `phys` (reads and writes alike).
+    inline void vif1OverlapAccess(uint32_t address, bool write = false)
+    {
+        if (!g_vif1Overlap.enabled || !g_vif1Overlap.open)
+            return;
+        const int reason = Vif1Overlap::classify(address & 0x1FFFFFFFu);
+        // PS2X_VIF1_OVERLAP_MARK=1: assume reads of VIF1_MARK are answered from a pre-scan (do not count as a fence).
+        static const bool s_markPredicted = [] {
+            const char *e = std::getenv("PS2X_VIF1_OVERLAP_MARK");
+            return e != nullptr && e[0] == '1';
+        }();
+        if (s_markPredicted && !write && (address & 0x1FFFFFFFu) == 0x10003C30u)
+            return;
+        // With the same switch: writes to VIF1 registers are assumed to go into the ordered queue (no fence).
+        if (s_markPredicted && write && reason == 1)
+            return;
+        // ... and channel 1 register reads are answered from the pre-scan's chain walk (instant completion).
+        if (s_markPredicted && !write && reason == 3)
+            return;
+        if (reason >= 0)
+        {
+            ++g_vif1Overlap.fenceSites[(static_cast<uint64_t>(write) << 32) | (address & 0x1FFFFFFFu)];
+            g_vif1Overlap.fence(reason);
+        }
+    }
+
+    // Wraps the processing of a channel 1 kick (constructed before it, destroyed after it).
+    struct Vif1KickTimer
+    {
+        bool active;
+        std::chrono::steady_clock::time_point start;
+        explicit Vif1KickTimer(bool kick) : active(kick && g_vif1Overlap.enabled)
+        {
+            if (active)
+            {
+                g_vif1Overlap.fence(6);
+                start = std::chrono::steady_clock::now();
+            }
+        }
+        ~Vif1KickTimer()
+        {
+            if (!active)
+                return;
+            const auto end = std::chrono::steady_clock::now();
+            g_vif1Overlap.work = std::chrono::duration<double>(end - start).count();
+            g_vif1Overlap.sumWork += g_vif1Overlap.work;
+            ++g_vif1Overlap.kicks;
+            g_vif1Overlap.kickEnd = end;
+            g_vif1Overlap.open = true;
+            g_vif1Overlap.report();
+        }
+    };
+}
+
 uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t &offset, uint32_t &limit)
 {
     return const_cast<uint8_t *>(static_cast<const PS2Memory *>(this)->mapVuMemory(physAddr, size, offset, limit));
@@ -777,6 +903,8 @@ int32_t PS2Memory::tlbProbe(uint32_t vpn) const
 
 uint8_t PS2Memory::read8(uint32_t address)
 {
+    if ((address & 0x1FFFFFFFu) >= 0x10000000u)
+        { ps2x::vif1defer::access(*this, address); vif1OverlapAccess(address); }
     const bool scratch = isScratchpad(address);
     uint32_t physAddr = translateAddress(address);
 
@@ -808,6 +936,8 @@ uint8_t PS2Memory::read8(uint32_t address)
 
 uint16_t PS2Memory::read16(uint32_t address)
 {
+    if ((address & 0x1FFFFFFFu) >= 0x10000000u)
+        { ps2x::vif1defer::access(*this, address); vif1OverlapAccess(address); }
     if (address & 1)
     {
         throw std::runtime_error("Unaligned 16-bit read at address: 0x" + std::to_string(address));
@@ -843,6 +973,8 @@ uint16_t PS2Memory::read16(uint32_t address)
 
 uint32_t PS2Memory::read32(uint32_t address)
 {
+    if ((address & 0x1FFFFFFFu) >= 0x10000000u)
+        { ps2x::vif1defer::access(*this, address); vif1OverlapAccess(address); }
     if (address & 3)
     {
         throw std::runtime_error("Unaligned 32-bit read at address: 0x" + std::to_string(address));
@@ -891,6 +1023,8 @@ uint32_t PS2Memory::read32(uint32_t address)
 
 uint64_t PS2Memory::read64(uint32_t address)
 {
+    if ((address & 0x1FFFFFFFu) >= 0x10000000u)
+        { ps2x::vif1defer::access(*this, address); vif1OverlapAccess(address); }
     if (address & 7)
     {
         throw std::runtime_error("Unaligned 64-bit read at address: 0x" + std::to_string(address));
@@ -938,6 +1072,8 @@ uint64_t PS2Memory::read64(uint32_t address)
 
 __m128i PS2Memory::read128(uint32_t address)
 {
+    if ((address & 0x1FFFFFFFu) >= 0x10000000u)
+        { ps2x::vif1defer::access(*this, address); vif1OverlapAccess(address); }
     if (address & 15)
     {
         throw std::runtime_error("Unaligned 128-bit read at address: 0x" + std::to_string(address));
@@ -979,6 +1115,8 @@ __m128i PS2Memory::read128(uint32_t address)
 
 void PS2Memory::write8(uint32_t address, uint8_t value)
 {
+    if ((address & 0x1FFFFFFFu) >= 0x10000000u)
+        { ps2x::vif1defer::access(*this, address, true); vif1OverlapAccess(address, true); }
     const bool scratch = isScratchpad(address);
     uint32_t physAddr = translateAddress(address);
 
@@ -1018,6 +1156,8 @@ void PS2Memory::write8(uint32_t address, uint8_t value)
 
 void PS2Memory::write16(uint32_t address, uint16_t value)
 {
+    if ((address & 0x1FFFFFFFu) >= 0x10000000u)
+        { ps2x::vif1defer::access(*this, address, true); vif1OverlapAccess(address, true); }
     if (address & 1)
     {
         throw std::runtime_error("Unaligned 16-bit write at address: 0x" + std::to_string(address));
@@ -1060,6 +1200,12 @@ void PS2Memory::write16(uint32_t address, uint16_t value)
 
 void PS2Memory::write32(uint32_t address, uint32_t value)
 {
+    const uint32_t overlapPhys = address & 0x1FFFFFFFu;
+    if (overlapPhys == 0x1000A000u && (value & 0x100u) != 0u && g_vif1Overlap.enabled)
+        ++g_vif1Overlap.ch2Kicks;
+    else if (overlapPhys >= 0x10000000u && !(overlapPhys == 0x10009000u && (value & 0x100u) != 0u))
+        { ps2x::vif1defer::access(*this, address, true, true); vif1OverlapAccess(address, true); }
+    const Vif1KickTimer overlapKick(overlapPhys == 0x10009000u && (value & 0x100u) != 0u);
     if (address & 3)
     {
         throw std::runtime_error("Unaligned 32-bit write at address: 0x" + std::to_string(address));
@@ -1120,6 +1266,8 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
 
 void PS2Memory::write64(uint32_t address, uint64_t value)
 {
+    if ((address & 0x1FFFFFFFu) >= 0x10000000u)
+        { ps2x::vif1defer::access(*this, address, true); vif1OverlapAccess(address, true); }
     if (address & 7)
     {
         throw std::runtime_error("Unaligned 64-bit write at address: 0x" + std::to_string(address));
@@ -1176,6 +1324,8 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
 
 void PS2Memory::write128(uint32_t address, __m128i value)
 {
+    if ((address & 0x1FFFFFFFu) >= 0x10000000u)
+        { ps2x::vif1defer::access(*this, address, true); vif1OverlapAccess(address, true); }
     if (address & 15)
     {
         throw std::runtime_error("Unaligned 128-bit write at address: 0x" + std::to_string(address));
@@ -1345,64 +1495,77 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     if (address >= 0x10003C00u && address < 0x10003E00u)
     {
         m_vifWriteCount.fetch_add(1, std::memory_order_relaxed);
+        if (ps2x::vif1defer::g_pending)
+            ps2x::vif1defer::recordVif1Write(*this, address, value);
 
+        // While a deferred job runs on the worker, the guest's writes go to the guest view (and are replayed onto
+        // the parser state when the job is finished).
+        VIFRegisters &vregs = ps2x::vif1defer::guestVif1(*this);
         switch (address)
         {
         case 0x10003C10u:     // VIF1_FBRST
             if (value & 0x1u) // RST
             {
-                const bool wasPath3Masked = m_path3Masked;
-                std::memset(&vif1_regs, 0, sizeof(vif1_regs));
-                m_vif1PendingPath2ImageQwc = 0u;
-                m_vif1PendingPath2DirectHl = false;
-                m_path3Masked = false;
-                if (wasPath3Masked)
-                    flushMaskedPath3Packets();
+                if (ps2x::vif1defer::g_inFlight)
+                {
+                    std::memset(&vregs, 0, sizeof(vregs));
+                    ps2x::vif1defer::g_guestPath3Masked = false;
+                }
+                else
+                {
+                    const bool wasPath3Masked = m_path3Masked;
+                    std::memset(&vif1_regs, 0, sizeof(vif1_regs));
+                    m_vif1PendingPath2ImageQwc = 0u;
+                    m_vif1PendingPath2DirectHl = false;
+                    m_path3Masked = false;
+                    if (wasPath3Masked)
+                        flushMaskedPath3Packets();
+                }
             }
             if (value & 0x8u) // STC
             {
-                vif1_regs.stat &= ~((1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 12) | (1u << 13));
+                vregs.stat &= ~((1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 12) | (1u << 13));
             }
             break;
         case 0x10003C30u:
-            vif1_regs.mark = value & 0xFFFFu;
-            vif1_regs.stat &= ~(1u << 6); // clear MRK flag on CPU write
+            vregs.mark = value & 0xFFFFu;
+            vregs.stat &= ~(1u << 6); // clear MRK flag on CPU write
             break;
         case 0x10003C20u:
-            vif1_regs.err = value & 0x7u;
+            vregs.err = value & 0x7u;
             break;
         case 0x10003C40u:
-            vif1_regs.cycle = value & 0xFFFFu;
+            vregs.cycle = value & 0xFFFFu;
             break;
         case 0x10003C50u:
-            vif1_regs.mode = value & 0x3u;
+            vregs.mode = value & 0x3u;
             break;
         case 0x10003C60u:
-            vif1_regs.num = value & 0xFFu;
+            vregs.num = value & 0xFFu;
             break;
         case 0x10003C70u:
-            vif1_regs.mask = value;
+            vregs.mask = value;
             break;
         case 0x10003C80u:
-            vif1_regs.code = value;
+            vregs.code = value;
             break;
         case 0x10003C90u:
-            vif1_regs.itops = value & 0x3FFu;
+            vregs.itops = value & 0x3FFu;
             break;
         case 0x10003CA0u:
-            vif1_regs.base = value & 0x3FFu;
+            vregs.base = value & 0x3FFu;
             break;
         case 0x10003CB0u:
-            vif1_regs.ofst = value & 0x3FFu;
+            vregs.ofst = value & 0x3FFu;
             break;
         case 0x10003CC0u:
-            vif1_regs.tops = value & 0x3FFu;
+            vregs.tops = value & 0x3FFu;
             break;
         case 0x10003CD0u:
-            vif1_regs.itop = value & 0x3FFu;
+            vregs.itop = value & 0x3FFu;
             break;
         case 0x10003CE0u:
-            vif1_regs.top = value & 0x3FFu;
+            vregs.top = value & 0x3FFu;
             break;
         default:
             break;
@@ -1925,6 +2088,10 @@ void PS2Memory::completeDmacChannel(uint32_t channelBase, uint32_t cause)
 
 void PS2Memory::processPendingTransfers()
 {
+    // PATH3 / VIF0 / non-chain VIF1 work after a deferred VIF1 job keeps its order behind that job.
+    if (ps2x::vif1defer::g_pending &&
+        (!m_pendingGifTransfers.empty() || !m_pendingVif0Transfers.empty()))
+        ps2x::vif1defer::flush(*this);
     const bool hadGif = !m_pendingGifTransfers.empty();
     uint32_t observedGifQwc = 0u;
     for (const auto &transfer : m_pendingGifTransfers)
@@ -2069,7 +2236,11 @@ void PS2Memory::processPendingTransfers()
     {
         if (!p.chainData.empty())
         {
-            processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
+            if (!ps2x::vif1defer::tryDefer(*this, p.chainData))
+            {
+                ps2x::vif1defer::flush(*this); // keep order with an earlier deferred job
+                processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
+            }
         }
         else if (p.qwc > 0)
         {
@@ -2122,7 +2293,7 @@ void PS2Memory::processPendingTransfers()
     }
     m_pendingVif1Transfers.clear();
 
-    if (m_gifArbiter)
+    if (m_gifArbiter && !ps2x::vif1defer::g_inFlight) // the worker drains its own output
         m_gifArbiter->drain();
 
     static constexpr uint32_t GIF_CHANNEL = 0x1000A000;
@@ -2544,23 +2715,24 @@ int PS2Memory::pollDmaRegisters()
 uint32_t PS2Memory::readIORegister(uint32_t address)
 {
     // VIF commands update live device state, not the CPU-write shadow map.
+    const VIFRegisters &vif1View = ps2x::vif1defer::guestVif1(*this);
     switch(address)
     {
-    case 0x10003C00u: return vif1_regs.stat;
-    case 0x10003C10u: return vif1_regs.fbrst;
-    case 0x10003C20u: return vif1_regs.err;
-    case 0x10003C30u: return vif1_regs.mark;
-    case 0x10003C40u: return vif1_regs.cycle;
-    case 0x10003C50u: return vif1_regs.mode;
-    case 0x10003C60u: return vif1_regs.num;
-    case 0x10003C70u: return vif1_regs.mask;
-    case 0x10003C80u: return vif1_regs.code;
-    case 0x10003C90u: return vif1_regs.itops;
-    case 0x10003CA0u: return vif1_regs.base;
-    case 0x10003CB0u: return vif1_regs.ofst;
-    case 0x10003CC0u: return vif1_regs.tops;
-    case 0x10003CD0u: return vif1_regs.itop;
-    case 0x10003CE0u: return vif1_regs.top;
+    case 0x10003C00u: return vif1View.stat;
+    case 0x10003C10u: return vif1View.fbrst;
+    case 0x10003C20u: return vif1View.err;
+    case 0x10003C30u: return vif1View.mark;
+    case 0x10003C40u: return vif1View.cycle;
+    case 0x10003C50u: return vif1View.mode;
+    case 0x10003C60u: return vif1View.num;
+    case 0x10003C70u: return vif1View.mask;
+    case 0x10003C80u: return vif1View.code;
+    case 0x10003C90u: return vif1View.itops;
+    case 0x10003CA0u: return vif1View.base;
+    case 0x10003CB0u: return vif1View.ofst;
+    case 0x10003CC0u: return vif1View.tops;
+    case 0x10003CD0u: return vif1View.itop;
+    case 0x10003CE0u: return vif1View.top;
     default: break;
     }
     size_t timerIndex = 0u;
@@ -2625,7 +2797,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
         // effective PATH3 mask controlled by the VIF1 MSKPATH3 command.
         stat = (stat & ~0xFu) |
                (mode & 0x1u) |
-               (m_path3Masked ? 0x2u : 0u) |
+               (ps2x::vif1defer::guestPath3Masked(*this) ? 0x2u : 0u) |
                (mode & 0x4u) |
                (ctrl & 0x8u);
         return stat;
