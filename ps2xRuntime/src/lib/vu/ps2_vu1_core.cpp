@@ -3283,7 +3283,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         // pc after <startSeconds>, and dumps vu1_trace_code.bin / vu1_trace_data.bin at the trigger.
         // PS2X_VU_EXEC_TRACE_VU0 traces VU0 microprograms (VCALLMS) instead of VU1.
         static const Unit s_traceUnit = std::getenv("PS2X_VU_EXEC_TRACE_VU0") != nullptr ? Unit::VU0 : Unit::VU1;
-        if (m_unit == s_traceUnit)
+        static const bool s_execTraceEnv = std::getenv("PS2X_VU1_EXEC_TRACE") != nullptr; // else the block does nothing
+        if (s_execTraceEnv && m_unit == s_traceUnit)
         {
             struct ExecTrace
             {
@@ -3381,12 +3382,13 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         const bool hasUpperWrite = upperWrite.reg != 0u;
         const bool hasLowerWrite = lowerWrite.reg != 0u && decoded.suppressedLowerVf != lowerWrite.reg;
         const bool hasDistinctLowerWrite = hasLowerWrite && (!hasUpperWrite || lowerWrite.reg != upperWrite.reg);
-        float oldUpperVf[4]{};
-        float newUpperVf[4]{};
-        float oldLowerVf[4]{};
-        float newLowerVf[4]{};
-        float oldAcc[4]{};
-        float newAcc[4]{};
+        // Only used on the reference path (!eagerRegisters), where each is written before it is read.
+        float oldUpperVf[4];
+        float newUpperVf[4];
+        float oldLowerVf[4];
+        float newLowerVf[4];
+        float oldAcc[4];
+        float newAcc[4];
         if (!eagerRegisters)
         {
             if (hasUpperWrite)
