@@ -35,6 +35,26 @@ namespace
         }
     };
 
+    // Creates the call thread the way the emulator does and records the priority it was given.
+    struct PriorityExecutor final : IopGuestExecutor
+    {
+        IopKernel &kernel;
+        std::vector<uint32_t> priorities;
+        explicit PriorityExecutor(IopKernel &k) : kernel(k) {}
+
+        uint32_t executeGuestFunction(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override { return 0u; }
+        std::optional<uint32_t> executeRpcFunction(uint32_t function, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                   uint32_t gp, uint32_t borrowedStackTop) override
+        {
+            const int id = kernel.createRpcCallThread(function, gp, a0, a1, a2, a3, borrowedStackTop);
+            const auto *thread = kernel.findThread(id);
+            priorities.push_back(thread ? thread->priority : 0u);
+            if (id != 0)
+                kernel.releaseModuleStartThread(id);
+            return 0u;
+        }
+    };
+
     constexpr uint32_t kServerData = 0x10200u;
     constexpr uint32_t kFunction = 0x10300u;
     constexpr uint32_t kBuffer = 0x10400u;
@@ -179,6 +199,34 @@ void register_ps2_iop_rpc_loopstack_tests()
             t.IsTrue(reused != 0u, "the freed stack block is reused by the heap");
             (void)rpc.handleRpc(request(kSid), executor);
             t.Equals(executor.stacks.back(), 0u, "a freed (and reused) stack is never borrowed");
+        });
+
+        tc.Run("an RPC handler runs at the priority of the server thread parked in sceSifRpcLoop", [](TestCase &t)
+        {
+            // sifman runs a handler on the server thread itself, so the handler has that thread's priority.
+            // A driver's lower-priority worker threads must not pre-empt it.
+            iop_test::Host host;
+            IopMemory memory;
+            IopKernel kernel(memory);
+            IopRpcBridge rpc(host, memory, kernel);
+            rpc.reset();
+            const uint32_t code[2] = {0x03E00008u, 0u}; // jr ra; nop
+            t.IsTrue(memory.writeRam(kFunction, code, sizeof(code)), "stage handler code");
+            PriorityExecutor executor(kernel);
+            constexpr uint32_t kSid = 0x13579BDFu;
+            registerServer(rpc, memory, kSid, kQueueData, kServerData);
+
+            (void)rpc.handleRpc(request(kSid), executor);
+            t.Equals(executor.priorities.back(), 0x28u, "no parked server thread: the default call priority");
+
+            const ParkedServer parked = parkServerThread(kernel, memory, rpc, kQueueData); // created with priority 0x20
+            t.IsTrue(parked.thread != 0, "server thread created and parked");
+            (void)rpc.handleRpc(request(kSid), executor);
+            t.Equals(executor.priorities.back(), 0x20u, "the call thread takes the parked server thread's priority");
+
+            const int unrelated = kernel.createRpcCallThread(kFunction, 0u, 0u, 0u, 0u, 0u, 0u);
+            const auto *thread = kernel.findThread(unrelated);
+            t.Equals(thread ? thread->priority : 0u, 0x28u, "the priority does not leak into a later, unrelated call thread");
         });
 
         tc.Run("An RPC call thread on a borrowed stack never frees it", [](TestCase &t)

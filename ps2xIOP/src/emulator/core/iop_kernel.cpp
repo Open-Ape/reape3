@@ -796,7 +796,8 @@ namespace ps2x::iop::detail
         if (it == m_threads.end()) return 0;
         it->second.cpu.gpr[6] = a2;
         it->second.cpu.gpr[7] = a3;
-        it->second.priority = it->second.initialPriority = 0x28u;
+        it->second.priority = it->second.initialPriority = m_rpcCallPriority != 0u ? m_rpcCallPriority : 0x28u;
+        m_rpcCallPriority = 0u; // applies to this call thread only
         return id;
     }
 

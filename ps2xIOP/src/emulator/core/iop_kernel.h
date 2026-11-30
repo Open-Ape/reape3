@@ -65,6 +65,10 @@ namespace ps2x::iop::detail
         // borrowedStackTop != 0: run on that stack (owned by a sleeping server thread; never freed here).
         [[nodiscard]] int createRpcCallThread(uint32_t entry, uint32_t gp,
             uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t borrowedStackTop = 0u);
+        // Priority of the next RPC call thread (0 = the default). sifman runs an RPC handler on the server
+        // thread that sleeps in sceSifRpcLoop, so the handler must have that thread's priority: a driver's
+        // lower-priority workers then cannot pre-empt it, exactly as on the console.
+        void setRpcCallPriority(uint32_t priority) noexcept { m_rpcCallPriority = priority; }
         [[nodiscard]] const IopThread *findThread(int id) const noexcept;
         void releaseModuleStartThread(int id);
         void suspendModuleStartThread(int id) noexcept;
@@ -111,6 +115,7 @@ namespace ps2x::iop::detail
         std::map<int, Semaphore> m_semaphores;
         std::map<int, EventFlag> m_eventFlags;
         uint32_t m_nextThreadId = 1;
+        uint32_t m_rpcCallPriority = 0u;
         uint32_t m_nextSemaphoreId = 1;
         uint32_t m_nextEventFlagId = 1;
         IopThread *m_currentThread = nullptr;

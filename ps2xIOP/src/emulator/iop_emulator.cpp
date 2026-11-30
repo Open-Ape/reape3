@@ -133,6 +133,11 @@ namespace ps2x::iop::detail
             spu2.attachClock(&totalCycles);
             spu2.reset();
             memory.attachSpu2(&spu2);
+            spu2.setTraceContext([](void *user) -> uint64_t {
+                const Impl &self = *static_cast<const Impl *>(user);
+                const uint64_t thread = static_cast<uint32_t>(self.kernel.currentThreadId());
+                return (thread << 32u) | (self.activeCpu ? self.activeCpu->pc : 0u);
+            }, this);
             kernel.reset();
             modules.clear();
             imports.reset();
@@ -913,6 +918,7 @@ namespace ps2x::iop::detail
             ModuleLoadResult result{true, -1, -1};
             const IopImageLoadResult loaded = IopModuleLoader::load(image, memory, moduleCursor);
             moduleCursor = loaded.nextModuleCursor;
+            memory.setModuleEnd(moduleCursor);
             if (!loaded)
             {
                 if (loaded.error == IopImageLoadError::InvalidElf)
@@ -1047,6 +1053,7 @@ namespace ps2x::iop::detail
         uint32_t nextModuleId = 1;
         uint32_t moduleCursor = kModuleLoadBase;
         uint64_t totalCycles = 0;
+        uint64_t lastAudioFlush = 0;
         uint64_t totalInstructions = 0;
         uint32_t threadTraceCount = 0u;
         uint32_t sifDmaTraceCount = 0u;
@@ -1097,6 +1104,12 @@ namespace ps2x::iop::detail
         m_impl->eeCycleCarry = total % 8u;
         if (iopCycles)
             m_impl->runCycles(iopCycles);
+        // Hand the SPU2 output to the host about every 5 ms of emulated time (256 samples).
+        if (m_impl->totalCycles - m_impl->lastAudioFlush >= 256u * 768u || m_impl->totalCycles < m_impl->lastAudioFlush)
+        {
+            m_impl->lastAudioFlush = m_impl->totalCycles;
+            m_impl->spu2.flush();
+        }
     }
 
     RpcResult IopEmulator::handleRpc(const RpcRequest &request)
@@ -1140,7 +1153,19 @@ namespace ps2x::iop::detail
 
     uint32_t IopEmulator::allocateMemory(uint32_t size, uint32_t alignment)
     {
-        return m_impl->memory.allocate(size, alignment);
+        const uint32_t address = m_impl->memory.allocate(size, alignment);
+        if (address == 0u && std::getenv("PS2X_SIF_DMA_TRACE") != nullptr)
+        {
+            // Diagnostic: the memory map at a failed host-side allocation.
+            std::vector<IopMemory::Allocation> blocks = m_impl->memory.allocations();
+            std::sort(blocks.begin(), blocks.end(), [](const auto &a, const auto &b) { return a.address < b.address; });
+            std::fprintf(stderr, "[iop-heap] allocation of 0x%x failed; modules end at 0x%x, %u blocks, largest free 0x%x:",
+                         size, m_impl->moduleCursor, static_cast<unsigned>(blocks.size()), m_impl->memory.maxFreeMemory());
+            for (const auto &block : blocks)
+                std::fprintf(stderr, " %x+%x", block.address, block.size);
+            std::fputc(10, stderr);
+        }
+        return address;
     }
 
     bool IopEmulator::freeMemory(uint32_t address)

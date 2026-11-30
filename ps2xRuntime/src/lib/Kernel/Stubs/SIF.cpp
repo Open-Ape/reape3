@@ -257,6 +257,14 @@ namespace ps2_stubs
             return data[0];
         }
 
+        // Opt-in diagnostic (PS2X_SIF_DMA_TRACE=1): IOP heap requests made by the EE and their results.
+        void traceIopHeap(const char *what, uint32_t argument, uint32_t result)
+        {
+            static const bool trace = std::getenv("PS2X_SIF_DMA_TRACE") != nullptr;
+            if (trace)
+                std::fprintf(stderr, "[sif-heap] %s arg=0x%x -> 0x%x\n", what, argument, result);
+        }
+
         RawRpcServer bindRawRpcServer(PS2Runtime *runtime, uint32_t sid)
         {
             // ROM iopheap/loadfile have direct runtime APIs already. Other SIDs
@@ -313,8 +321,8 @@ namespace ps2_stubs
             bool handled=false;
             if (server.sid==0x80000003u && sendSize>=4u)
             {
-                if (function==1u) { result[0]=static_cast<int32_t>(runtime->allocateIopMemory(argumentWord(0),64u)); handled=true; }
-                else if (function==2u) { result[0]=runtime->freeIopMemory(argumentWord(0)) ? 0 : -1; handled=true; }
+                if (function==1u) { result[0]=static_cast<int32_t>(runtime->allocateIopMemory(argumentWord(0),64u)); handled=true; traceIopHeap("rpc-alloc", argumentWord(0), static_cast<uint32_t>(result[0])); }
+                else if (function==2u) { result[0]=runtime->freeIopMemory(argumentWord(0)) ? 0 : -1; handled=true; traceIopHeap("rpc-free", argumentWord(0), static_cast<uint32_t>(result[0])); }
                 else if (function==4u && sendSize>=12u)
                 {
                     // The original retail sender at 0x43DE88 carries
@@ -325,6 +333,7 @@ namespace ps2_stubs
                     else if (argumentWord(8)==0u && mode==1u) allocation=PS2IopTransport::allocateHigh(runtime,size,64u);
                     result[0]=static_cast<int32_t>(allocation);
                     handled=true;
+                    traceIopHeap(mode==1u ? "rpc-alloc-high" : "rpc-alloc-sys", size, allocation);
                 }
             }
             else if (server.sid==0x80000006u && function==0xFFu && sendSize==0u)
@@ -658,7 +667,9 @@ namespace ps2_stubs
     {
         (void)rdram;
         const uint32_t reqSize = getRegU32(ctx, 4);
-        setReturnU32(ctx, runtime ? runtime->allocateIopMemory(reqSize, 64u) : 0u);
+        const uint32_t allocation = runtime ? runtime->allocateIopMemory(reqSize, 64u) : 0u;
+        traceIopHeap("sceSifAllocIopHeap", reqSize, allocation);
+        setReturnU32(ctx, allocation);
     }
 
     void sceSifAllocSysMemory(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -1071,6 +1082,19 @@ namespace ps2_stubs
                 }
                 const uint32_t sizeBytes = static_cast<uint32_t>(xfer.size);
                 std::vector<uint8_t> payload(sizeBytes);
+                {
+                    // Opt-in diagnostic: PS2X_SIF_DMA_TRACE=1 lists EE -> IOP transfers (capped).
+                    static const bool trace = std::getenv("PS2X_SIF_DMA_TRACE") != nullptr;
+                    static uint32_t lines = 0u;
+                    if (trace && lines < 600u)
+                    {
+                        ++lines;
+                        uint32_t head[3] = {};
+                        (void)readEeRange(rdram, xfer.src, head, std::min<uint32_t>(sizeBytes, sizeof(head)));
+                        std::fprintf(stderr, "[sif-dma] src=0x%x dest=0x%x size=0x%x attr=0x%x head=%08x %08x %08x\n", xfer.src,
+                                     xfer.dest, sizeBytes, static_cast<uint32_t>(xfer.attr), head[0], head[1], head[2]);
+                    }
+                }
                 if (!readEeRange(rdram, xfer.src, payload.data(), sizeBytes) || !runtime->writeIopMemory(xfer.dest, payload.data(), payload.size()))
                 {
                     ok = false;

@@ -7,7 +7,7 @@ scripts that produced it are not published, there is no launcher yet, and the re
 program and no game files.
 
 The goal is behaviour identical to a real PS2, and in the long run a matching decompilation. My own build is
-not there yet: it is slow and has no sound (see the status below).
+not there yet: it is slow, and its sound has no reverb yet (see the status below).
 
 Open-Ape is an unofficial project. It is not affiliated with or endorsed by Sony Interactive Entertainment.
 Ape Escape is the property of Sony Interactive Entertainment; the names Ape Escape and PlayStation are used
@@ -15,8 +15,9 @@ here only to identify the game and the console this software targets.
 
 ## Status
 
-This table describes my own build as I tested it on 2026-11-29. That build includes parts that are not in this
-repository (see below the table), so it is not what a checkout gives you.
+This table describes my own build as I tested it on 2026-11-29 (sound: the same day, after the baseline).
+That build includes parts that are not in this repository (see below the table), so it is not what a checkout
+gives you.
 
 | Area | State |
 |---|---|
@@ -24,7 +25,7 @@ repository (see below the table), so it is not what a checkout gives you.
 | Title, name entry, character select, tutorial stage, hub | Reached and played |
 | Saving and loading (memory card) | Works: the game's own card code runs; saving at the hub and loading back were verified |
 | Controller | Tested with a PS5 DualSense; follows the controller that was last used |
-| Sound | **No audio output yet.** The game's sound driver runs, but nothing is decoded or played |
+| Sound | Plays. The game's own sound driver runs against an emulated SPU2. A 73-second recording (logos, title, loading a save, hub) was judged correct by ear. **No reverb yet**, so it is drier than a PS2. At the current speed, live playback comes in bursts with gaps |
 | Speed | **Slow.** With the optional GPU renderer and the GS render thread: about 12% of real PS2 speed in the hub and about 30% at the character select (about 25% there with the CPU renderer) |
 | Rest of the game | Not tested |
 
@@ -66,7 +67,8 @@ C++ by a tool and runs against a runtime that stands in for the console.
    BGTZ, BGEZ and their likely and link variants) compared 32 bits where the PS2's CPU compares 64. The
    recompiler now emits the 64-bit test, with a regression test. I found out that my build had this bug from
    the fix list of Yuukii-i/ApeEscape3_Recomp. Others will be listed here as they are found.
-2. **Sound**: decode and play what the game's sound driver already produces.
+2. **Sound**: first version done (voices, envelopes, volumes, mixing, output). Still missing: reverb, which
+   the game uses, plus streamed sound input and the SPU2 interrupt, which it has not asked for so far.
 3. **Speed**: generated native code for the vector unit, verified bit-identical against the exact interpreter.
 
 **Track 2: matching decompilation (not started).** Source code that compiles back to the original game's code
@@ -120,5 +122,7 @@ GPL-3.0, the same as PS2Recomp. See [LICENSE](LICENSE).
 - parallel-gs by Hans-Kristian Arntzen (LGPL-3.0-or-later) and Granite (MIT), used through their public API for
   the optional GPU renderer.
 - FFmpeg for MPEG-2 decoding; raylib, Dear ImGui and the other libraries upstream already uses.
+- The [psx-spx documentation](https://github.com/psx-spx/psx-spx.github.io) for the SPU's sample decoding,
+  Gaussian interpolation table, envelope and noise behaviour.
 - Most of the analysis and implementation was done with Claude Code (Anthropic), using the Claude Fable 5.2 and
   Claude Opus 5.5 models, directed and play-tested by me.

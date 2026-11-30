@@ -443,6 +443,20 @@ namespace ps2x::iop::detail
         if (relocate)
         {
             base = alignUp(moduleCursor, 0x100u);
+            // Heap blocks that overflowed into the module area (IopMemory::setModuleEnd) are skipped.
+            for (bool moved = true; moved;)
+            {
+                moved = false;
+                for (const auto &block : memory.allocations())
+                {
+                    if (base < block.address + block.size && block.address < base + span)
+                    {
+                        base = alignUp(block.address + block.size, 0x100u);
+                        moved = true;
+                        break;
+                    }
+                }
+            }
             if (base + span >= IopMemory::HeapBase)
             {
                 result.error = IopImageLoadError::ArenaExhausted;

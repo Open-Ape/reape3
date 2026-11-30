@@ -31,6 +31,37 @@ behaves:
 
 ### 2026-11-29 (after finding Yuukii-i/ApeEscape3_Recomp)
 
+- **Sound output** (roadmap item 2, first version). Three changes; the second and third are emulation faults
+  that silence had been hiding.
+  - `ps2xIOP/src/emulator/devices/iop_spu2.{h,cpp}`: the SPU2 model now produces audio. One sample per 768
+    IOP cycles for both cores: SPU-ADPCM decoding, pitch counter with 4-point Gaussian interpolation, pitch
+    modulation, noise, ADSR envelopes, voice and master volumes (direct and sweep), the dry mix, and core 0
+    feeding core 1. Sample decoding, the Gaussian table, the envelope and the noise generator follow the
+    hardware behaviour documented in the [psx-spx documentation](https://github.com/psx-spx/psx-spx.github.io) (Sound Processing Unit page); the
+    table itself is in `iop_spu2_gauss.inc`. The output goes to a sink (`ps2xIOP/include/ps2x/iop/iop_audio.h`),
+    which the runtime plays through raylib (`ps2xRuntime/src/lib/ps2_runtime.cpp`), and optionally to a WAV file
+    (`PS2X_AUDIO_WAV=<file>`). `PS2X_AUDIO_OUT=0` turns playback off.
+    Not modelled: reverb (the game enables it), core sound input (AutoDMA), the SPU2 interrupt, the key-on
+    delay, capture buffers, S/PDIF; ATTR bit 14 (mute) is not applied.
+    Tests: four new cases in `ps2xTest/src/ps2_iop_spu2_tests.cpp`. Their expected values come from a separate
+    small model I wrote from the same documentation, so they cross-check the implementation; they are not an
+    independent reference.
+  - `ps2xIOP/src/emulator/core/iop_kernel.{h,cpp}`, `services/iop_rpc.cpp`: an RPC handler now runs at the
+    priority of the server thread that sleeps in `sceSifRpcLoop`, as on the console, instead of a fixed low
+    priority. With the fixed priority the sound driver's worker thread pre-empted the driver's own set-up and
+    left the master volume at zero. Test in `ps2xTest/src/ps2_iop_rpc_loopstack_tests.cpp`; it failed before
+    the change and passes after it.
+  - `ps2xIOP/src/emulator/core/iop_memory.{h,cpp}`, `services/iop_module_loader.cpp`: the IOP heap can use the
+    space between the last loaded module and the heap base once the heap proper is full. Without it the game's
+    stream buffer requests failed, and its audio data and command packets both went to IOP address 0, which
+    gave a click every 1.2 seconds. Two new cases in `ps2xTest/src/ps2_iop_alloc_sif_tests.cpp`.
+  - Still open: the game's SIF command packets are written to IOP address 0, because it is never given an IOP
+    command buffer address.
+  - Opt-in diagnostics added: thread and pc on SPU2 register traces, `PS2X_SIF_DMA_TRACE=1`
+    (`ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp`).
+  - Checked in my game build: an automated run of boot, loading a save, the hub and the Data Desk menu behaved
+    as before; its 73 seconds of recorded audio have no clipping, and I listened to the recording and it
+    sounds correct. Reverb is missing. Live playback is in bursts because the game runs at 12 to 30% speed.
 - **Sign-test branches now compare 64 bits** (roadmap item 1). `ps2xRecomp/src/lib/control_flow_emitter.cpp`:
   BLEZ, BGTZ, BLTZ, BGEZ and their likely and link forms are emitted as a test of the full 64-bit register, as
   the R5900 does; they were emitted as 32-bit tests, unchanged from upstream PS2Recomp. New test in

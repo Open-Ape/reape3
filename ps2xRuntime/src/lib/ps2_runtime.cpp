@@ -13,6 +13,7 @@
 #include "ps2_host_backend.h"
 #include "ps2_iop_host.h"
 #include "ps2x/iop/iop_subsystem.h"
+#include "ps2x/iop/iop_audio.h"
 
 #include <iostream>
 #include <stdexcept>
@@ -36,6 +37,94 @@ namespace ps2_stubs
 {
     void resetSifState();
 }
+
+#if !defined(PLATFORM_VITA)
+// Host playback of the emulated SPU2 (ps2x/iop/iop_audio.h). The IOP thread pushes 48 kHz stereo frames
+// into a ring; raylib's audio thread pulls them. The game produces audio at the speed it is emulated,
+// so when emulation runs slower than real time the ring runs dry: playback then pauses (silence) and
+// resumes once a short run of audio is buffered again, instead of crackling on every callback.
+// PS2X_AUDIO_OUT=0 disables playback (the WAV dump PS2X_AUDIO_WAV is independent of this).
+namespace
+{
+    struct Spu2Playback
+    {
+        static constexpr size_t kCapacityFrames = 48000u;      // one second
+        static constexpr size_t kResumeFrames = 4800u;         // 100 ms buffered before (re)starting
+        std::mutex mutex;
+        std::vector<int16_t> ring = std::vector<int16_t>(kCapacityFrames * 2u);
+        size_t readFrame = 0u;
+        size_t frames = 0u;
+        bool draining = false;
+        bool started = false;
+        AudioStream stream{};
+    };
+    Spu2Playback s_spu2Playback;
+
+    void spu2PlaybackPush(void *, const int16_t *frames, size_t frameCount)
+    {
+        Spu2Playback &p = s_spu2Playback;
+        std::lock_guard<std::mutex> lock(p.mutex);
+        for (size_t i = 0; i < frameCount; ++i)
+        {
+            if (p.frames == Spu2Playback::kCapacityFrames)
+            {
+                // Emulation ahead of real time (fast-forward): drop the oldest frame.
+                p.readFrame = (p.readFrame + 1u) % Spu2Playback::kCapacityFrames;
+                --p.frames;
+            }
+            const size_t slot = (p.readFrame + p.frames) % Spu2Playback::kCapacityFrames;
+            p.ring[slot * 2u] = frames[i * 2u];
+            p.ring[slot * 2u + 1u] = frames[i * 2u + 1u];
+            ++p.frames;
+        }
+    }
+
+    void spu2PlaybackPull(void *buffer, unsigned int frameCount)
+    {
+        Spu2Playback &p = s_spu2Playback;
+        int16_t *out = static_cast<int16_t *>(buffer);
+        std::lock_guard<std::mutex> lock(p.mutex);
+        if (!p.draining && p.frames >= Spu2Playback::kResumeFrames)
+            p.draining = true;
+        unsigned int produced = 0u;
+        if (p.draining)
+        {
+            for (; produced < frameCount && p.frames != 0u; ++produced)
+            {
+                out[produced * 2u] = p.ring[p.readFrame * 2u];
+                out[produced * 2u + 1u] = p.ring[p.readFrame * 2u + 1u];
+                p.readFrame = (p.readFrame + 1u) % Spu2Playback::kCapacityFrames;
+                --p.frames;
+            }
+            if (p.frames == 0u)
+                p.draining = false;
+        }
+        std::memset(out + produced * 2u, 0, static_cast<size_t>(frameCount - produced) * 2u * sizeof(int16_t));
+    }
+
+    void startSpu2Playback()
+    {
+        const char *setting = std::getenv("PS2X_AUDIO_OUT");
+        if ((setting && setting[0] == '0') || !IsAudioDeviceReady() || s_spu2Playback.started)
+            return;
+        s_spu2Playback.stream = LoadAudioStream(ps2x::iop::kAudioSampleRate, 16, 2);
+        SetAudioStreamCallback(s_spu2Playback.stream, spu2PlaybackPull);
+        PlayAudioStream(s_spu2Playback.stream);
+        s_spu2Playback.started = true;
+        ps2x::iop::setAudioSink(spu2PlaybackPush, nullptr);
+    }
+
+    void stopSpu2Playback()
+    {
+        ps2x::iop::setAudioSink(nullptr, nullptr);
+        if (!s_spu2Playback.started)
+            return;
+        StopAudioStream(s_spu2Playback.stream);
+        UnloadAudioStream(s_spu2Playback.stream);
+        s_spu2Playback.started = false;
+    }
+}
+#endif
 
 #define ELF_MAGIC 0x464C457F // "\x7FELF" in little endian
 #define ET_EXEC 2            // Executable file
@@ -562,6 +651,7 @@ PS2Runtime::~PS2Runtime()
         m_audioBackend.stopAll();
         m_audioBackend.setAudioReady(false);
 #else
+        stopSpu2Playback();
         if (IsAudioDeviceReady())
         {
             CloseAudioDevice();
@@ -770,6 +860,7 @@ bool PS2Runtime::initialize(const char *title)
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
         InitAudioDevice();
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
+        startSpu2Playback();
 #endif
         SetTargetFPS(60);
         if (m_debugUiInitCallback)

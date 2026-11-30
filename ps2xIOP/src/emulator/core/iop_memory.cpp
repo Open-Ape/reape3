@@ -35,6 +35,7 @@ namespace ps2x::iop::detail
         m_hardware.clear();
         m_allocations.clear();
         m_heapCursor = HeapBase;
+        m_moduleEnd = HeapBase;
         m_interruptStatus = 0;
         m_interruptMask = 0;
         m_interruptControl = 1;
@@ -309,7 +310,7 @@ namespace ps2x::iop::detail
                     madr = physicalAddress(current->second) & (RamSize - 1u);
                 const uint64_t wanted = transferWords * sizeof(uint32_t);
                 const uint32_t bytes = static_cast<uint32_t>(std::min<uint64_t>(wanted, RamSize - madr));
-                m_spu2->dmaWrite(secondCore ? 1u : 0u, m_ram.data() + madr, bytes);
+                m_spu2->dmaWrite(secondCore ? 1u : 0u, m_ram.data() + madr, bytes, madr);
             }
             m_spu2->setStatusBits(secondCore ? 1u : 0u, 0x80u);
         }
@@ -347,7 +348,7 @@ namespace ps2x::iop::detail
         if (fixed)
         {
             const uint32_t address = *fixed;
-            if (address < HeapBase || address > HeapLimit || size > HeapLimit - address)
+            if (address < m_moduleEnd || address > HeapLimit || size > HeapLimit - address)
                 return 0u;
             for (const auto &block : m_allocations)
                 if (address < block.address + block.size && block.address < address + size)
@@ -376,7 +377,35 @@ namespace ps2x::iop::detail
                 break;
         }
         if (candidate > HeapLimit || size > HeapLimit - candidate)
-            return 0u;
+        {
+            // The heap proper is full: use the gap between the loaded modules and HeapBase, top down.
+            const uint32_t low = alignUp(m_moduleEnd, alignment);
+            if ((alignment & (alignment - 1u)) != 0u || size > HeapBase || HeapBase - size < low)
+                return 0u;
+            candidate = (HeapBase - size) & ~(alignment - 1u);
+            for (;;)
+            {
+                if (candidate < low)
+                    return 0u;
+                bool overlap = false;
+                for (const auto &block : m_allocations)
+                {
+                    if (candidate < block.address + block.size && block.address < candidate + size)
+                    {
+                        if (block.address < low + size)
+                            return 0u;
+                        candidate = (block.address - size) & ~(alignment - 1u);
+                        overlap = true;
+                        break;
+                    }
+                }
+                if (!overlap)
+                    break;
+            }
+            m_allocations.push_back({candidate, size});
+            markOwned(candidate, size);
+            return candidate;
+        }
         m_allocations.push_back({candidate, size});
         markOwned(candidate, size);
         m_heapCursor = std::max(m_heapCursor, candidate + size);
@@ -407,6 +436,11 @@ namespace ps2x::iop::detail
         }
     }
 
+    void IopMemory::setModuleEnd(uint32_t address) noexcept
+    {
+        m_moduleEnd = std::min(alignUp(address, 16u), HeapBase);
+    }
+
     bool IopMemory::freeAllocation(uint32_t address)
     {
         const auto block = std::find_if(m_allocations.begin(), m_allocations.end(),
@@ -424,19 +458,19 @@ namespace ps2x::iop::detail
     namespace
     {
         template <typename Visit>
-        void forEachFreeHeapBlock(const std::vector<IopMemory::Allocation> &allocations, Visit visit)
+        void forEachFreeHeapBlock(const std::vector<IopMemory::Allocation> &allocations, uint32_t low, Visit visit)
         {
             std::vector<std::pair<uint32_t, uint32_t>> used;
             used.reserve(allocations.size());
             for (const auto &block : allocations)
             {
-                const uint32_t begin = std::max(block.address, IopMemory::HeapBase);
+                const uint32_t begin = std::max(block.address, low);
                 const uint32_t end = std::min(block.address + block.size, IopMemory::HeapLimit);
                 if (begin < end)
                     used.emplace_back(begin, end);
             }
             std::sort(used.begin(), used.end());
-            uint32_t cursor = IopMemory::HeapBase;
+            uint32_t cursor = low;
             // Measure in allocate()'s 16-byte granularity, so QueryMaxFreeMemSize is always allocatable.
             const auto usable = [](uint32_t begin, uint32_t end)
             {
@@ -446,9 +480,23 @@ namespace ps2x::iop::detail
             };
             for (const auto &[begin, end] : used)
             {
+                // allocate() never places one block across HeapBase, so a free run is split there.
                 if (begin > cursor)
-                    visit(usable(cursor, begin));
+                {
+                    if (cursor < IopMemory::HeapBase && begin > IopMemory::HeapBase)
+                    {
+                        visit(usable(cursor, IopMemory::HeapBase));
+                        visit(usable(IopMemory::HeapBase, begin));
+                    }
+                    else
+                        visit(usable(cursor, begin));
+                }
                 cursor = std::max(cursor, end);
+            }
+            if (cursor < IopMemory::HeapBase)
+            {
+                visit(usable(cursor, IopMemory::HeapBase));
+                cursor = IopMemory::HeapBase;
             }
             if (cursor < IopMemory::HeapLimit)
                 visit(usable(cursor, IopMemory::HeapLimit));
@@ -458,14 +506,14 @@ namespace ps2x::iop::detail
     uint32_t IopMemory::maxFreeMemory() const
     {
         uint32_t largest = 0u;
-        forEachFreeHeapBlock(m_allocations, [&](uint32_t size) { largest = std::max(largest, size); });
+        forEachFreeHeapBlock(m_allocations, m_moduleEnd, [&](uint32_t size) { largest = std::max(largest, size); });
         return largest;
     }
 
     uint32_t IopMemory::totalFreeMemory() const
     {
         uint32_t total = 0u;
-        forEachFreeHeapBlock(m_allocations, [&](uint32_t size) { total += size; });
+        forEachFreeHeapBlock(m_allocations, m_moduleEnd, [&](uint32_t size) { total += size; });
         return total;
     }
 

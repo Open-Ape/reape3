@@ -44,6 +44,36 @@ namespace
         for (int i = 1; i < 8; ++i)
             spu.write16(phys(kData), 0u);
     }
+
+    // Routing used by the audio tests: voice 0 of core 0 to both dry outputs, core 0 into core 1, all masters open.
+    constexpr uint32_t kCore1 = 0xBF900400u;
+    void openMix(IopSpu2 &spu, uint16_t voiceLeft, uint16_t voiceRight)
+    {
+        spu.write16(phys(kCore0 + 0x000u), voiceLeft);   // VOLL voice 0
+        spu.write16(phys(kCore0 + 0x002u), voiceRight);  // VOLR voice 0
+        spu.write16(phys(kCore0 + 0x006u), 0x00FFu);     // ADSR1: fastest linear attack, slowest decay, sustain level 15
+        spu.write16(phys(kCore0 + 0x008u), 0x1FC0u);     // ADSR2: sustain rate 0x7F (holds), release shift 0 linear
+        spu.write16(phys(kCore0 + 0x188u), 0x0001u);     // VMIXL
+        spu.write16(phys(kCore0 + 0x190u), 0x0001u);     // VMIXR
+        spu.write16(phys(kCore0 + 0x198u), 0x0C00u);     // MMIX core 0: voices dry L+R
+        spu.write16(phys(kCore1 + 0x198u), 0x000Cu);     // MMIX core 1: external (core 0) dry L+R
+        spu.write16(phys(kCore0 + 0x760u), 0x3FFFu);     // MVOLL core 0
+        spu.write16(phys(kCore0 + 0x762u), 0x3FFFu);     // MVOLR core 0
+        spu.write16(phys(kCore0 + 0x788u), 0x3FFFu);     // MVOLL core 1
+        spu.write16(phys(kCore0 + 0x78Au), 0x3FFFu);     // MVOLR core 1
+        spu.write16(phys(kCore0 + 0x790u), 0x7FFEu);     // AVOLL core 1
+        spu.write16(phys(kCore0 + 0x792u), 0x7FFEu);     // AVOLR core 1
+    }
+
+    // One self-looping 16-byte block: header byte, flags 7 (loop start + end + repeat), then seven data halfwords.
+    void writeLoopBlock(IopSpu2 &spu, uint32_t address, uint8_t header, uint16_t firstData, uint16_t otherData)
+    {
+        setAddress(spu, kTsaHi, address);
+        spu.write16(phys(kData), static_cast<uint16_t>(header | (0x07u << 8u)));
+        spu.write16(phys(kData), firstData);
+        for (int i = 2; i < 8; ++i)
+            spu.write16(phys(kData), otherData);
+    }
 }
 
 void register_ps2_iop_spu2_tests()
@@ -157,6 +187,101 @@ void register_ps2_iop_spu2_tests()
             t.Equals(static_cast<uint32_t>(memory.read16(kTsaLo)), 0x4080u, "TSA advanced past the transfer");
             t.IsTrue((memory.read16(kStatus) & 0x80u) != 0u, "core status keeps the existing DMA bit");
             t.IsTrue(memory.takeDmaStart().has_value(), "the completion interrupt is still scheduled");
+        });
+
+        // Expected frames below come from a separate small model of the documented SPU formulas
+        // (ADPCM decode, Gaussian interpolation, envelope, volumes), not from this implementation.
+        tc.Run("SPU2 voice output: decode, interpolation, envelope and the core 0 -> core 1 mix", [](TestCase &t)
+        {
+            uint64_t clock = 0u;
+            IopSpu2 spu;
+            spu.attachClock(&clock);
+            writeLoopBlock(spu, 0x2000u, 0x00u, 0x7777u, 0x7777u); // filter 0, shift 0: every sample 0x7000
+            openMix(spu, 0x3FFFu, 0x2000u);
+            setAddress(spu, voiceAddr(0, 0), 0x2000u);
+            spu.write16(phys(voicePitch(0)), 0x1000u);
+            spu.write16(phys(kKeyOn), 0x0001u);
+            clock += 8u * 768u;
+            spu.flush();
+            const std::vector<int16_t> &out = spu.pendingOutput();
+            t.Equals(static_cast<uint32_t>(out.size()), 16u, "eight stereo frames for eight sample periods");
+            const int expected[8][2] = {{0, 0}, {1860, 929}, {21300, 10651}, {28550, 14276},
+                                        {28550, 14276}, {28550, 14276}, {28550, 14276}, {28550, 14276}};
+            bool same = out.size() == 16u;
+            for (size_t i = 0; same && i < 8u; ++i)
+                same = out[2u * i] == expected[i][0] && out[2u * i + 1u] == expected[i][1];
+            t.IsTrue(same, "frames match the reference values (attack ramp, then steady level; right at half volume)");
+            t.Equals(static_cast<uint32_t>(spu.read16(phys(kCore0 + 0x00Au))), 0x7FFFu, "ENVX reads the envelope level");
+        });
+
+        tc.Run("SPU2 ADPCM prediction filter is applied", [](TestCase &t)
+        {
+            uint64_t clock = 0u;
+            IopSpu2 spu;
+            spu.attachClock(&clock);
+            writeLoopBlock(spu, 0x2000u, 0x10u, 0x0001u, 0x0000u); // filter 1: one impulse, then the predictor decays it
+            openMix(spu, 0x3FFFu, 0x3FFFu);
+            setAddress(spu, voiceAddr(0, 0), 0x2000u);
+            spu.write16(phys(voicePitch(0)), 0x1000u);
+            spu.write16(phys(kKeyOn), 0x0001u);
+            clock += 12u * 768u;
+            spu.flush();
+            const std::vector<int16_t> &out = spu.pendingOutput();
+            const int expected[12] = {0, 261, 3005, 3819, 3580, 3357, 3146, 2949, 2764, 2590, 2428, 2276};
+            bool same = out.size() == 24u;
+            for (size_t i = 0; same && i < 12u; ++i)
+                same = out[2u * i] == expected[i] && out[2u * i + 1u] == expected[i];
+            t.IsTrue(same, "left and right frames match the reference values");
+        });
+
+        tc.Run("SPU2 key off releases the voice; it stops when the envelope reaches zero", [](TestCase &t)
+        {
+            uint64_t clock = 0u;
+            IopSpu2 spu;
+            spu.attachClock(&clock);
+            writeLoopBlock(spu, 0x2000u, 0x00u, 0x7777u, 0x7777u);
+            openMix(spu, 0x3FFFu, 0x3FFFu);
+            setAddress(spu, voiceAddr(0, 0), 0x2000u);
+            spu.write16(phys(voicePitch(0)), 0x1000u);
+            spu.write16(phys(kKeyOn), 0x0001u);
+            clock += 8u * 768u;
+            t.Equals(static_cast<uint32_t>(spu.read16(phys(kCore0 + 0x00Au))), 0x7FFFu, "sustaining at full level");
+            spu.write16(phys(kCore0 + 0x1A4u), 0x0001u); // KOFF
+            clock += 768u;
+            t.Equals(static_cast<uint32_t>(spu.read16(phys(kCore0 + 0x00Au))), 0x3FFFu, "linear release: one step of 0x4000");
+            clock += 768u;
+            t.Equals(static_cast<uint32_t>(spu.read16(phys(kCore0 + 0x00Au))), 0u, "envelope reached zero");
+            spu.flush();
+            spu.clearPendingOutput();
+            const uint32_t parked = readAddress(spu, voiceAddr(0, 8));
+            clock += 100u * kBlockCycles;
+            spu.flush();
+            bool silent = true;
+            for (int16_t value : spu.pendingOutput())
+                silent = silent && value == 0;
+            t.IsTrue(silent, "no output after the release");
+            t.Equals(readAddress(spu, voiceAddr(0, 8)), parked, "the stopped voice no longer advances");
+        });
+
+        tc.Run("SPU2 voice that is not routed to the dry mix is silent", [](TestCase &t)
+        {
+            uint64_t clock = 0u;
+            IopSpu2 spu;
+            spu.attachClock(&clock);
+            writeLoopBlock(spu, 0x2000u, 0x00u, 0x7777u, 0x7777u);
+            openMix(spu, 0x3FFFu, 0x3FFFu);
+            spu.write16(phys(kCore0 + 0x188u), 0x0000u); // VMIXL off
+            spu.write16(phys(kCore0 + 0x190u), 0x0000u); // VMIXR off
+            setAddress(spu, voiceAddr(0, 0), 0x2000u);
+            spu.write16(phys(voicePitch(0)), 0x1000u);
+            spu.write16(phys(kKeyOn), 0x0001u);
+            clock += 64u * 768u;
+            spu.flush();
+            bool silent = spu.pendingOutput().size() == 128u;
+            for (int16_t value : spu.pendingOutput())
+                silent = silent && value == 0;
+            t.IsTrue(silent, "64 silent frames");
+            t.Equals(static_cast<uint32_t>(spu.read16(phys(kEndx))), 1u, "the voice still plays and reports its loop end");
         });
     });
 }

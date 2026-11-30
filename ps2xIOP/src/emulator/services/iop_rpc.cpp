@@ -430,6 +430,7 @@ namespace ps2x::iop::detail
         }
 
         uint32_t borrowedStackTop = 0u;
+        uint32_t serverPriority = 0u; // priority of the server thread parked in sceSifRpcLoop, if any
         LoopStack *loopStack = nullptr;
         if (server.queue != 0u)
         {
@@ -452,8 +453,12 @@ namespace ps2x::iop::detail
                 loopStack = &found->second;
                 loopStack->busy = true;
                 borrowedStackTop = loopStack->top;
+                if (const IopThread *owner = m_kernel.findThread(loopStack->owner))
+                    serverPriority = owner->priority;
             }
         }
+        // The handler runs as the server thread would: with its stack and its priority.
+        m_kernel.setRpcCallPriority(serverPriority);
         const auto returned = executor.executeRpcFunction(server.function,
                                                                request.function,
                                                                server.buffer,
@@ -461,6 +466,7 @@ namespace ps2x::iop::detail
                                                                0u,
                                                                server.gp,
                                                                borrowedStackTop);
+        m_kernel.setRpcCallPriority(0u);
         if (loopStack && returned)
         {
             // Re-find: the handler may have registered servers (rehashing the map).

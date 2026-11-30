@@ -62,6 +62,14 @@ namespace ps2x::iop::detail
         [[nodiscard]] uint32_t allocate(uint32_t size, uint32_t alignment = 16u, std::optional<uint32_t> fixed = std::nullopt);
         [[nodiscard]] bool freeAllocation(uint32_t address);
         [[nodiscard]] uint32_t allocateHigh(uint32_t size, uint32_t alignment = 16u);
+        [[nodiscard]] const std::vector<Allocation> &allocations() const noexcept { return m_allocations; }
+        // End of the loaded modules. On the console modules and heap blocks share one pool; here modules
+        // are loaded upwards from the bottom and the heap starts at HeapBase, so the space between the
+        // last module and HeapBase would be lost. Once the heap proper is full, allocate() places blocks
+        // in that gap, highest address first, which leaves the room next to the modules for later loads
+        // (the module loader skips such blocks). Default: no gap (HeapBase).
+        void setModuleEnd(uint32_t address) noexcept;
+        [[nodiscard]] uint32_t moduleEnd() const noexcept { return m_moduleEnd; }
         [[nodiscard]] uint32_t maxFreeMemory() const;   // largest free heap block (QueryMaxFreeMemSize)
         [[nodiscard]] uint32_t totalFreeMemory() const; // sum of free heap blocks (QueryTotalFreeMemSize)
         // True when [address, address+size) lies in physical IOP RAM. SIF DMA can move any RAM, owned or not.
@@ -91,6 +99,7 @@ namespace ps2x::iop::detail
         std::unordered_map<uint32_t, uint32_t> m_hardware;
         std::vector<Allocation> m_allocations;
         uint32_t m_heapCursor = HeapBase;
+        uint32_t m_moduleEnd = HeapBase;
         uint32_t m_interruptStatus = 0;
         uint32_t m_interruptMask = 0;
         uint32_t m_interruptControl = 1;

@@ -35,7 +35,8 @@ controller backend, dispatcher) and they pass. I did not build the remaining tar
 
 - Boots the disc, plays the logos and opening movies with picture, and reaches the title, name entry, character
   select, the tutorial stage and the hub.
-- Sound: no audio output. The game's own sound driver runs on the emulated IOP against an SPU2 register and
+- Sound (as of the baseline; audio output was added afterwards, see the changelog): no audio output. The
+  game's own sound driver runs on the emulated IOP against an SPU2 register and
   voice-position model, so voices are keyed, music streams refill and movies advance on their audio clock, but
   nothing is decoded or sent to the host audio device.
 - Memory card: the game's own card code runs and is answered at the driver level from a host folder. Saving at

@@ -88,6 +88,45 @@ void register_ps2_iop_alloc_sif_tests()
             t.IsTrue(memory.allocate(largest, 16u) != 0u, "a block of the reported size can be allocated");
         });
 
+        tc.Run("a full heap continues in the gap between the loaded modules and the heap base", [](TestCase &t)
+        {
+            // AE3: modules end at 0x64400 while the heap proper (0x120000..0x1F0000) fills up; the game's
+            // 0x2D000 and 0x10000 sceSifAllocIopHeap requests got address 0 and its stream data went there.
+            IopMemory memory;
+            const uint32_t heap = IopMemory::HeapLimit - IopMemory::HeapBase;
+            t.Equals(memory.allocate(heap, 16u), IopMemory::HeapBase, "one block takes the whole heap proper");
+            t.Equals(memory.allocate(0x10000u, 64u), 0u, "without a module end there is no gap: the request fails");
+
+            memory.setModuleEnd(0x64400u);
+            t.Equals(memory.maxFreeMemory(), IopMemory::HeapBase - 0x64400u, "the gap is reported as free memory");
+            const uint32_t first = memory.allocate(0x2D000u, 64u);
+            t.Equals(first, IopMemory::HeapBase - 0x2D000u, "the gap is filled from its top, away from the modules");
+            const uint32_t second = memory.allocate(0x10000u, 64u);
+            t.Equals(second, first - 0x10000u, "the next block goes below the first");
+            t.IsTrue(memory.ownsRamRange(second, 0x10000u), "gap blocks are owned RAM like any heap block");
+            t.Equals(memory.totalFreeMemory(), second - 0x64400u, "free total shrinks by the two blocks");
+            t.IsTrue(memory.freeAllocation(first), "a gap block frees");
+            t.Equals(memory.allocate(0x2D000u, 64u), first, "and its hole is reused");
+            t.Equals(memory.allocate(IopMemory::HeapBase, 16u), 0u, "a request larger than the gap still fails");
+
+            memory.reset();
+            t.Equals(memory.moduleEnd(), IopMemory::HeapBase, "reset forgets the module end");
+        });
+
+        tc.Run("gap blocks never reach below the module end and the heap proper is still preferred", [](TestCase &t)
+        {
+            IopMemory memory;
+            memory.setModuleEnd(0x100000u); // gap of 0x20000
+            const uint32_t normal = memory.allocate(0x1000u, 16u);
+            t.Equals(normal, IopMemory::HeapBase, "while the heap proper has room it is used first");
+            const uint32_t heap = IopMemory::HeapLimit - IopMemory::HeapBase;
+            t.IsTrue(memory.allocate(heap - 0x1000u, 16u) != 0u, "fill the rest of the heap proper");
+            t.Equals(memory.allocate(0x18000u, 16u), IopMemory::HeapBase - 0x18000u, "first gap block");
+            t.Equals(memory.allocate(0x10000u, 16u), 0u, "what is left of the gap (0x8000) is too small");
+            t.Equals(memory.allocate(0x8000u, 16u), 0x100000u, "an exact fit ends at the module end");
+            t.Equals(memory.allocate(0x10u, 16u), 0u, "nothing is placed below the module end");
+        });
+
         tc.Run("SIF DMA ranges cover all physical IOP RAM, including address 0", [](TestCase &t)
         {
             t.IsTrue(IopMemory::isRamRange(0u, 49u), "IOP address 0 is RAM");
