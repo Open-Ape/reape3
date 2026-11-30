@@ -21,10 +21,15 @@ namespace ps2x::iop::detail
     // generator follow the published hardware behaviour of the PlayStation SPU (psx-spx documentation),
     // which the SPU2's voices share.
     //
+    // Reverb: voices routed to the effect ("wet") mix, and on core 1 the external input, feed each core's
+    // reverb unit, which works in the core's effect area of sound RAM (ESA..EEA) at half the sample rate,
+    // left and right on alternating samples, with the 39-tap resampling filter on its input and output.
+    // The formula and the filter are the documented ones (psx-spx, "SPU Reverb Formula"); the SPU2 uses the
+    // same unit with 20-bit sample addresses.
+    //
     // Not modelled (each is reported once on stderr the first time the guest asks for it):
-    // reverb / the effect ("wet") path, core sound-data input (AutoDMA) and its BVOL mix, the SPU2
-    // interrupt (IRQA), the key-on start delay, the capture buffers and S/PDIF. ATTR bit 14 (mute) is
-    // not applied.
+    // core sound-data input (AutoDMA) and its BVOL mix, the SPU2 interrupt (IRQA), the key-on start
+    // delay, the capture buffers and S/PDIF. ATTR bit 14 (mute) is not applied.
     //
     // Addresses are in 16-bit units, as on the SPU2: SSA/LSAX/NAX/TSA are 20-bit halfword addresses
     // (high register = bits 16..19, low register = bits 0..15). An ADPCM block is 16 bytes = 8 units and
@@ -67,6 +72,9 @@ namespace ps2x::iop::detail
         static constexpr uint32_t kRegTransferData = 0x1ACu;
         static constexpr uint32_t kRegAdmas = 0x1B0u;
         static constexpr uint32_t kRegVoiceAddr = 0x1C0u;   // + voice * 0xC: SSA hi/lo, LSAX hi/lo, NAX hi/lo
+        static constexpr uint32_t kRegEffectStart = 0x2E0u; // ESA hi/lo
+        static constexpr uint32_t kRegReverbAddr = 0x2E4u;  // 22 hi/lo address pairs, see ReverbAddress
+        static constexpr uint32_t kRegEffectEnd = 0x33Cu;   // EEA, high part only (low part reads as 0xFFFF)
         static constexpr uint32_t kRegEndx = 0x340u;        // voices 0..15, +2 voices 16..23
         static constexpr uint32_t kRegStatus = 0x344u;
         // Per-core volume block in the shared area: core 0 at 0x760, core 1 at 0x788 (absolute offsets).
@@ -74,6 +82,9 @@ namespace ps2x::iop::detail
         static constexpr uint32_t kRegMasterStride = 0x28u;
         static constexpr uint32_t kMasterVolL = 0x0u;
         static constexpr uint32_t kMasterVolR = 0x2u;
+        static constexpr uint32_t kMasterEffectVolL = 0x4u; // EVOLL: reverb output volume (plain signed 16-bit)
+        static constexpr uint32_t kMasterEffectVolR = 0x6u;
+        static constexpr uint32_t kMasterReverbVol = 0x14u; // vIIR, vCOMB1..4, vWALL, vAPF1, vAPF2, vLIN, vRIN
         static constexpr uint32_t kMasterExtVolL = 0x8u;    // AVOLL: external (core 0 -> core 1) input volume
         static constexpr uint32_t kMasterExtVolR = 0xAu;
         static constexpr uint32_t kMasterVolxL = 0x10u;
@@ -82,8 +93,12 @@ namespace ps2x::iop::detail
         // MMIX bits used here.
         static constexpr uint16_t kMmixVoiceDryL = 0x800u;
         static constexpr uint16_t kMmixVoiceDryR = 0x400u;
+        static constexpr uint16_t kMmixVoiceWetL = 0x200u;
+        static constexpr uint16_t kMmixVoiceWetR = 0x100u;
         static constexpr uint16_t kMmixExtDryL = 0x008u;
         static constexpr uint16_t kMmixExtDryR = 0x004u;
+        static constexpr uint16_t kMmixExtWetL = 0x002u;
+        static constexpr uint16_t kMmixExtWetR = 0x001u;
 
         // Receives interleaved stereo frames (left, right) at kSampleRate.
         using AudioSink = void (*)(void *user, const int16_t *frames, size_t frameCount);
@@ -175,6 +190,13 @@ namespace ps2x::iop::detail
             Volume masterRight;
             int32_t noiseTimer = 0;
             uint16_t noiseLevel = 0u;
+            // Reverb unit: position in the effect area (advances every second sample), which side this
+            // sample computes, and the input / output histories for the resampling filter.
+            uint32_t reverbPosition = 0u;
+            bool reverbRight = false;
+            uint32_t reverbHistoryIndex = 0u;
+            std::array<std::array<int16_t, 64>, 2> reverbInput{};
+            std::array<std::array<int16_t, 64>, 2> reverbOutput{};
         };
 
         [[nodiscard]] uint64_t now() const noexcept { return m_clock ? *m_clock : 0u; }
@@ -192,6 +214,7 @@ namespace ps2x::iop::detail
         void finishBlock(Core &state, uint32_t voiceIndex);
         void tickAdsr(Voice &voice);
         void stepNoise(uint32_t coreIndex);
+        void stepReverb(uint32_t coreIndex, int32_t inputLeft, int32_t inputRight, int32_t &outLeft, int32_t &outRight);
         static void tickVolume(Volume &volume);
         static void writeVolume(Volume &volume, uint16_t value);
         static bool tickEnvelope(int32_t &level, uint32_t &counter, uint32_t rate, bool exponential, bool decreasing,

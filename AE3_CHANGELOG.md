@@ -31,6 +31,18 @@ behaves:
 
 ### 2026-11-29 (after finding Yuukii-i/ApeEscape3_Recomp)
 
+- **Reverb.** `ps2xIOP/src/emulator/devices/iop_spu2.{h,cpp}`: each core's reverb unit now runs. Voices routed
+  to the effect mix (and, on core 1, the external input) go through the documented reverb formula in the
+  core's effect area of sound RAM, at half the sample rate with the 39-tap resampling filter, and come back
+  scaled by EVOL. Formula and filter are from the psx-spx documentation. Three details it leaves open are my
+  choices and are not checked against a console: the output gain after upsampling, which side is computed on
+  which sample, and the register order of one address pair (dLDIFF / dRDIFF). ATTR bit 7 gates only the
+  writes to the effect area.
+  Tests: two new cases in `ps2xTest/src/ps2_iop_spu2_tests.cpp`; the expected values come from
+  `ps2xTest/reference/spu2_reverb_reference.py`, a separate model I wrote from the same documentation (a
+  cross-check, not an independent reference).
+  Checked in my game build: the same automated run behaved as before, 73 seconds of audio without clipping,
+  and I can hear the reverb in the recording.
 - **Sound output** (roadmap item 2, first version). Three changes; the second and third are emulation faults
   that silence had been hiding.
   - `ps2xIOP/src/emulator/devices/iop_spu2.{h,cpp}`: the SPU2 model now produces audio. One sample per 768

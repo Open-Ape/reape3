@@ -43,9 +43,28 @@ namespace ps2x::iop::detail
         // Frames kept when nobody collects the output.
         constexpr size_t kMaxPendingValues = 2u * 48000u * 8u;
 
-        constexpr uint32_t kNoteReverb = 1u << 0u;
         constexpr uint32_t kNoteIrq = 1u << 1u;
         constexpr uint32_t kNoteAutoDma = 1u << 2u;
+
+        // Reverb address registers, in register order (each a 20-bit sample offset; psx-spx names).
+        enum ReverbAddress : uint32_t
+        {
+            dAPF1, dAPF2, mLSAME, mRSAME, mLCOMB1, mRCOMB1, mLCOMB2, mRCOMB2, dLSAME, dRSAME, mLDIFF, mRDIFF,
+            mLCOMB3, mRCOMB3, mLCOMB4, mRCOMB4, dLDIFF, dRDIFF, mLAPF1, mRAPF1, mLAPF2, mRAPF2,
+        };
+        // Reverb volume registers, in register order from kMasterReverbVol.
+        enum ReverbVolume : uint32_t
+        {
+            vIIR, vCOMB1, vCOMB2, vCOMB3, vCOMB4, vWALL, vAPF1, vAPF2, vLIN, vRIN,
+        };
+        // 39-tap FIR used to resample the reverb unit's input and output (psx-spx, "Reverb Buffer Resampling").
+        constexpr int32_t kReverbFir[39] = {
+            -0x0001, 0x0000, 0x0002, 0x0000, -0x000A, 0x0000, 0x0023, 0x0000,
+            -0x0067, 0x0000, 0x010A, 0x0000, -0x0268, 0x0000, 0x0534, 0x0000,
+            -0x0B90, 0x0000, 0x2806, 0x4000, 0x2806, 0x0000, -0x0B90, 0x0000,
+            0x0534, 0x0000, -0x0268, 0x0000, 0x010A, 0x0000, -0x0067, 0x0000,
+            0x0023, 0x0000, -0x000A, 0x0000, 0x0002, 0x0000, -0x0001,
+        };
 
         // SPU-ADPCM prediction filters (fixed point, 6 fractional bits).
         constexpr int32_t kFilter0[5] = {0, 60, 115, 98, 122};
@@ -369,12 +388,17 @@ namespace ps2x::iop::detail
         }
         case kRegAttr:
             m_regs[rel / 2u] = value;
-            if (value & 0x0080u)
-                noteUnmodelled(kNoteReverb, "reverb / effect path (ATTR bit 7 set)");
             if (value & 0x0040u)
                 noteUnmodelled(kNoteIrq, "SPU2 interrupt (ATTR bit 6 set)");
             spu2Trace("set ATTR c%u = 0x%04x thread=%u t=%llu", core, value, static_cast<unsigned>(traceContext() >> 32u),
                       static_cast<unsigned long long>(now()));
+            return;
+        case kRegEffectStart:
+        case kRegEffectStart + 2u:
+            // Writing ESA also moves the reverb unit to the start of the effect area.
+            m_regs[rel / 2u] = value;
+            m_cores[core].reverbPosition = 0u;
+            spu2Trace("set ESA c%u = 0x%05x", core, composedAddress(core, kRegEffectStart));
             return;
         case kRegAdmas:
             m_regs[rel / 2u] = value;
@@ -556,8 +580,13 @@ namespace ps2x::iop::detail
         const uint32_t dryLeftMask = reg32(coreIndex, kRegVmixL);
         const uint32_t dryRightMask = reg32(coreIndex, kRegVmixR);
 
+        const uint32_t wetLeftMask = reg32(coreIndex, kRegVmixEL);
+        const uint32_t wetRightMask = reg32(coreIndex, kRegVmixER);
+
         int32_t dryLeft = 0;
         int32_t dryRight = 0;
+        int32_t wetLeft = 0;
+        int32_t wetRight = 0;
         int32_t previous = 0;
         for (uint32_t v = 0; v < kVoices; ++v)
         {
@@ -573,10 +602,16 @@ namespace ps2x::iop::detail
             const uint32_t bit = 1u << v;
             const int32_t output = stepVoice(coreIndex, v, (pitchModulation & bit) ? previous + 0x8000 : -1, (noise & bit) != 0u);
             previous = output;
+            const int32_t left = (output * voice.volumeLeft.level) >> 15;
+            const int32_t right = (output * voice.volumeRight.level) >> 15;
             if (dryLeftMask & bit)
-                dryLeft += (output * voice.volumeLeft.level) >> 15;
+                dryLeft += left;
             if (dryRightMask & bit)
-                dryRight += (output * voice.volumeRight.level) >> 15;
+                dryRight += right;
+            if (wetLeftMask & bit)
+                wetLeft += left;
+            if (wetRightMask & bit)
+                wetRight += right;
         }
 
         tickVolume(state.masterLeft);
@@ -584,6 +619,8 @@ namespace ps2x::iop::detail
         const uint16_t mmix = reg(coreIndex, kRegMmix);
         int32_t mixLeft = (mmix & kMmixVoiceDryL) ? clamp16(dryLeft) : 0;
         int32_t mixRight = (mmix & kMmixVoiceDryR) ? clamp16(dryRight) : 0;
+        int32_t effectLeft = (mmix & kMmixVoiceWetL) ? clamp16(wetLeft) : 0;
+        int32_t effectRight = (mmix & kMmixVoiceWetR) ? clamp16(wetRight) : 0;
         if (coreIndex == 1u)
         {
             // Core 0's output is core 1's external input, scaled by core 1's AVOL. AVOL is a plain signed
@@ -591,11 +628,25 @@ namespace ps2x::iop::detail
             const uint32_t master = kRegMasterBase + kRegMasterStride;
             const int32_t extVolLeft = static_cast<int16_t>(m_regs[(master + kMasterExtVolL) / 2u]);
             const int32_t extVolRight = static_cast<int16_t>(m_regs[(master + kMasterExtVolR) / 2u]);
+            const int32_t extLeft = (externalLeft * extVolLeft) >> 15;
+            const int32_t extRight = (externalRight * extVolRight) >> 15;
             if (mmix & kMmixExtDryL)
-                mixLeft += (externalLeft * extVolLeft) >> 15;
+                mixLeft += extLeft;
             if (mmix & kMmixExtDryR)
-                mixRight += (externalRight * extVolRight) >> 15;
+                mixRight += extRight;
+            if (mmix & kMmixExtWetL)
+                effectLeft += extLeft;
+            if (mmix & kMmixExtWetR)
+                effectRight += extRight;
         }
+
+        // The reverb unit's output, scaled by EVOL, joins the dry mix before the master volume.
+        int32_t reverbLeft = 0;
+        int32_t reverbRight = 0;
+        stepReverb(coreIndex, clamp16(effectLeft), clamp16(effectRight), reverbLeft, reverbRight);
+        const uint32_t masterBase = kRegMasterBase + coreIndex * kRegMasterStride;
+        mixLeft += (reverbLeft * static_cast<int16_t>(m_regs[(masterBase + kMasterEffectVolL) / 2u])) >> 15;
+        mixRight += (reverbRight * static_cast<int16_t>(m_regs[(masterBase + kMasterEffectVolR) / 2u])) >> 15;
         outLeft = clamp16((clamp16(mixLeft) * state.masterLeft.level) >> 15);
         outRight = clamp16((clamp16(mixRight) * state.masterRight.level) >> 15);
     }
@@ -819,6 +870,98 @@ namespace ps2x::iop::detail
         const uint32_t rate = volume.reg & 0x7Fu;
         tickEnvelope(volume.level, volume.counter, rate, (volume.reg & 0x4000u) != 0u, (volume.reg & 0x2000u) != 0u,
                      (volume.reg & 0x1000u) != 0u, rate == 0x7Fu);
+    }
+
+    void IopSpu2::stepReverb(uint32_t coreIndex, int32_t inputLeft, int32_t inputRight, int32_t &outLeft, int32_t &outRight)
+    {
+        Core &state = m_cores[coreIndex];
+        const uint32_t history = state.reverbHistoryIndex;
+        state.reverbInput[0][history] = static_cast<int16_t>(inputLeft);
+        state.reverbInput[1][history] = static_cast<int16_t>(inputRight);
+
+        const uint32_t start = composedAddress(coreIndex, kRegEffectStart);
+        const uint32_t end = ((static_cast<uint32_t>(reg(coreIndex, kRegEffectEnd)) & 0xFu) << 16u) | 0xFFFFu;
+        const uint32_t side = state.reverbRight ? 1u : 0u;
+        int32_t result = 0;
+        if (end >= start)
+        {
+            const uint32_t size = end - start + 1u;
+            if (state.reverbPosition >= size)
+                state.reverbPosition = 0u;
+            const auto address = [&](uint32_t which, int32_t adjust = 0) -> uint32_t
+            {
+                const uint32_t offset = composedAddress(coreIndex, kRegReverbAddr + which * 4u);
+                return start + (state.reverbPosition + offset + static_cast<uint32_t>(static_cast<int32_t>(size) + adjust)) % size;
+            };
+            const auto sample = [&](uint32_t halfword) -> int32_t { return static_cast<int16_t>(m_ram[halfword & kAddressMask]); };
+            const auto volume = [&](uint32_t which) -> int32_t
+            {
+                const uint32_t base = kRegMasterBase + coreIndex * kRegMasterStride + kMasterReverbVol;
+                return static_cast<int16_t>(m_regs[(base + which * 2u) / 2u]);
+            };
+            const auto scale = [](int32_t value, int32_t factor) -> int32_t { return (value * factor) >> 15; };
+
+            // Input of this side, low-pass filtered because the unit runs at half the sample rate.
+            int32_t filtered = 0;
+            for (uint32_t i = 0; i < 39u; ++i)
+                filtered += kReverbFir[i] * state.reverbInput[side][(history + 64u - 38u + i) & 63u];
+            const int32_t input = scale(clamp16(filtered >> 15), volume(side ? vRIN : vLIN));
+
+            const uint32_t sameDest = address(side ? mRSAME : mLSAME);
+            const uint32_t samePrevious = address(side ? mRSAME : mLSAME, -1);
+            const uint32_t diffDest = address(side ? mRDIFF : mLDIFF);
+            const uint32_t diffPrevious = address(side ? mRDIFF : mLDIFF, -1);
+            const int32_t apf1Offset = static_cast<int32_t>(composedAddress(coreIndex, kRegReverbAddr + dAPF1 * 4u));
+            const int32_t apf2Offset = static_cast<int32_t>(composedAddress(coreIndex, kRegReverbAddr + dAPF2 * 4u));
+            const uint32_t apf1Dest = address(side ? mRAPF1 : mLAPF1);
+            const uint32_t apf1Source = address(side ? mRAPF1 : mLAPF1, -(apf1Offset % static_cast<int32_t>(size)));
+            const uint32_t apf2Dest = address(side ? mRAPF2 : mLAPF2);
+            const uint32_t apf2Source = address(side ? mRAPF2 : mLAPF2, -(apf2Offset % static_cast<int32_t>(size)));
+
+            // Same-side and different-side reflections (the different-side one reads the other side's data).
+            const int32_t same = scale(input + scale(sample(address(side ? dRSAME : dLSAME)), volume(vWALL)) - sample(samePrevious),
+                                       volume(vIIR)) + sample(samePrevious);
+            const int32_t diff = scale(input + scale(sample(address(side ? dLDIFF : dRDIFF)), volume(vWALL)) - sample(diffPrevious),
+                                       volume(vIIR)) + sample(diffPrevious);
+            // Early echo: four comb taps, then two all-pass filters.
+            int32_t out = scale(sample(address(side ? mRCOMB1 : mLCOMB1)), volume(vCOMB1)) +
+                          scale(sample(address(side ? mRCOMB2 : mLCOMB2)), volume(vCOMB2)) +
+                          scale(sample(address(side ? mRCOMB3 : mLCOMB3)), volume(vCOMB3)) +
+                          scale(sample(address(side ? mRCOMB4 : mLCOMB4)), volume(vCOMB4));
+            const int32_t apf1 = out - scale(sample(apf1Source), volume(vAPF1));
+            out = sample(apf1Source) + scale(apf1, volume(vAPF1));
+            const int32_t apf2 = out - scale(sample(apf2Source), volume(vAPF2));
+            out = sample(apf2Source) + scale(apf2, volume(vAPF2));
+
+            // ATTR bit 7 only gates the writes; the unit keeps reading and producing output.
+            if (reg(coreIndex, kRegAttr) & 0x0080u)
+            {
+                m_ram[sameDest & kAddressMask] = static_cast<uint16_t>(clamp16(same));
+                m_ram[diffDest & kAddressMask] = static_cast<uint16_t>(clamp16(diff));
+                m_ram[apf1Dest & kAddressMask] = static_cast<uint16_t>(clamp16(apf1));
+                m_ram[apf2Dest & kAddressMask] = static_cast<uint16_t>(clamp16(apf2));
+            }
+            result = clamp16(out);
+        }
+
+        // Back to the full rate: this side's new value, a zero for the other side, through the same filter.
+        state.reverbOutput[side][history] = static_cast<int16_t>(result);
+        state.reverbOutput[side ^ 1u][history] = 0;
+        int32_t left = 0;
+        int32_t right = 0;
+        for (uint32_t i = 0; i < 39u; ++i)
+        {
+            const uint32_t at = (history + 64u - 38u + i) & 63u;
+            left += kReverbFir[i] * state.reverbOutput[0][at];
+            right += kReverbFir[i] * state.reverbOutput[1][at];
+        }
+        outLeft = clamp16(left >> 14);
+        outRight = clamp16(right >> 14);
+
+        state.reverbHistoryIndex = (history + 1u) & 63u;
+        if (state.reverbRight)
+            ++state.reverbPosition; // one step per left + right pair
+        state.reverbRight = !state.reverbRight;
     }
 
     void IopSpu2::stepNoise(uint32_t coreIndex)

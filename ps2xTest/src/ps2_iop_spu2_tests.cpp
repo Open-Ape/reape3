@@ -283,5 +283,77 @@ void register_ps2_iop_spu2_tests()
             t.IsTrue(silent, "64 silent frames");
             t.Equals(static_cast<uint32_t>(spu.read16(phys(kEndx))), 1u, "the voice still plays and reports its loop end");
         });
+
+        tc.Run("SPU2 reverb: wet voice through the reverb unit, resampling filter and EVOL", [](TestCase &t)
+        {
+            // Expected values: ps2xTest/reference/spu2_reverb_reference.py, a model of the documented reverb formula (psx-spx) written
+            // separately from this implementation. The voice goes only to the effect mix, so every output
+            // frame comes from the reverb unit.
+            uint64_t clock = 0u;
+            IopSpu2 spu;
+            spu.attachClock(&clock);
+            writeLoopBlock(spu, 0x2000u, 0x00u, 0x7777u, 0x7777u);
+            openMix(spu, 0x3FFFu, 0x2000u);
+            spu.write16(phys(kCore0 + 0x188u), 0x0000u); // VMIXL off: no dry path
+            spu.write16(phys(kCore0 + 0x190u), 0x0000u); // VMIXR off
+            spu.write16(phys(kCore0 + 0x18Cu), 0x0001u); // VMIXEL: voice 0 to the effect mix
+            spu.write16(phys(kCore0 + 0x194u), 0x0001u); // VMIXER
+            spu.write16(phys(kCore0 + 0x198u), 0x0300u); // MMIX core 0: voices wet L+R
+            spu.write16(phys(kCore0 + 0x19Au), 0x0080u); // ATTR: reverb writes enabled
+            setAddress(spu, kCore0 + 0x2E0u, 0x80000u);   // ESA
+            spu.write16(phys(kCore0 + 0x33Cu), 0x0008u); // EEA -> 0x8FFFF
+            const uint16_t addresses[22] = {3, 2, 20, 24, 18, 22, 15, 19, 17, 21, 40, 44, 37, 41, 35, 39, 38, 42, 60, 64, 70, 74};
+            for (uint32_t i = 0; i < 22u; ++i)
+                setAddress(spu, kCore0 + 0x2E4u + i * 4u, addresses[i]);
+            const uint16_t volumes[10] = {0x6F60u, 0x4FA8u, 0xBCE0u, 0x4510u, 0xBEF0u, 0xA680u, 0x5680u, 0x52C0u, 0x8000u, 0x8000u};
+            for (uint32_t i = 0; i < 10u; ++i)
+                spu.write16(phys(kCore0 + 0x774u + i * 2u), volumes[i]);
+            spu.write16(phys(kCore0 + 0x764u), 0x7FFFu); // EVOLL
+            spu.write16(phys(kCore0 + 0x766u), 0x7FFFu); // EVOLR
+            setAddress(spu, voiceAddr(0, 0), 0x2000u);
+            spu.write16(phys(voicePitch(0)), 0x1000u);
+            spu.write16(phys(kKeyOn), 0x0001u);
+            clock += 400u * 768u;
+            spu.flush();
+            const std::vector<int16_t> &out = spu.pendingOutput();
+            t.Equals(static_cast<uint32_t>(out.size()), 800u, "400 stereo frames");
+            uint32_t checksum = 0u;
+            for (size_t i = 0; i + 1u < out.size(); i += 2u)
+                checksum = checksum * 31u + static_cast<uint32_t>(static_cast<uint16_t>(out[i])) * 65536u +
+                           static_cast<uint16_t>(out[i + 1u]);
+            const auto frame = [&](size_t index, int left, int right)
+            {
+                return out.size() == 800u && out[2u * index] == left && out[2u * index + 1u] == right;
+            };
+            t.IsTrue(frame(40, 15, -509) && frame(41, 228, -225), "first reflections match the reference");
+            t.IsTrue(frame(100, -2903, 25372) && frame(101, -4351, 25410), "frames 100 and 101 match the reference");
+            t.IsTrue(frame(250, -2670, 24888) && frame(399, -2670, 24884), "frames 250 and 399 match the reference");
+            t.Equals(checksum, 0x857AD5F3u, "all 400 frames match the reference (checksum)");
+        });
+
+        tc.Run("SPU2 reverb unit keeps reading but does not write while ATTR bit 7 is clear", [](TestCase &t)
+        {
+            uint64_t clock = 0u;
+            IopSpu2 spu;
+            spu.attachClock(&clock);
+            writeLoopBlock(spu, 0x2000u, 0x00u, 0x7777u, 0x7777u);
+            openMix(spu, 0x3FFFu, 0x3FFFu);
+            spu.write16(phys(kCore0 + 0x18Cu), 0x0001u);
+            spu.write16(phys(kCore0 + 0x194u), 0x0001u);
+            spu.write16(phys(kCore0 + 0x198u), 0x0F00u); // voices dry and wet
+            setAddress(spu, kCore0 + 0x2E0u, 0x80000u);
+            spu.write16(phys(kCore0 + 0x33Cu), 0x0008u);
+            for (uint32_t i = 0; i < 10u; ++i)
+                spu.write16(phys(kCore0 + 0x774u + i * 2u), 0x4000u);
+            setAddress(spu, voiceAddr(0, 0), 0x2000u);
+            spu.write16(phys(voicePitch(0)), 0x1000u);
+            spu.write16(phys(kKeyOn), 0x0001u);
+            clock += 200u * 768u;
+            spu.flush();
+            bool untouched = true;
+            for (uint32_t i = 0; i < 0x400u; ++i)
+                untouched = untouched && spu.ramHalfword(0x80000u + i) == 0u;
+            t.IsTrue(untouched, "the effect area stays as it was");
+        });
     });
 }
