@@ -39,6 +39,8 @@ behaves:
   the per-pair ready-cycle bookkeeping is skipped. The instructions, the per-cycle commits and XGKICK run as
   before. Blocks end at taken branches, before XGKICK (its wait depends on data and is done dynamically), at
   the end of the program and after 64 pairs. The cache is bound to the interpreter and its decode cache.
+  It keeps one record set per program image: games swap microprograms, and a returning program is
+  recognised by comparing the whole image.
   Measured first: across three recordings, 71 / 11 / 67 block starts are entered in 85 / 11 / 79 distinct
   timing situations over 150,000-250,000 entries each (`PS2X_VU1_BLOCKSTATS=1` prints this).
   Evidence (the recordings are game-derived and not in this repository): replay mode 2 of my three captures
