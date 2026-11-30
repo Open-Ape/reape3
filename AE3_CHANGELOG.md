@@ -31,11 +31,21 @@ behaves:
 
 ### 2026-11-29 (after finding Yuukii-i/ApeEscape3_Recomp)
 
+- **Sign-test branches now compare 64 bits** (roadmap item 1). `ps2xRecomp/src/lib/control_flow_emitter.cpp`:
+  BLEZ, BGTZ, BLTZ, BGEZ and their likely and link forms are emitted as a test of the full 64-bit register, as
+  the R5900 does; they were emitted as 32-bit tests, unchanged from upstream PS2Recomp. New test in
+  `ps2xTest/src/code_generator_tests.cpp` ("sign-test branches compare the full 64-bit register"); it failed
+  before the change and passes after it. I learned that my build had this bug from the fix list in
+  Yuukii-i/ApeEscape3_Recomp's README; the change here is my own and uses none of that project's code.
+  In my game build (not in this repository) the 3,950 affected branches were changed the same way and the game
+  code was rebuilt. An automated run of boot, loading a save, the hub and the Data Desk menu behaved as before.
+  I saw no difference in behaviour and do not know of a scene where the 32-bit test gave a wrong result;
+  nothing else has been played with the rebuilt game yet.
 - The project is named **Open-Ape** and gets its own repository. `README.md` is now the Open-Ape front page
   (status, what "accuracy first" means, roadmap with a recompilation track and a long-term matching
   decompilation track); the upstream PS2Recomp README is kept as `README.PS2Recomp.md`. No code change.
-- Learned from Yuukii-i/ApeEscape3_Recomp's fix list, not fixed yet: the recompiler emits 32-bit sign-test
-  branches where the R5900 compares 64 bits (roadmap item 1).
+- Learned from Yuukii-i/ApeEscape3_Recomp's fix list: the recompiler emits 32-bit sign-test branches where the
+  R5900 compares 64 bits (roadmap item 1). Fixed in the entry above.
 - `ps2xRuntime/src/lib/ps2_runtime.cpp`: opt-in diagnostic `PS2X_AE3_FNSET=1`. Every two seconds it lists the
   game functions that started or stopped being called compared with the previous window. Written to compare
   this build with my local build of Yuukii-i/ApeEscape3_Recomp (their commit `c1c0c10`) at the hub Data Desk.

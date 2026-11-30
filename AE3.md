@@ -87,10 +87,11 @@ I have not measured the build on any other machine.
 - **Recompiler fixes** (`ps2xRecomp/src/lib/`, shuffle macros in `ps2xRuntime/include/ps2_runtime_macros.h`):
   SQRT.S operand, CVT.W.S saturation, MOVZ/MOVN 64-bit width, PMFHL.LW, the MMI exchange/rotate shuffles
   (PEXEH, PEXCH, PEXEW, PEXCW, PROT3W), function table emission order.
-- **Known open defect, not fixed here**: the recompiler still emits the sign-test branches BLTZ / BLEZ / BGTZ /
-  BGEZ (and their likely and link variants) as 32-bit comparisons (`ps2xRecomp/src/lib/control_flow_emitter.cpp`,
-  unchanged from upstream), where the R5900 tests the full 64-bit register. My generated game code has about
-  3,950 of them. I learned this after the baseline, from the fix list of Yuukii-i/ApeEscape3_Recomp.
+- **Known defect of this build, fixed after the baseline**: the recompiler emitted the sign-test branches BLTZ /
+  BLEZ / BGTZ / BGEZ (and their likely and link variants) as 32-bit comparisons
+  (`ps2xRecomp/src/lib/control_flow_emitter.cpp`, unchanged from upstream), where the R5900 tests the full
+  64-bit register. My generated game code had 3,950 of them. I learned this after the baseline, from the fix
+  list of Yuukii-i/ApeEscape3_Recomp; the fix is in the changelog.
 
 ## Credits
 

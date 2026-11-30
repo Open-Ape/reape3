@@ -1750,6 +1750,59 @@ void register_code_generator_tests()
             t.IsTrue(generated.find("if (branch_taken_0x1200)") != std::string::npos, "should generate branch_taken variable and if for likely branch");
         });
 
+        tc.Run("sign-test branches compare the full 64-bit register", [](TestCase &t) {
+            // R5900 BLEZ / BGTZ / BLTZ / BGEZ (and their likely and link forms) test all 64 bits of rs.
+            // A 32-bit test is wrong whenever bits 63..32 are not the sign extension of bit 31.
+            struct Case
+            {
+                uint32_t opcode;
+                uint32_t regimm;
+                const char *comparison;
+            };
+            const Case cases[] = {
+                {OPCODE_BLEZ, 0u, "<= 0"},
+                {OPCODE_BLEZL, 0u, "<= 0"},
+                {OPCODE_BGTZ, 0u, "> 0"},
+                {OPCODE_BGTZL, 0u, "> 0"},
+                {OPCODE_REGIMM, REGIMM_BLTZ, "< 0"},
+                {OPCODE_REGIMM, REGIMM_BLTZL, "< 0"},
+                {OPCODE_REGIMM, REGIMM_BLTZAL, "< 0"},
+                {OPCODE_REGIMM, REGIMM_BLTZALL, "< 0"},
+                {OPCODE_REGIMM, REGIMM_BGEZ, ">= 0"},
+                {OPCODE_REGIMM, REGIMM_BGEZL, ">= 0"},
+                {OPCODE_REGIMM, REGIMM_BGEZAL, ">= 0"},
+                {OPCODE_REGIMM, REGIMM_BGEZALL, ">= 0"},
+            };
+            for (const Case &c : cases)
+            {
+                Function func;
+                func.name = "sign_test_branch";
+                func.start = 0x1400;
+                func.end = 0x1410;
+                func.isRecompiled = true;
+                func.isStub = false;
+
+                Instruction br{};
+                br.address = 0x1400;
+                br.opcode = c.opcode;
+                br.rs = 5;
+                br.rt = c.opcode == OPCODE_REGIMM ? c.regimm : 0u;
+                br.simmediate = 1; // target = 0x1408
+                br.isBranch = true;
+                br.hasDelaySlot = true;
+                br.raw = 0;
+
+                CodeGenerator gen({}, {});
+                const std::string generated = gen.generateFunction(func, {br, makeNop(0x1404), makeNop(0x1408)}, false);
+                const std::string wide = std::string("GPR_S64(ctx, 5) ") + c.comparison;
+                const std::string narrow = std::string("GPR_S32(ctx, 5) ") + c.comparison;
+                t.IsTrue(generated.find(wide) != std::string::npos,
+                         "sign-test branch must compare the 64-bit register value");
+                t.IsTrue(generated.find(narrow) == std::string::npos,
+                         "sign-test branch must not compare only the low 32 bits");
+            }
+        });
+
         tc.Run("JR $31 returns through dynamic target without broad local switch", [](TestCase &t) {
             Function func;
             func.name = "jr_ra_return";

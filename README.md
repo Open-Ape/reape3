@@ -62,10 +62,10 @@ There are two tracks. The first exists; the second is the long-term goal.
 **Track 1: static recompilation (what this repository holds today).** The game's machine code is translated to
 C++ by a tool and runs against a runtime that stands in for the console.
 
-1. **Known accuracy bugs in the recompiler's output**, starting with sign-test branches (BLTZ, BLEZ, BGTZ, BGEZ
-   and their likely and link variants) that compare 32 bits where the PS2's CPU compares 64. The recompiler in
-   this repository still emits the 32-bit form, unchanged from upstream PS2Recomp. I found out that my build has
-   this bug from the fix list of Yuukii-i/ApeEscape3_Recomp.
+1. **Known accuracy bugs in the recompiler's output.** The first one is fixed: sign-test branches (BLTZ, BLEZ,
+   BGTZ, BGEZ and their likely and link variants) compared 32 bits where the PS2's CPU compares 64. The
+   recompiler now emits the 64-bit test, with a regression test. I found out that my build had this bug from
+   the fix list of Yuukii-i/ApeEscape3_Recomp. Others will be listed here as they are found.
 2. **Sound**: decode and play what the game's sound driver already produces.
 3. **Speed**: generated native code for the vector unit, verified bit-identical against the exact interpreter.
 
@@ -99,7 +99,7 @@ that state; [AE3.md](AE3.md) and the changelog explain how it was fixed and why 
   real speed; its README reports working sound. The speed figure is from the hub only, and the sound claim is
   from its README, not from a measurement of mine. Open-Ape is independent of it and sets its own priorities,
   described above; it uses none of that project's files. Comparing the two builds taught me things: for
-  example, the sign-test bug at the top of the roadmap was found by checking that project's list of fixes
+  example, the sign-test bug at the top of the roadmap (now fixed) was found by checking that project's list of fixes
   against my generated code. Anything learned this way is credited in the changelog when it is used.
 - [OpenRAC](https://github.com/OpenRAC/OpenRAC), a matching decompilation and PC port of the Ratchet & Clank
   series, is the inspiration for track 2 and for the launcher goal.
