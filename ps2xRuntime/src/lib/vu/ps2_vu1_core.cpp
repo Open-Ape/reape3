@@ -3047,9 +3047,14 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         blocks.stale = false;
     };
 
+    // The cycle whose commits are already done. advanceOneCycle() commits everything due at the new cycle and
+    // nothing is queued between it and the next loop pass, so the commit at the top of the loop is only needed
+    // on entry (results still in flight from an earlier run or resume).
+    uint64_t committedCycle = ~0ull;
     while (m_cycle < budgetEnd && !m_stopRequested)
     {
-        commitReadyPipelines();
+        if (m_cycle != committedCycle)
+            commitReadyPipelines();
         if (m_state.pc + 8u > codeSize)
             break;
 
@@ -3544,6 +3549,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         }
 
         advanceOneCycle();
+        committedCycle = m_cycle;
         if (blocksOn)
         {
             if (playedStep)
