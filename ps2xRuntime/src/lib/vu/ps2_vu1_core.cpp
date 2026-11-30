@@ -2233,8 +2233,46 @@ bool VU1Interpreter::pipelinesPending() const
 
 void VU1Interpreter::flushPipelines()
 {
+    // While a PATH1 transfer is the only thing in flight (no queued register, store, flag, Q or P write), each
+    // cycle's commit has nothing to do and pipelinesPending() stays true because the transfer is active, so the
+    // cycles can be stepped directly: the same cycle count, the same per-cycle transfer progress, no re-scan.
+    const auto onlyTransferInFlight = [this]() {
+        if (m_fdiv.valid)
+            return false;
+        for (const ScalarPipelineEntry &entry : m_efu)
+            if (entry.valid)
+                return false;
+        for (const FlagPipelineEntry &entry : m_flagPipeline)
+            if (entry.valid)
+                return false;
+        for (const PendingStore &store : m_storePipeline)
+            if (store.valid)
+                return false;
+        for (const PendingVfWrite &write : m_vfWritePipeline)
+            if (write.valid)
+                return false;
+        for (const PendingViWrite &write : m_viWritePipeline)
+            if (write.valid)
+                return false;
+        for (const PendingAccWrite &write : m_accWritePipeline)
+            if (write.valid)
+                return false;
+        return true;
+    };
     while (pipelinesPending())
+    {
+        if (m_xgkick.active && onlyTransferInFlight())
+        {
+            while (m_xgkick.active)
+            {
+                ++m_cycle;
+                m_state.cycles = m_cycle;
+                progressXgkick();
+            }
+            continue;
+        }
         advanceOneCycle();
+    }
 }
 
 namespace
