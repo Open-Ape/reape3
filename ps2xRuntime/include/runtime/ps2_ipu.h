@@ -12,13 +12,22 @@
 // Not modelled (reported once on stderr, the command ends with the error flag): VDEC, PACK, non-intra BDEC,
 // dithering, transfers to / from the scratchpad.
 //
-// Things that follow the specification or public documentation but were NOT checked against a console:
-//  - the inverse DCT is the double-precision reference transform; the chip's own rounding is unknown;
-//  - with alternate scan the weighting matrix is applied by raster position (the specification's rule);
-//  - the end-of-macroblock start-code check (a zero byte makes the unit align and look for 00 00 01);
-//  - IDEC's macroblock-address-increment handling, the RGB16 alpha bit and the SGN bit;
-//  - BCLR raises no interrupt, every other command raises INTC 8 when it ends;
-//  - the unit is run to completion at once, so a command never overlaps the EE code that follows it.
+// Nothing here was checked against a console. The behaviour was compared (2026-11-30) with a description of
+// what the PCSX2 emulator does; no PCSX2 code was copied. Where the two agree: the command set and bit fields,
+// the IDEC / BDEC bit sequences, the end-of-command zero-byte / start-code check, DC prediction, the quantiser
+// scale tables, saturation, the MPEG-1 variant, the colour conversion constants and chroma sampling, the
+// threshold and SGN rules, the output formats, and that every finished command, BCLR and a reset raise INTC 8.
+// Where this model deliberately differs from PCSX2 (neither side is proven against hardware):
+//  - inverse DCT: the double-precision reference transform here, a fixed-point one there (results can differ
+//    by 1);
+//  - mismatch control (ISO/IEC 13818-2 7.4.4) is applied here for MPEG-2 streams and not there (changes the
+//    lowest bit of one coefficient);
+//  - with alternate scan the weighting matrix is applied by raster position here (the specification's rule)
+//    and by scan index there; identical for the usual zig-zag scan;
+//  - IDEC's initial quantiser scale is mapped like every other scale code here and used raw there; identical
+//    for the usual value 0.
+// Still unknown: the RGB16 alpha bit, dithering, and timing (the unit is run to completion at once, so a
+// command never overlaps the EE code that follows it).
 
 #include <algorithm>
 #include <array>
@@ -296,7 +305,7 @@ namespace ps2x::ipu
         {
             if ((value & 0x40000000u) != 0u)
             {
-                // RST: stop whatever is running and empty both FIFOs. Matrices and thresholds survive.
+                // RST: stop whatever is running, empty both FIFOs, clear the thresholds. Matrices survive.
                 m_in.clear();
                 m_bitPos = 0u;
                 m_droppedBits = 0u;
@@ -306,6 +315,8 @@ namespace ps2x::ipu
                 m_busy = false;
                 m_ecd = m_scd = false;
                 m_skipPending = 0u;
+                m_th0 = m_th1 = 0u;
+                interrupts.push_back({false, 8u});
             }
             m_ctrl = value & 0x07F30000u; // IDP 16-17, AS 20, IVF 21, QST 22, MP1 23, PCT 24-26
             if (trace)
@@ -361,6 +372,7 @@ namespace ps2x::ipu
                 m_phase = Phase::Idle;
                 m_busy = false;
                 m_skipPending = 0u;
+                interrupts.push_back({false, 8u});
                 return;
             }
             m_busy = true;
@@ -842,15 +854,26 @@ namespace ps2x::ipu
                     const int u = static_cast<int>(cb[8 * (line >> 1) + (x >> 1)]) - 128;
                     const int v = static_cast<int>(cr[8 * (line >> 1) + (x >> 1)]) - 128;
                     const auto clamp = [](int value) { return value < 0 ? 0 : value > 255 ? 255 : value; };
-                    const int r = clamp((luma + ((0xCC * v) >> 6) + 1) >> 1);
-                    const int g = clamp((luma + ((-0x68 * v) >> 6) + ((-0x32 * u) >> 6) + 1) >> 1);
-                    const int b = clamp((luma + ((0x102 * u) >> 6) + 1) >> 1);
+                    int r = clamp((luma + ((0xCC * v) >> 6) + 1) >> 1);
+                    int g = clamp((luma + ((-0x68 * v) >> 6) + ((-0x32 * u) >> 6) + 1) >> 1);
+                    int b = clamp((luma + ((0x102 * u) >> 6) + 1) >> 1);
                     const auto below = [&](uint32_t threshold)
                     {
                         return static_cast<uint32_t>(r) < threshold && static_cast<uint32_t>(g) < threshold &&
                                static_cast<uint32_t>(b) < threshold;
                     };
-                    const int alpha = below(m_th0) ? 0x00 : below(m_th1) ? 0x40 : 0x80;
+                    // Below TH0 the whole pixel becomes zero (transparent black); below TH1 it is translucent.
+                    int alpha = 0x80;
+                    if (below(m_th0))
+                        r = g = b = alpha = 0;
+                    else if (below(m_th1))
+                        alpha = 0x40;
+                    if (m_signedOutput)
+                    {
+                        r ^= 0x80;
+                        g ^= 0x80;
+                        b ^= 0x80;
+                    }
                     if (rgb16)
                     {
                         const uint16_t pixel = static_cast<uint16_t>((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10) |
@@ -876,9 +899,8 @@ namespace ps2x::ipu
                 resetDcPrediction();
                 m_idecScale = quantiserScale((m_command >> 16) & 31u);
                 m_first = false;
-                if ((m_command & 0x02000000u) != 0u)
-                    unsupported("IDEC signed output (SGN); produced unsigned");
             }
+            m_signedOutput = (m_command & 0x02000000u) != 0u; // SGN
             const int savedPrediction[3] = {m_dcPred[0], m_dcPred[1], m_dcPred[2]};
             Reader reader{this, m_bitPos};
             // macroblock_type for an I picture: '1' intra, '01' intra + quantiser.
@@ -1002,6 +1024,7 @@ namespace ps2x::ipu
             if (reader.starved)
                 return false;
             m_bitPos = reader.pos;
+            m_signedOutput = false;
             colourConvert(raw, raw + 256, raw + 320);
             --m_remaining;
             m_phase = Phase::Output;
@@ -1029,7 +1052,7 @@ namespace ps2x::ipu
         uint32_t m_th0 = 0u, m_th1 = 0u;
         uint32_t m_skipPending = 0u;
         uint32_t m_remaining = 0u;
-        bool m_busy = false, m_ecd = false, m_scd = false, m_first = false;
+        bool m_busy = false, m_ecd = false, m_scd = false, m_first = false, m_signedOutput = false;
         int m_dcPred[3] = {128, 128, 128};
         int m_idecScale = 0;
         uint8_t m_intraMatrix[64] = {};

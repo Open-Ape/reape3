@@ -41,6 +41,10 @@ behaves:
   prints a `NOT MODELLED` line and ends the command with the error flag.
   Written from the MPEG-2 specification and the public description of the IPU. PCSX2's source was not
   copied.
+  Afterwards I compared the model with a description of what PCSX2 does and aligned three details (BCLR and
+  a reset raise the IPU interrupt; a pixel below the first threshold becomes zero; the SGN bit). Four
+  deliberate differences remain and are listed at the top of `ps2_ipu.h`; neither side is proven against a
+  console.
   Test: `ps2xTest/src/ps2_ipu_reference_test.cpp`, driven by `ps2xTest/reference/ipu_reference.py`. FFmpeg
   encodes a synthetic noisy picture eleven ways (MPEG-2 coefficient tables B-14 and B-15, linear and
   non-linear quantiser scale, alternate scan with field DCT, 10-bit DC precision, a custom matrix, MPEG-1)
