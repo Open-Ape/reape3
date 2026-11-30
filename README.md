@@ -24,6 +24,7 @@ gives you.
 | Boot, logos, opening movies (picture) | Works |
 | Title, name entry, character select, tutorial stage, hub | Reached and played |
 | Hub shopping area | Loads (fixed 2026-11-29; before that, a black screen). Only its first text box was seen |
+| Warp Pad, first stage | Loads (fixed 2026-11-30; before that, a white screen). The stage itself was not played |
 | Saving and loading (memory card) | Works: the game's own card code runs; saving at the hub and loading back were verified |
 | Controller | Tested with a PS5 DualSense; follows the controller that was last used |
 | Sound | Plays. The game's own sound driver runs against an emulated SPU2. A 73-second recording (logos, title, loading a save, hub) was judged correct by ear, and reverb is audible in a second recording. At the current speed, live playback comes in bursts with gaps |

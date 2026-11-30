@@ -29,6 +29,32 @@ behaves:
 
 ## After the baseline
 
+### 2026-11-30
+
+- **Image Processing Unit (IPU) model** (fixes a white screen after choosing a stage at the Warp Pad).
+  `ps2xRuntime/include/runtime/ps2_ipu.h` (new), glue in `ps2xRuntime/src/lib/ps2_memory.cpp`, interrupt
+  delivery in `ps2_runtime.cpp`. The runtime used to store the IPU's registers and do nothing else. Ape
+  Escape 3 decodes MPEG-compressed pictures with the IPU while warping to a stage and waits for the unit's
+  interrupt, so the game sat on a white screen forever.
+  Modelled: BCLR, IDEC, BDEC (intra macroblocks), FDEC, SETIQ, SETVQ, CSC, SETTH, the two FIFOs, DMA
+  channels 3 and 4, INTC 8. Not modelled: VDEC, PACK, non-intra BDEC, dithering, scratchpad transfers; each
+  prints a `NOT MODELLED` line and ends the command with the error flag.
+  Written from the MPEG-2 specification and the public description of the IPU. PCSX2's source was not
+  copied.
+  Test: `ps2xTest/src/ps2_ipu_reference_test.cpp`, driven by `ps2xTest/reference/ipu_reference.py`. FFmpeg
+  encodes a synthetic noisy picture eleven ways (MPEG-2 coefficient tables B-14 and B-15, linear and
+  non-linear quantiser scale, alternate scan with field DCT, 10-bit DC precision, a custom matrix, MPEG-1)
+  and decodes it again; the test decodes the same streams macroblock by macroblock with BDEC and compares
+  every sample. Worst difference: 1 (two different inverse DCTs). IDEC output equals BDEC + CSC. A control
+  run with the matrix loaded in the wrong order fails, as it must.
+  Limits of that evidence: nothing was compared with a console. The game uses IDEC, which the test checks
+  against FFmpeg only through the BDEC + CSC equality. The colour conversion constants, the inverse DCT
+  rounding and several edge behaviours follow public documentation (list at the top of `ps2_ipu.h`). The
+  test streams use at most 80 of the 113 codes of table B-14 and 71 of table B-15.
+  Checked in my game build: a scripted run walks to the Warp Pad and confirms; the warp sequence plays and
+  the first stage loads. Nothing in the stage was played.
+  Diagnostics: `PS2X_IPU_TRACE=1`, `PS2X_IPU_DUMP=<dir>`.
+
 ### 2026-11-29 (after finding Yuukii-i/ApeEscape3_Recomp)
 
 - **Handler stacks no longer live in game memory** (fixes a black screen when entering the hub's shopping

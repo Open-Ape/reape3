@@ -15,6 +15,7 @@
 #include "ps2x/iop/iop_subsystem.h"
 #include "ps2x/iop/iop_audio.h"
 #include "runtime/ps2_vu1_capture.h"
+#include "runtime/ps2_ipu.h"
 
 #include <iostream>
 #include <stdexcept>
@@ -2052,6 +2053,12 @@ void PS2Runtime::drainCompletedDmacHandlers(uint8_t *rdram)
     for (uint32_t cause : m_memory.consumeCompletedDmacCauses())
     {
         ps2_syscalls::dispatchDmacHandlersForCause(rdram, this, cause);
+    }
+    // Image Processing Unit: its own interrupt (INTC 8) and its two DMA channels (DMAC 3 / 4), in the order
+    // the unit raised them.
+    for (const ps2x::ipu::Interrupt &irq : ps2x::ipu::consumeInterrupts())
+    {
+        eeScheduler().dispatchIrq(irq.dmac, irq.cause);
     }
 }
 

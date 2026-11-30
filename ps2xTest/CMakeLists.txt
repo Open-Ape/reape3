@@ -75,6 +75,11 @@ add_executable(ps2x_stack_regression
     $<TARGET_OBJECTS:ps2_test_function_table>)
 target_link_libraries(ps2x_stack_regression PRIVATE ps2_runtime)
 
+# Offline check of the IPU model against FFmpeg; driven by reference/ipu_reference.py. Header-only: links nothing.
+add_executable(ps2_ipu_reference_test src/ps2_ipu_reference_test.cpp)
+target_include_directories(ps2_ipu_reference_test PRIVATE ${CMAKE_SOURCE_DIR}/ps2xRuntime/include)
+target_compile_features(ps2_ipu_reference_test PRIVATE cxx_std_20)
+
 add_executable(ae3_prot3w_regression src/ae3_prot3w_regression.cpp)
 target_link_libraries(ae3_prot3w_regression PRIVATE ps2_runtime)
 

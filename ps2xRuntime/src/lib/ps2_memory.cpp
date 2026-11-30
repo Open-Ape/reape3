@@ -2,12 +2,114 @@
 #include "runtime/ps2_address.h"
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
+#include "runtime/ps2_ipu.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
+
+// ---- Image Processing Unit ---------------------------------------------------------------------------------
+// One IPU for the process (the console has one). The model lives in runtime/ps2_ipu.h; this glue connects it
+// to the guest-visible registers, the two DMA channels and the interrupt queue the runtime drains.
+//   PS2X_IPU_TRACE=1      prints every command and control write
+//   PS2X_IPU_DUMP=<dir>   writes each toIPU transfer (ipu_in_<n>.bin) and each finished fromIPU transfer
+//                         (ipu_out_<n>.bin) to <dir>
+namespace
+{
+    struct IpuGlue
+    {
+        ps2x::ipu::Ipu unit;
+        std::mutex irqMutex;
+        std::vector<ps2x::ipu::Interrupt> irqs;
+        const char *dumpDir = nullptr;
+        unsigned dumpIn = 0u, dumpOut = 0u;
+        uint32_t outStart = 0u, outQwc = 0u;
+        IpuGlue()
+        {
+            const char *traceEnv = std::getenv("PS2X_IPU_TRACE");
+            unit.trace = traceEnv != nullptr && traceEnv[0] != '0' && traceEnv[0] != 0;
+            dumpDir = std::getenv("PS2X_IPU_DUMP");
+            if (dumpDir != nullptr && dumpDir[0] == 0)
+                dumpDir = nullptr;
+        }
+        void dump(const char *kind, unsigned index, const uint8_t *rdram, uint32_t address, uint32_t qwc) const
+        {
+            address &= 0x1FFFFFF0u;
+            if (dumpDir == nullptr || rdram == nullptr || static_cast<uint64_t>(address) + qwc * 16ull > PS2_RAM_SIZE)
+                return;
+            char path[1024];
+            std::snprintf(path, sizeof(path), "%s/ipu_%s_%05u.bin", dumpDir, kind, index);
+            if (std::FILE *file = std::fopen(path, "wb"))
+            {
+                std::fwrite(rdram + address, 16u, qwc, file);
+                std::fclose(file);
+            }
+        }
+    };
+
+    IpuGlue &ipuGlue()
+    {
+        static IpuGlue glue;
+        return glue;
+    }
+
+    constexpr uint32_t kIpuFromChannel = 0x1000B000u; // DMA channel 3
+    constexpr uint32_t kIpuToChannel = 0x1000B400u;   // DMA channel 4
+
+    // Lets the IPU run as far as it can, then mirrors the DMA registers and raises its interrupts.
+    template <class IoMap>
+    void ipuService(IoMap &io, uint8_t *rdram)
+    {
+        IpuGlue &glue = ipuGlue();
+        ps2x::ipu::Ipu &unit = glue.unit;
+        unit.fromIpu = {io[kIpuFromChannel], io[kIpuFromChannel + 0x10u], io[kIpuFromChannel + 0x20u] & 0xFFFFu};
+        unit.toIpu = {io[kIpuToChannel], io[kIpuToChannel + 0x10u], io[kIpuToChannel + 0x20u] & 0xFFFFu};
+        unit.run(rdram, PS2_RAM_SIZE);
+        io[kIpuFromChannel] = unit.fromIpu.chcr;
+        io[kIpuFromChannel + 0x10u] = unit.fromIpu.madr;
+        io[kIpuFromChannel + 0x20u] = unit.fromIpu.qwc;
+        io[kIpuToChannel] = unit.toIpu.chcr;
+        io[kIpuToChannel + 0x10u] = unit.toIpu.madr;
+        io[kIpuToChannel + 0x20u] = unit.toIpu.qwc;
+        if (unit.interrupts.empty())
+            return;
+        for (const ps2x::ipu::Interrupt &irq : unit.interrupts)
+        {
+            if (irq.dmac)
+            {
+                uint32_t dstat = io[0x1000E010u] | (1u << irq.cause);
+                if (((dstat & 0x3FFu) & ((dstat >> 16) & 0x3FFu)) != 0u)
+                    dstat |= 1u << 31;
+                else
+                    dstat &= ~(1u << 31);
+                io[0x1000E010u] = dstat;
+                if (irq.cause == 3u && glue.outQwc != 0u)
+                {
+                    glue.dump("out", glue.dumpOut++, rdram, glue.outStart, glue.outQwc);
+                    glue.outQwc = 0u;
+                }
+            }
+            else
+                io[0x1000F000u] |= 1u << irq.cause;
+        }
+        std::lock_guard<std::mutex> lock(glue.irqMutex);
+        glue.irqs.insert(glue.irqs.end(), unit.interrupts.begin(), unit.interrupts.end());
+        unit.interrupts.clear();
+    }
+}
+
+std::vector<ps2x::ipu::Interrupt> ps2x::ipu::consumeInterrupts()
+{
+    IpuGlue &glue = ipuGlue();
+    std::lock_guard<std::mutex> lock(glue.irqMutex);
+    std::vector<ps2x::ipu::Interrupt> result;
+    result.swap(glue.irqs);
+    return result;
+}
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -328,6 +430,8 @@ bool PS2Memory::initialize(size_t ramSize)
         std::lock_guard<std::mutex> lock(m_completedDmacMutex);
         m_completedDmacCauses.clear();
     }
+    ipuGlue().unit.reset();
+    (void)ps2x::ipu::consumeInterrupts();
     m_codeRegions.clear();
     m_path3Masked = false;
     m_path3MaskedFifo.clear();
@@ -842,6 +946,14 @@ __m128i PS2Memory::read128(uint32_t address)
     const bool scratch = isScratchpad(address);
     uint32_t physAddr = translateAddress(address);
 
+    if (!scratch && physAddr == 0x10007000u) // IPU_out_FIFO
+    {
+        alignas(16) uint8_t fifoData[16] = {};
+        (void)ipuGlue().unit.popOutput(fifoData);
+        ipuService(m_ioRegisters, m_rdram);
+        return _mm_loadu_si128(reinterpret_cast<const __m128i *>(fifoData));
+    }
+
     if (scratch)
     {
         inRange(physAddr, sizeof(__m128i), PS2_SCRATCHPAD_SIZE, "read128 scratchpad", address);
@@ -1086,6 +1198,14 @@ void PS2Memory::write128(uint32_t address, __m128i value)
         processVIF1Data(fifoData, sizeof(fifoData));
         return;
     }
+    if (!scratch && physAddr == 0x10007010u) // IPU_in_FIFO
+    {
+        alignas(16) uint8_t fifoData[16];
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(fifoData), value);
+        ipuGlue().unit.pushInput(fifoData);
+        ipuService(m_ioRegisters, m_rdram);
+        return;
+    }
 
     if (scratch)
     {
@@ -1188,19 +1308,16 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
     if (address >= 0x10002000 && address <= 0x10002030)
     {
-        if (address == 0x10002010)
+        // Image Processing Unit (runtime/ps2_ipu.h). The upper halves of the 64-bit registers are not writable.
+        if (address == 0x10002000)
         {
-            m_ioRegisters[address] = value & ~(1u << 31);
-            if (value & (1u << 30))
-            {
-                m_ioRegisters[0x10002000] = 0;
-                m_ioRegisters[0x10002020] = 0;
-                m_ioRegisters[0x10002030] = 0;
-            }
+            ipuGlue().unit.writeCommand(value);
+            ipuService(m_ioRegisters, m_rdram);
         }
-        else
+        else if (address == 0x10002010)
         {
-            m_ioRegisters[address] = value;
+            ipuGlue().unit.writeControl(value);
+            ipuService(m_ioRegisters, m_rdram);
         }
         return true;
     }
@@ -1297,6 +1414,30 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     if (address >= 0x10003800u && address < 0x10003A00u)
     {
         m_vifWriteCount.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    if ((address & 0xFFFFFF00u) == kIpuFromChannel || (address & 0xFFFFFF00u) == kIpuToChannel)
+    {
+        // DMA channels 3 (fromIPU) and 4 (toIPU): the registers were stored above; the IPU consumes them.
+        if ((address & 0xFFu) == 0x00u)
+        {
+            IpuGlue &glue = ipuGlue();
+            if ((value & 0x100u) != 0u)
+            {
+                const uint32_t base = address & 0xFFFFFF00u;
+                const uint32_t madr = m_ioRegisters[base + 0x10u];
+                const uint32_t qwc = m_ioRegisters[base + 0x20u] & 0xFFFFu;
+                if (base == kIpuToChannel)
+                    glue.dump("in", glue.dumpIn++, m_rdram, madr, qwc);
+                else
+                {
+                    glue.outStart = madr;
+                    glue.outQwc = qwc;
+                }
+            }
+            ipuService(m_ioRegisters, m_rdram);
+        }
         return true;
     }
 
@@ -2459,26 +2600,19 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
         return 0u;
     }
 
-    if (address >= 0x10002000 && address <= 0x10002030)
+    if (address >= 0x10002000 && address <= 0x10002037)
     {
-        uint32_t val = 0;
+        ps2x::ipu::Ipu &unit = ipuGlue().unit;
         switch (address)
         {
-        case 0x10002000:
-            val = m_ioRegisters[address];
-            break;
-        case 0x10002010:
-            val = m_ioRegisters[address] & ~(1u << 31);
-            break;
-        case 0x10002020:
-        case 0x10002030:
-            val = m_ioRegisters[address];
-            break;
-        default:
-            val = 0;
-            break;
+        case 0x10002000: return static_cast<uint32_t>(unit.readCommand());
+        case 0x10002004: return static_cast<uint32_t>(unit.readCommand() >> 32);
+        case 0x10002010: return unit.readControl();
+        case 0x10002020: return unit.readBitPosition();
+        case 0x10002030: return static_cast<uint32_t>(unit.readTop());
+        case 0x10002034: return static_cast<uint32_t>(unit.readTop() >> 32);
+        default: return 0u;
         }
-        return val;
     }
 
     if (address == 0x10003020u) // GIF_STAT
