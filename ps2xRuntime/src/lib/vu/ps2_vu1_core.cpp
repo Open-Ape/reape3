@@ -3168,10 +3168,13 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                     }
                     if (fastVi != 0u)
                     {
-                        const int32_t newVi = m_state.vi[fastVi];
-                        m_state.vi[fastVi] = fastOldVi;
-                        queueViWrite(fastVi, newVi,
-                                     fastPair.lowerUsage.viLatency != 0u ? fastPair.lowerUsage.viLatency : fastPair.lowerUsage.latency);
+                        // Eager VI (as for VF): the 16-bit result stays in place at once; readers are held back
+                        // until its ready cycle by the recorded stalls, and pendingUntil keeps the end of the
+                        // program on the same cycle as the queued write would.
+                        m_state.vi[fastVi] = static_cast<int16_t>(m_state.vi[fastVi]);
+                        const uint32_t viLatency =
+                            fastPair.lowerUsage.viLatency != 0u ? fastPair.lowerUsage.viLatency : fastPair.lowerUsage.latency;
+                        g_vu1Eager.pendingUntil = std::max<uint64_t>(g_vu1Eager.pendingUntil, m_cycle + viLatency);
                         if (fastPair.lowerUsage.delaysNextBranchRead)
                             recordViWriteForBranch(fastVi, fastOldVi);
                     }
@@ -3665,13 +3668,22 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         }
         if (writtenVi != 0u)
         {
-            const int32_t newVi = m_state.vi[writtenVi];
-            m_state.vi[writtenVi] = oldVi;
             const uint32_t latency =
                 decoded.lowerUsage.viLatency != 0u
                     ? decoded.lowerUsage.viLatency
                     : decoded.lowerUsage.latency;
-            queueViWrite(writtenVi, newVi, latency);
+            if (eagerRegisters)
+            {
+                // Eager VI, as for VF: see the fast path above.
+                m_state.vi[writtenVi] = static_cast<int16_t>(m_state.vi[writtenVi]);
+                g_vu1Eager.pendingUntil = std::max<uint64_t>(g_vu1Eager.pendingUntil, m_cycle + latency);
+            }
+            else
+            {
+                const int32_t newVi = m_state.vi[writtenVi];
+                m_state.vi[writtenVi] = oldVi;
+                queueViWrite(writtenVi, newVi, latency);
+            }
         }
 
         if (!playedStep)
