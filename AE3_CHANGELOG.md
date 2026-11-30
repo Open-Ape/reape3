@@ -31,6 +31,13 @@ behaves:
 
 ### 2026-11-30
 
+- **Three stale tests corrected.** I had not re-run every suite after the handler-stack move (2026-11-29) and
+  the IPU model (2026-11-30), and both had been pushed with a test each still asserting the old behaviour:
+  suite PS2GS "sceGsSyncVCallback runs as a scheduler invocation on its callback stack" expected the handler
+  stack above 0x01F00000 (it is in kernel RAM now), and two PS2RuntimeExpansion tests of `sceIpuInit` expected
+  the IPU reset bit to read back (the modelled unit clears it; they now check the latched IPU interrupt and
+  that the unit is idle). With these, every suite passes when run alone except the two old failures noted
+  below (one recompiler test, the crash in PS2SifRpc).
 - **Automatic mipmap addresses (TEX1.MTBA)** (fixes missing / miscoloured windmill spokes and sails in the
   first stage with the GPU renderer). `ps2xRuntime/src/lib/gs/gs_frontend.cpp`: with MTBA set, a TEX0 write
   makes the GS compute the base addresses of mipmap levels 1 to 3 itself. The front end never did, so

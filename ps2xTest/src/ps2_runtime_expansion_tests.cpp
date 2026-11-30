@@ -936,8 +936,12 @@ void register_ps2_runtime_expansion_tests()
 
             t.IsFalse(runtime.isStopRequested(),
                       "sceIpuInit should tolerate the missing optional SetD4 helper");
-            t.Equals(runtime.memory().read32(0x10002010u), 0x40000000u,
-                     "sceIpuInit should still program IPU_CTRL");
+            // The IPU is modelled now: the reset bit does not read back. That the sequence ran shows in
+            // the IPU interrupt it latches in INTC_STAT (bit 8) and in the unit being idle afterwards.
+            t.IsTrue((runtime.memory().read32(0x1000F000u) & 0x100u) != 0u,
+                     "sceIpuInit should still program the IPU (its interrupt is latched)");
+            t.Equals(runtime.memory().read32(0x10002010u) & 0x80000000u, 0u,
+                     "the IPU should be idle after sceIpuInit");
             t.Equals(runtime.memory().read32(0x10002000u), 0u,
                      "sceIpuInit should leave IPU_CMD reset after initialization");
         });
@@ -964,8 +968,10 @@ void register_ps2_runtime_expansion_tests()
                      "the invocation should receive the SetD4 enable argument");
             t.Equals(gIpuInitResult.load(std::memory_order_acquire), 0,
                      "the HLE completion should resume the preserved base context with success");
-            t.Equals(runtime.memory().read32(0x10002010u), 0x40000000u,
+            t.IsTrue((runtime.memory().read32(0x1000F000u) & 0x100u) != 0u,
                      "IPU initialization should finish only after the guest invocation completes");
+            t.Equals(runtime.memory().read32(0x10002010u) & 0x80000000u, 0u,
+                     "the IPU should be idle after initialization");
         });
 
         tc.Run("sprintf consumes EE varargs from a2 a3 t0 and preserves width formatting", [](TestCase &t)
