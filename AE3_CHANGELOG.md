@@ -1,6 +1,6 @@
 # Changelog: reape3 (Open-Ape)
 
-Updates to the project, newest first. The tag `before-yuukii-2026-11-29` is the baseline.
+Updates to the project, newest first. The tag `baseline-2026-11-29` is the baseline.
 
 ## How the baseline was made
 

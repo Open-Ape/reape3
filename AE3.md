@@ -7,7 +7,7 @@ This repository holds my own work on a static recompilation of **Ape Escape 3** 
 
 It is the project as it stood on **2026-11-29, before I came across
 [Yuukii-i/ApeEscape3_Recomp](https://github.com/Yuukii-i/ApeEscape3_Recomp)**, another recompilation of the same
-game. The tag `before-yuukii-2026-11-29` marks that state. Everything after it is listed in
+game. The tag `baseline-2026-11-29` marks that state. Everything after it is listed in
 [AE3_CHANGELOG.md](AE3_CHANGELOG.md).
 
 The git commit dates are the publication date, because this tree was never committed while I worked on it. The

@@ -100,8 +100,8 @@ No dates are promised. Progress is recorded in [AE3_CHANGELOG.md](AE3_CHANGELOG.
 
 ## History
 
-This repository starts from my own build as it stood on 2026-11-29. The tag `before-yuukii-2026-11-29` marks
-that state; [AE3.md](AE3.md) and the changelog explain how it was fixed and why the commit dates are later.
+This repository starts from my own build as it stood on 2026-11-29. The tag `baseline-2026-11-29` marks that
+state (my build predates finding the other AE3 recomp mentioned below); [AE3.md](AE3.md) and the changelog explain how it was fixed and why the commit dates are later.
 
 ## Related projects
 
