@@ -18,7 +18,7 @@ here only to identify the game and the console this software targets.
 
 ## Status
 
-This table describes my own build as I tested it on 2026-11-29 (sound: the same day, after the baseline).
+This table describes my own build as I tested it on 2026-11-29 and 2026-11-30.
 That build includes parts that are not in this repository (see below the table), so it is not what a checkout
 gives you.
 
@@ -31,7 +31,7 @@ gives you.
 | Saving and loading (memory card) | Works: the game's own card code runs; saving at the hub and loading back were verified |
 | Controller | Tested with a PS5 DualSense; follows the controller that was last used |
 | Sound | Plays. The game's own sound driver runs against an emulated SPU2. A 73-second recording (logos, title, loading a save, hub) was judged correct by ear, and reverb is audible in a second recording. At the current speed, live playback comes in bursts with gaps |
-| Speed | **Slow.** With the optional GPU renderer and the GS render thread: about 12% of real PS2 speed in the hub and about 30% at the character select (about 25% there with the CPU renderer) |
+| Speed | **Slow, improving.** On 2026-11-30, with the optional GPU renderer, the GS render thread and the optional vector-unit thread: about 28% of real PS2 speed in the menus and about 25% in the first stage. On 2026-11-29 it was about 12% in the hub |
 | Rest of the game | Not tested |
 
 **The status above cannot be reproduced from this repository.** The recompiled game code is derived from the
@@ -76,16 +76,17 @@ C++ by a tool and runs against a runtime that stands in for the console.
    Not modelled: streamed sound input and the SPU2 interrupt, which the game has not used so far. Three reverb
    details that the documentation leaves open are my choices and are not checked against a console (see the
    changelog).
-3. **Speed**: generated native code for the vector unit, verified bit-identical against the exact interpreter.
-   Started: a record / replay harness that checks any faster path against recorded runs, and a first exact
-   speed-up of the interpreter (off by default, roughly a fifth faster in the hub). The generated code itself
-   is not started.
+3. **Speed**, without giving up exactness. The vector unit (VU1) is the bottleneck. A record / replay harness
+   checks every faster path against recorded runs of the game, register for register and cycle for cycle. So far:
+   a cache of instruction timing, a faster exact register path, and running the vector unit on its own thread
+   while the game only ever sees the values it would see on a PS2. Together they roughly doubled the game's speed
+   (see the status above), with 0 differences on the recordings. Generated native code for the vector unit, held
+   to the same check, is the next step; it is not started.
 
-**Track 2: matching decompilation (not started).** Source code that compiles back to the original game's code
-byte for byte, so that "1:1" becomes a number that can be checked: the share of the game's code that matches.
-The recompiled build from track 1 is the reference it will be tested against. First steps: identify the
-original compiler, set up the matching toolchain, and publish a progress percentage from the first function.
-The game is large (about 25,700 functions of C++ with no symbols), so this is a long project.
+**Track 2: matching decompilation (started: [ae3-decomp](https://github.com/Open-Ape/ae3-decomp)).** Source code that
+compiles back to the original game's code byte for byte, so the share of the game that is reconstructed is a number
+anyone can check. The original compiler is identified (Sony's EE GCC 3.2 with `-Os`), and about a third of the
+game's roughly 25,000 functions match, most of them small ones (about 5% of the code by size). It is a long project.
 
 **After that**
 
@@ -107,12 +108,22 @@ that state; [AE3.md](AE3.md) and the changelog explain how it was fixed and why 
 - [PS2Recomp](https://github.com/ran-j/PS2Recomp) by ran-j and contributors is the recompiler and runtime
   reape3 is built on. Its original README is kept as [README.PS2Recomp.md](README.PS2Recomp.md).
 - [Yuukii-i/ApeEscape3_Recomp](https://github.com/Yuukii-i/ApeEscape3_Recomp) is a separate recompilation of the
-  same game. Built on my PC, it ran the hub at about 60 frames per second, where my build runs at about 12% of
-  real speed; its README reports working sound. The speed figure is from the hub only, and the sound claim is
-  from its README, not from a measurement of mine. reape3 is independent of it and sets its own priorities,
-  described above; it uses none of that project's files. Comparing the two builds taught me things: for
-  example, the sign-test bug at the top of the roadmap (now fixed) was found by checking that project's list of fixes
-  against my generated code. Anything learned this way is credited in the changelog when it is used.
+  same game, also built on PS2Recomp, and it is much further along on speed: built on my PC on 2026-11-29, it ran
+  the hub at about 60 frames per second. If you want to play Ape Escape 3 on PC today, look at that project.
+  reape3 is independent of it (my build predates finding it, see History) and uses none of its files.
+
+  **How the two differ.** As far as I can tell from its code and documentation, much of its speed comes from
+  running the game's vector-unit programs through a fast hand-written model that reproduces what those programs
+  produce (the graphics data and memory they write), with the exact path as a fallback. That is a legitimate
+  choice and it works. reape3 makes a different one: the vector unit stays an exact model of the hardware (every
+  register, flag and cycle), and it is made faster only in ways that a recording of the original behaviour can
+  prove changed nothing. The same rule applies elsewhere, for example the game's own memory-card code runs
+  instead of a replacement. This is why reape3 is slower today; the aim is to close that gap without giving up
+  exactness, and the matching decompilation (track 2) is a second, long-term route to the same game.
+
+  Comparing the two builds taught me things: for example, the sign-test bug at the top of the roadmap (now fixed)
+  was found by checking that project's list of fixes against my generated code. Anything learned this way is
+  credited in the changelog when it is used.
 - [OpenRAC](https://github.com/OpenRAC/OpenRAC), a matching decompilation and PC port of the Ratchet & Clank
   series, is the inspiration for track 2 and for the launcher goal.
 

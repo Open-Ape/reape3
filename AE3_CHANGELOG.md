@@ -31,6 +31,10 @@ behaves:
 
 ### 2026-11-30
 
+- **README brought up to date before going public.** The status table has the 2026-11-30 speed (about 28 % of
+  PS2 speed in the menus, 25 % in the first stage), the roadmap describes the speed work done so far and the started
+  decompilation (github.com/Open-Ape/ae3-decomp), and the related-projects section now explains plainly how my
+  approach differs from Yuukii-i/ApeEscape3_Recomp and points players to that project for now. No code change.
 - **New home and names.** The repository moved from `Enroobs/Open-Ape` to the new Open-Ape organization
   and is now called **reape3** (`github.com/Open-Ape/reape3`; GitHub redirects the old address). Open-Ape is the
   umbrella name, and the launcher will carry it; reape3 is the Ape Escape 3 recompilation. No code change.
