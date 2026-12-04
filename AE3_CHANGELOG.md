@@ -29,6 +29,12 @@ behaves:
 
 ## After the baseline
 
+### 2026-12-03
+
+- **reape3 is now a research tool.** The PC version of Ape Escape 3 will be a native port built from the
+  decompilation (github.com/Open-Ape/ae3-decomp), the way OpenGOAL and OpenRAC brought their games to PC. reape3
+  stays as a recompilation for tracing and checking how the real game behaves. README intro updated. No code change.
+
 ### 2026-11-30
 
 - **README brought up to date before going public.** The status table has the 2026-11-30 speed (about 28 % of

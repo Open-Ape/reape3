@@ -1,16 +1,18 @@
 # reape3
 
-**reape3** is the Ape Escape 3 recompilation of [Open-Ape](https://github.com/Open-Ape), my umbrella
-project for the Ape Escape games on PC; "Open-Ape" will also be the name of the launcher.
+**reape3** is an experimental static recompilation of **Ape Escape 3** (PlayStation 2, NTSC-U `SCUS_975.01`),
+part of [Open-Ape](https://github.com/Open-Ape), my umbrella project for the Ape Escape games on PC.
 
-An accuracy-first project to bring **Ape Escape 3** (PlayStation 2, NTSC-U `SCUS_975.01`) to PC.
+**reape3 is a research tool, not the PC version.** It runs the game's original program on a model of the console,
+which makes it useful for tracing and checking how the real game behaves. The planned PC version is a native port
+built from the [ae3-decomp](https://github.com/Open-Ape/ae3-decomp) decompilation, the way OpenGOAL and OpenRAC
+brought their games to PC: the game's own code rebuilt as a normal PC program with its own renderer, no emulation.
 
 **You cannot build the game from this repository, even with your own disc.** The recompiled game code and the
 scripts that produced it are not published, there is no launcher yet, and the repository contains no prebuilt
 program and no game files.
 
-The goal is behaviour identical to a real PS2, and in the long run a matching decompilation. My own build is
-not there yet: it is slow (see the status below).
+Its build boots to gameplay but is slow (see the status below), and its findings feed the decompilation.
 
 reape3 and Open-Ape are unofficial projects. They are not affiliated with or endorsed by Sony Interactive Entertainment.
 Ape Escape is the property of Sony Interactive Entertainment; the names Ape Escape and PlayStation are used
