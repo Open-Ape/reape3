@@ -1,4 +1,10 @@
-# reape3
+<p align="center"><img src="https://raw.githubusercontent.com/Open-Ape/.github/main/profile/open-ape-logo.png" alt="Open-Ape" width="160"></p>
+
+<h1 align="center">reape3</h1>
+
+<p align="center">
+<a href="https://discord.gg/NeUzz78wzC"><img src="https://img.shields.io/badge/Discord-join%20us-5865F2?logo=discord&logoColor=white" alt="Discord"></a>
+</p>
 
 **reape3** is an experimental static recompilation of **Ape Escape 3** (PlayStation 2, NTSC-U `SCUS_975.01`),
 part of [Open-Ape](https://github.com/Open-Ape), my umbrella project for the Ape Escape games on PC.
