@@ -4,13 +4,14 @@
 part of [Open-Ape](https://github.com/Open-Ape), my umbrella project for the Ape Escape games on PC.
 
 **reape3 is a research tool, not the PC version.** It runs the game's original program on a model of the console,
-which makes it useful for tracing and checking how the real game behaves. The planned PC version is a native port
-built from the [ae3-decomp](https://github.com/Open-Ape/ae3-decomp) decompilation, the way OpenGOAL and OpenRAC
-brought their games to PC: the game's own code rebuilt as a normal PC program with its own renderer, no emulation.
+which makes it useful for tracing and checking how the real game behaves. The PC version is a project of its own,
+[ae3-port](https://github.com/Open-Ape/ae3-port): a native port built from the decompilation
+[ae3-decomp](https://github.com/Open-Ape/ae3-decomp), the way OpenGOAL and OpenRAC brought their games to PC. The game's
+own code becomes a normal PC program with its own renderer, no emulation. It is in early development, and recordings made
+with reape3 are what it is checked against.
 
 **You cannot build the game from this repository, even with your own disc.** The recompiled game code and the
-scripts that produced it are not published, there is no launcher yet, and the repository contains no prebuilt
-program and no game files.
+scripts that produced it are not published, and the repository contains no prebuilt program and no game files.
 
 My own build now plays at or close to full PS2 speed on my PC (see the status below), and its findings feed the decompilation.
 
@@ -76,7 +77,7 @@ These are aims. Where the project does not meet them yet, it says so.
 
 ## Roadmap
 
-There are two tracks. The first exists; the second is the long-term goal.
+There are two tracks. This repository is the first; the second lives in repositories of its own.
 
 **Track 1: static recompilation (what this repository holds today).** The game's machine code is translated to
 C++ by a tool and runs against a runtime that stands in for the console.
@@ -94,17 +95,14 @@ C++ by a tool and runs against a runtime that stands in for the console.
    not published. There is no JIT and no frame skipping, and the only game code replaced is what the known gaps list.
 4. **Fewer stand-ins**: run the remaining library wrappers and the movie player as translated game code.
 
-**Track 2: matching decompilation (started: [ae3-decomp](https://github.com/Open-Ape/ae3-decomp)).** Source code that
-compiles back to the original game's code byte for byte, so the share of the game that is reconstructed is a number
-anyone can check. The current numbers are in its README. The larger remaining functions are the hard part.
+**Track 2: matching decompilation ([ae3-decomp](https://github.com/Open-Ape/ae3-decomp)) and native port
+([ae3-port](https://github.com/Open-Ape/ae3-port)).** Source code that compiles back to the original game's code byte for
+byte, so the share of the game that is reconstructed is a number anyone can check. Since December 2026 every function
+matches, in the American, European and Japanese version. The PC port is built on that source, and the Open-Ape launcher
+will start it.
 
-**After that**
-
-- **Launcher**: point it at an image of your own disc and play. New code, written for this project, and not
-  designed yet. How a player would get the game's code is an open question; nothing derived from the game is
-  published here.
-- **Other games**: Ape Escape 2 and Ape Escape: Pumped & Primed are ideas for later. Nothing has been done on
-  them, and nothing in this repository supports them.
+**Other games**: Ape Escape 2 and Ape Escape: Pumped & Primed are ideas for later. Nothing has been done on them, and
+nothing in this repository supports them.
 
 No dates are promised. Progress is recorded in [AE3_CHANGELOG.md](AE3_CHANGELOG.md).
 
@@ -129,13 +127,14 @@ state (my build predates finding the other AE3 recomp mentioned below); [AE3.md]
   choice and it works. reape3 makes a different one: the vector unit stays an exact model of the hardware (every
   register, flag and cycle), and it is made faster only in ways that a recording of the original behaviour can
   prove changed nothing. The same rule applies elsewhere, for example the game's own memory-card code runs
-  instead of a replacement. The matching decompilation (track 2) is a second, long-term route to the same game.
+  instead of a replacement. The matching decompilation and the port built from it (track 2) are a second route to the
+  same game.
 
   Comparing the two builds taught me things: for example, the sign-test bug at the top of the roadmap (now fixed)
   was found by checking that project's list of fixes against my generated code. Anything learned this way is
   credited in the changelog when it is used.
 - [OpenRAC](https://github.com/OpenRAC/OpenRAC), a matching decompilation and PC port of the Ratchet & Clank
-  series, is the inspiration for track 2 and for the launcher goal.
+  series, is the inspiration for track 2.
 
 ## Building
 
