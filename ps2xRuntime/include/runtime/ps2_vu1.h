@@ -61,6 +61,8 @@ public:
 
     VU1State &state() { return m_state; }
     const VU1State &state() const { return m_state; }
+    // A D or T stop that a branch delayed past the end of the last run.
+    bool stopPending() const { return m_pendingHaltD || m_pendingHaltT; }
 
 private:
     enum Pipeline : uint8_t
@@ -119,8 +121,8 @@ private:
 
     struct FlagPipelineEntry
     {
+        // All flag writes have the same latency, so same-pair conflicts can compare ready cycles.
         uint64_t readyCycle = 0;
-        uint64_t issueCycle = 0;
         uint32_t mac = 0;
         uint32_t status = 0;
         uint32_t extraSticky = 0;
@@ -200,6 +202,18 @@ private:
     static constexpr uint32_t kMaxPendingAccWrites = 8u;
     static constexpr uint32_t kMaxDecodedPairs = 0x4000u / 8u;
 
+    enum PipelineSlotKind { SlotFlag, SlotStore, SlotVf, SlotVi, SlotAcc, SlotKindCount };
+
+    // These masks and deadlines belong to the pending writes, including across copies and
+    // EE/VIF1 handoffs. Each deadline is a lower bound on the next pending commit.
+    struct PipelineSchedule
+    {
+        uint64_t next = 0;
+        uint64_t kindNext[SlotKindCount]{};
+        uint16_t live[SlotKindCount]{};
+        uint32_t dirtyVfRows = 0; // union of ready and latest-write rows to clear on reset
+    };
+
     Unit m_unit;
     VU1State m_state;
     std::array<DecodedInstructionPair, kMaxDecodedPairs> m_decodedCodeCache{};
@@ -207,9 +221,14 @@ private:
     const PS2Memory *m_cachedMemory = nullptr;
     uint32_t m_cachedCodeSize = 0;
     uint64_t m_cachedCodeGeneration = 0;
-    bool m_decodedCodeCacheValid = false;
+    // Travels with the decoded pairs on copy/assignment. Zero means invalid.
+    uint64_t m_decodeEpoch = 0;
 
     std::array<FlagPipelineEntry, kMaxFlagEntries> m_flagPipeline{};
+    PipelineSchedule m_schedule{};
+    // Reuse the space formerly occupied by eight redundant flag issue cycles. The runner
+    // embeds both interpreters by value, so subsequent members must stay at their old offsets.
+    static_assert(sizeof(m_flagPipeline) + sizeof(m_schedule) == 320);
     ScalarPipelineEntry m_fdiv{};
     std::array<ScalarPipelineEntry, 2> m_efu{};
     std::array<PendingStore, kMaxPendingStores> m_storePipeline{};
@@ -265,6 +284,7 @@ private:
     uint8_t normalizeFmacExactResult(float &value, long double exactResult) const;
     uint32_t calculateFmacProductSticky(uint8_t dest) const;
     void updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest, uint32_t extraSticky);
+    void queueFmacFlags(uint32_t mac, uint32_t status, uint32_t extraSticky);
     void queueFsset(uint16_t immediate);
     void queueClip(uint32_t clip);
     void queueFcset(uint32_t clip);
@@ -277,6 +297,11 @@ private:
     void startXgkick(uint32_t qwordAddress);
 
     void resetScheduler();
+    template <class Array, class Entry>
+    void notePipelineSlot(PipelineSlotKind kind, const Array &array, const Entry &entry) noexcept;
+    template <class Array, class Commit>
+    void commitPipelineSlots(Array &array, PipelineSlotKind kind, uint64_t &next, Commit &&commit);
+    template <bool Aot = false>
     void commitReadyPipelines();
     void advanceOneCycle();
     void advanceTo(uint64_t targetCycle);

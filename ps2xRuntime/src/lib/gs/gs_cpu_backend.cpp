@@ -1,4 +1,5 @@
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_display_layout.h"
 #include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
@@ -9,6 +10,7 @@
 #include <atomic>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <cmath>
@@ -31,6 +33,7 @@
 #endif
 
 using namespace GSInternal;
+using namespace GSDisplay;
 
 namespace
 {
@@ -452,85 +455,12 @@ namespace
 
 namespace
 {
-    static constexpr uint32_t kDefaultDisplayWidth = 640u;
-    static constexpr uint32_t kDefaultDisplayHeight = 448u;
-    static constexpr uint32_t kHostFrameWidth = 640u;
-    static constexpr uint32_t kHostFrameHeight = 512u;
-
     uint16_t encodeFramePixelPSMCT16(uint8_t r, uint8_t g, uint8_t b, uint8_t a)
     {
         return static_cast<uint16_t>(((r >> 3) & 0x1Fu) |
                                      (((g >> 3) & 0x1Fu) << 5) |
                                      (((b >> 3) & 0x1Fu) << 10) |
                                      ((a >= 0x40u) ? 0x8000u : 0u));
-    }
-
-    void decodeDisplaySize(uint64_t display64, uint32_t &outWidth, uint32_t &outHeight)
-    {
-        const uint32_t dw = static_cast<uint32_t>((display64 >> 32) & 0x0FFFu);
-        const uint32_t dh = static_cast<uint32_t>((display64 >> 44) & 0x07FFu);
-        const uint32_t magh = static_cast<uint32_t>((display64 >> 23) & 0x0Fu);
-
-        outWidth = (dw + 1u) / (magh + 1u);
-        outHeight = dh + 1u;
-        if (outWidth < 64u || outHeight < 64u)
-        {
-            outWidth = kDefaultDisplayWidth;
-            outHeight = kDefaultDisplayHeight;
-        }
-        outWidth = std::min<uint32_t>(outWidth, kHostFrameWidth);
-        outHeight = std::min<uint32_t>(outHeight, kHostFrameHeight);
-    }
-
-    GSFrameReg decodeDisplayFrame(uint64_t dispfb64)
-    {
-        GSFrameReg frame{};
-        frame.fbp = static_cast<uint32_t>(dispfb64 & 0x1FFu);
-        frame.fbw = static_cast<uint32_t>((dispfb64 >> 9) & 0x3Fu);
-        frame.psm = static_cast<uint8_t>((dispfb64 >> 15) & 0x1Fu);
-        return frame;
-    }
-
-    struct GSDisplayReadOrigin
-    {
-        uint32_t x = 0u;
-        uint32_t y = 0u;
-    };
-
-    GSDisplayReadOrigin decodeDisplayReadOrigin(uint64_t dispfb64)
-    {
-        return {
-            static_cast<uint32_t>((dispfb64 >> 32) & 0x7FFu),
-            static_cast<uint32_t>((dispfb64 >> 43) & 0x7FFu)};
-    }
-
-    bool hasDisplaySetup(uint64_t display64, const GSFrameReg &frame)
-    {
-        const uint32_t dw = static_cast<uint32_t>((display64 >> 32) & 0x0FFFu);
-        const uint32_t dh = static_cast<uint32_t>((display64 >> 44) & 0x07FFu);
-        const uint32_t magh = static_cast<uint32_t>((display64 >> 23) & 0x0Fu);
-        return frame.fbw != 0u || dw != 0u || dh != 0u || magh != 0u;
-    }
-
-    struct GSPmodeState
-    {
-        bool enableCrt1 = false;
-        bool enableCrt2 = false;
-        bool mmod = false;
-        bool amod = false;
-        bool slbg = false;
-        uint8_t alp = 0u;
-    };
-
-    GSPmodeState decodePmode(uint64_t pmode64)
-    {
-        return {
-            (pmode64 & 0x1ull) != 0ull,
-            (pmode64 & 0x2ull) != 0ull,
-            ((pmode64 >> 5) & 0x1ull) != 0ull,
-            ((pmode64 >> 6) & 0x1ull) != 0ull,
-            ((pmode64 >> 7) & 0x1ull) != 0ull,
-            static_cast<uint8_t>((pmode64 >> 8) & 0xFFu)};
     }
 
     struct GSSmode2State
@@ -544,19 +474,34 @@ namespace
         return {(smode2 & 0x1ull) != 0ull, ((smode2 >> 1) & 0x1ull) != 0ull};
     }
 
+    bool presentSingleField(GSVideoOutput mode, const GSSmode2State &smode2, uint32_t height)
+    {
+        switch (mode)
+        {
+        case GSVideoOutput::Progressive:
+            return false;
+        case GSVideoOutput::Interlaced:
+            return (smode2.interlaced && !smode2.frameMode) || height > 256u;
+        case GSVideoOutput::Auto:
+        default:
+            return smode2.interlaced && !smode2.frameMode;
+        }
+    }
+
+    bool isDisplayFormat(uint32_t psm)
+    {
+        return psm == GS_PSM_CT32 || psm == GS_PSM_CT24 || psm == GS_PSM_CT16 || psm == GS_PSM_CT16S;
+    }
+
     void applyFieldPresentation(std::vector<uint8_t> &pixels, uint32_t width, uint32_t height, bool oddField)
     {
-        if (pixels.empty() || width == 0u || height < 2u)
-            return;
-        const std::vector<uint8_t> source = pixels;
-        for (uint32_t y = 0; y < height; ++y)
+        // Each adjacent pair uses one source row. Leave that row and any
+        // unpaired last row untouched, and copy only to the opposite parity.
+        for (uint32_t y = 0; y + 1u < height; y += 2u)
         {
-            uint32_t sourceY = ((y >> 1u) << 1u) + (oddField ? 1u : 0u);
-            if (sourceY >= height)
-                sourceY = height - 1u;
-            std::memcpy(pixels.data() + y * kHostFrameWidth * 4u,
-                        source.data() + sourceY * kHostFrameWidth * 4u,
-                        width * 4u);
+            auto *even = pixels.data() + y * kHostFrameWidth * 4u;
+            auto *odd = even + kHostFrameWidth * 4u;
+            std::memcpy(oddField ? even : odd, oddField ? odd : even, width * 4u);
         }
     }
 
@@ -576,25 +521,58 @@ namespace
         return GSInternal::clampU8(static_cast<int>(dst) + ((delta * static_cast<int>(factor)) / 255));
     }
 
-    uint32_t countNonBlackPixels(const std::vector<uint8_t> &pixels, uint32_t width, uint32_t height)
+    bool hasNonBlackPixels(const std::vector<uint8_t> &pixels, uint32_t width, uint32_t height)
     {
-        uint32_t count = 0u;
         for (uint32_t y = 0; y < height; ++y)
         {
             const uint8_t *row = pixels.data() + y * kHostFrameWidth * 4u;
             for (uint32_t x = 0; x < width; ++x)
             {
                 if (row[x * 4u] != 0u || row[x * 4u + 1u] != 0u || row[x * 4u + 2u] != 0u)
-                    ++count;
+                    return true;
             }
         }
-        return count;
+        return false;
     }
 }
 
-GSCpuBackend::GSCpuBackend()
+namespace
+{
+    // -1 until the first use reads PS2X_VIDEO_OUTPUT.
+    std::atomic<int> g_videoOutput{-1};
+}
+
+GSVideoOutput gsParseVideoOutput(const char *value) noexcept
+{
+    if (value && (std::strcmp(value, "480p") == 0 || std::strcmp(value, "p") == 0))
+        return GSVideoOutput::Progressive;
+    if (value && (std::strcmp(value, "480i") == 0 || std::strcmp(value, "i") == 0))
+        return GSVideoOutput::Interlaced;
+    return GSVideoOutput::Auto;
+}
+
+GSVideoOutput gsVideoOutput() noexcept
+{
+    int mode = g_videoOutput.load(std::memory_order_acquire);
+    if (mode < 0)
+    {
+        int expected = -1;
+        const int parsed = static_cast<int>(gsParseVideoOutput(std::getenv("PS2X_VIDEO_OUTPUT")));
+        mode = g_videoOutput.compare_exchange_strong(expected, parsed, std::memory_order_acq_rel) ? parsed : expected;
+    }
+    return static_cast<GSVideoOutput>(mode);
+}
+
+void gsSetVideoOutput(GSVideoOutput mode) noexcept
+{
+    g_videoOutput.store(static_cast<int>(mode), std::memory_order_release);
+}
+
+GSCpuBackend::GSCpuBackend(Presentation presentation)
 {
     using namespace GSMem;
+    const char *direct = std::getenv("PS2X_GS_DIRECT_PRESENT");
+    m_directPresent = presentation == Presentation::Direct || (direct && std::strcmp(direct, "1") == 0);
     static std::once_flag lookupTablesOnce;
     std::call_once(lookupTablesOnce, []()
                    { InitLookupTables(); });
@@ -2014,61 +1992,57 @@ bool GSCpuBackend::CopyFrameToHostRgba(const GSFrameReg &frame,
                                        uint32_t height,
                                        std::vector<uint8_t> &outPixels,
                                        bool preserveAlpha,
-                                       bool useLocalMemoryLayout,
                                        bool frameBaseIsPages,
                                        uint32_t sourceOriginX,
                                        uint32_t sourceOriginY) const
 {
-    if (!m_vram || m_vramSize == 0u)
+    if (!m_vram || !isDisplayFormat(frame.psm))
+    {
+        outPixels.clear();
         return false;
+    }
 
     outPixels.assign(kHostFrameWidth * kHostFrameHeight * 4u, 0u);
-    const uint32_t baseBytes = frameBaseIsPages ? frame.fbp * 8192u : frame.fbp * 256u;
-    const uint32_t basePtr = frameBaseIsPages ? GSInternal::framePageBaseToBlock(frame.fbp) : frame.fbp;
-    const uint32_t fbw = frame.fbw ? frame.fbw : kHostFrameWidth / 64u;
-    const uint32_t bytesPerPixel = (frame.psm == GS_PSM_CT16 || frame.psm == GS_PSM_CT16S) ? 2u : 4u;
-    const uint32_t stride = fbw * 64u * bytesPerPixel;
-
+    const uint32_t base = frameBaseIsPages ? GSInternal::framePageBaseToBlock(frame.fbp) : frame.fbp;
+    const uint32_t stride = displayStride(frame);
+    const bool wide = frame.psm == GS_PSM_CT32 || frame.psm == GS_PSM_CT24;
+    const uint32_t alpha = preserveAlpha && frame.psm != GS_PSM_CT24 ? 0u : 0xff000000u;
     for (uint32_t y = 0; y < height; ++y)
     {
         uint8_t *dst = outPixels.data() + y * kHostFrameWidth * 4u;
-        for (uint32_t x = 0; x < width; ++x)
+        const uint32_t sy = sourceOriginY + y;
+        uint32_t x = 0;
+        // Each eight-pixel CT32/24 block row consists of four adjacent
+        // pairs interleaved with the other row of the GS column. The block
+        // is 256-byte aligned and cannot straddle the end of local memory.
+        if (wide && (sourceOriginX & 7u) == 0u && std::endian::native == std::endian::little)
         {
-            const uint32_t sx = sourceOriginX + x;
-            const uint32_t sy = sourceOriginY + y;
-            if (frame.psm == GS_PSM_CT32 || frame.psm == GS_PSM_CT24)
+            const uint64_t pairAlpha = uint64_t(alpha) | (uint64_t(alpha) << 32u);
+            for (; x + 8u <= width; x += 8u)
             {
-                uint32_t color = 0u;
-                if (useLocalMemoryLayout)
-                    color = ReadVramUnlocked(frame.psm, basePtr, fbw, sx, sy);
-                else
+                const auto addr = GSPSMCT32::addrPSMCT32(base, stride, sourceOriginX + x, sy);
+                const auto *src = m_vram + (addr & (GSMem::MEMORY_SIZE - 1u));
+                for (uint32_t pair = 0; pair < 4u; ++pair)
                 {
-                    const uint32_t pixelBytes = frame.psm == GS_PSM_CT24 ? 3u : 4u;
-                    const uint64_t offset = static_cast<uint64_t>(baseBytes) + static_cast<uint64_t>(sy) * stride + static_cast<uint64_t>(sx) * pixelBytes;
-                    if (offset + pixelBytes > m_vramSize)
-                        return false;
-                    color = m_vram[offset] | (static_cast<uint32_t>(m_vram[offset + 1u]) << 8u) |
-                            (static_cast<uint32_t>(m_vram[offset + 2u]) << 16u);
-                    if (pixelBytes == 4u)
-                        color |= static_cast<uint32_t>(m_vram[offset + 3u]) << 24u;
+                    uint64_t colors;
+                    std::memcpy(&colors, src + pair * 16u, sizeof(colors));
+                    colors |= pairAlpha;
+                    std::memcpy(dst + x * 4u + pair * 8u, &colors, sizeof(colors));
                 }
+            }
+        }
+        for (; x < width; ++x)
+        {
+            const uint32_t color = ReadVramUnlocked(frame.psm, base, stride, sourceOriginX + x, sy);
+            if (wide)
+            {
                 dst[x * 4u] = static_cast<uint8_t>(color);
                 dst[x * 4u + 1u] = static_cast<uint8_t>(color >> 8u);
                 dst[x * 4u + 2u] = static_cast<uint8_t>(color >> 16u);
-                dst[x * 4u + 3u] = preserveAlpha && frame.psm != GS_PSM_CT24 ? static_cast<uint8_t>(color >> 24u) : 255u;
+                dst[x * 4u + 3u] = static_cast<uint8_t>((color | alpha) >> 24u);
             }
-            else if (frame.psm == GS_PSM_CT16 || frame.psm == GS_PSM_CT16S)
+            else
             {
-                uint16_t color = 0u;
-                if (useLocalMemoryLayout)
-                    color = static_cast<uint16_t>(ReadVramUnlocked(frame.psm, basePtr, fbw, sx, sy));
-                else
-                {
-                    const uint64_t offset = static_cast<uint64_t>(baseBytes) + static_cast<uint64_t>(sy) * stride + static_cast<uint64_t>(sx) * 2u;
-                    if (offset + 2u > m_vramSize)
-                        return false;
-                    std::memcpy(&color, m_vram + offset, sizeof(color));
-                }
                 const uint32_t r = color & 31u;
                 const uint32_t g = (color >> 5u) & 31u;
                 const uint32_t b = (color >> 10u) & 31u;
@@ -2077,11 +2051,6 @@ bool GSCpuBackend::CopyFrameToHostRgba(const GSFrameReg &frame,
                 dst[x * 4u + 2u] = static_cast<uint8_t>((b << 3u) | (b >> 2u));
                 dst[x * 4u + 3u] = preserveAlpha ? ((color & 0x8000u) ? 0x80u : 0u) : 255u;
             }
-            else
-            {
-                outPixels.clear();
-                return false;
-            }
         }
     }
     return true;
@@ -2089,6 +2058,14 @@ bool GSCpuBackend::CopyFrameToHostRgba(const GSFrameReg &frame,
 
 PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)
 {
+    // The GPU helper has a pinned mirror. For software rasterization, direct
+    // conversion is optional because it holds the raster lock for the whole field.
+    if (m_directPresent)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return PresentFromLocalMemory(request);
+    }
+
     // Snapshot local memory under the backend lock, then perform the expensive
     // display conversion without holding the producer-side raster lock.
     thread_local std::vector<uint8_t> snapshot;
@@ -2106,7 +2083,7 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
     PresentationFrame result{};
     const GSPmodeState pmode = decodePmode(request.pmode);
     const GSSmode2State smode2 = decodeSMode2(request.smode2);
-    const bool fieldMode = smode2.interlaced && !smode2.frameMode;
+    const GSVideoOutput output = gsVideoOutput();
     const bool oddField = (request.vsyncTick & 1ull) != 0ull;
     const GSFrameReg displayFrame1 = decodeDisplayFrame(request.dispfb1);
     const GSFrameReg displayFrame2 = decodeDisplayFrame(request.dispfb2);
@@ -2133,26 +2110,25 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
         selected = displayFrame;
         pixels.clear();
         usedPreferred = false;
-        if (allowPreferred && request.hasPreferredSource && request.preferredDestFbp == displayFrame.fbp &&
-            (request.preferredSource.fbw != 0u || request.preferredSource.fbp != displayFrame.fbp) &&
-            CopyFrameToHostRgba(request.preferredSource, width, height, pixels, preserveAlpha, true, false, 0u, 0u))
+        if (allowPreferred && canUsePreferred(request, displayFrame) &&
+            CopyFrameToHostRgba(request.preferredSource, width, height, pixels, preserveAlpha, false, 0u, 0u))
         {
             selected = request.preferredSource;
             usedPreferred = true;
         }
-        if (pixels.empty() && !CopyFrameToHostRgba(displayFrame, width, height, pixels, preserveAlpha, true, true, origin.x, origin.y))
+        if (pixels.empty() && !CopyFrameToHostRgba(displayFrame, width, height, pixels, preserveAlpha, true, origin.x, origin.y))
             return false;
 
-        if (!usedPreferred && displayFrame.fbp == 0u && countNonBlackPixels(pixels, width, height) == 0u)
+        if (!usedPreferred && displayFrame.fbp == 0u && !hasNonBlackPixels(pixels, width, height))
         {
             for (const GSFrameReg &candidate : request.contextFrames)
             {
-                if (candidate.fbp == selected.fbp && candidate.fbw == selected.fbw && candidate.psm == selected.psm)
+                if (sameSource(candidate, selected))
                     continue;
                 std::vector<uint8_t> candidatePixels;
-                if (!CopyFrameToHostRgba(candidate, width, height, candidatePixels, preserveAlpha, true, true, 0u, 0u))
+                if (!CopyFrameToHostRgba(candidate, width, height, candidatePixels, preserveAlpha, true, 0u, 0u))
                     continue;
-                if (countNonBlackPixels(candidatePixels, width, height) == 0u)
+                if (!hasNonBlackPixels(candidatePixels, width, height))
                     continue;
                 selected = candidate;
                 pixels.swap(candidatePixels);
@@ -2162,7 +2138,12 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
         return true;
     };
 
-    if (valid1 && valid2)
+    // Identical circuit inputs have zero RGB delta for every blend factor.
+    // Compare the sampled rectangle, not DISPLAY timing offsets. Dual CRT
+    // mode still forbids selecting a preferred texture, even on this path.
+    const bool sameInput = valid1 && valid2 && !pmode.slbg && isDisplayFormat(displayFrame1.psm) &&
+                           request.dispfb1 == request.dispfb2 && width1 == width2 && height1 == height2;
+    if (valid1 && valid2 && !sameInput)
     {
         GSFrameReg selected1{}, selected2{};
         std::vector<uint8_t> crt1, crt2;
@@ -2200,7 +2181,7 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
                     dst[3] = pmode.amod ? dst[3] : src[3];
                 }
             normalizePresentationAlpha(result.pixels, result.width, result.height);
-            if (fieldMode)
+            if (presentSingleField(output, smode2, result.height))
                 applyFieldPresentation(result.pixels, result.width, result.height, oddField);
             result.displayFbp = displayFrame1.fbp;
             result.sourceFbp = selected1.fbp;
@@ -2213,11 +2194,11 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
     result.width = valid1 ? width1 : width2;
     result.height = valid1 ? height1 : height2;
     GSFrameReg selected = displayFrame;
-    if (!copySource(displayFrame, origin, result.width, result.height, true, false, selected, result.pixels, result.usedPreferred))
+    if (!copySource(displayFrame, origin, result.width, result.height, !sameInput, false,
+                    selected, result.pixels, result.usedPreferred))
         return {};
-    if (fieldMode)
+    if (presentSingleField(output, smode2, result.height))
         applyFieldPresentation(result.pixels, result.width, result.height, oddField);
-    normalizePresentationAlpha(result.pixels, result.width, result.height);
     result.displayFbp = displayFrame.fbp;
     result.sourceFbp = selected.fbp;
     return result;

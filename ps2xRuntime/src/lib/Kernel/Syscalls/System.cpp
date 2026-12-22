@@ -1,3 +1,4 @@
+#include "runtime/ps2_health.h"
 #include "Common.h"
 #include "System.h"
 
@@ -346,6 +347,7 @@ namespace ps2_syscalls
             syscallId = v1;
         }
 
+        ps2x::health::hit("ee.syscall", syscallId);
         std::cerr << "Warning: Unimplemented PS2 syscall called. PC=0x" << std::hex << ctx->pc
                   << ", RA=0x" << caller_ra
                   << ", Encoded=0x" << encodedSyscallId
@@ -405,6 +407,7 @@ namespace ps2_syscalls
 
         if (!runtime->hasFunction(handler))
         {
+            ps2x::health::hit("ee.missing_callback", handler);
             setReturnS32(ctx, KE_ERROR);
             return true;
         }
@@ -412,7 +415,7 @@ namespace ps2_syscalls
         GuestInvocation invocation{};
         invocation.kind = GuestInvocationKind::SyscallOverride;
         invocation.tag = syscallNumber;
-        invocation.context = *ctx;
+        invocation.context = scheduler.captureInvocationContext(*ctx);
         invocation.context.pc = handler;
         SET_GPR_U32(&invocation.context, 29, scheduler.invocationStackTop());
         SET_GPR_U32(&invocation.context, 31, 0u);

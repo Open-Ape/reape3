@@ -17,8 +17,8 @@
 // command handlers execute - no host-side shortcut writes guest state that
 // guest code owns.
 //
-// The guest-side structures referenced here were established by static
-// analysis of the game's SIF code.
+// See docs/investigation_sif_rpc_ids_and_stall_root_cause.md for the raw-ELF
+// proof of the guest-side structures referenced here.
 
 #include <cstdint>
 
@@ -89,7 +89,7 @@ namespace ps2x_iop_responder
     //
     // A zero in sreg30 is file3's own allocation-failure signal, which the
     // guest treats as fatal at 0x1DD358 - so never answer with zero.
-    // The file server's command ring.
+    // The file server's command ring. See docs/spec_file3_ring_protocol.md.
     //
     // EE->IOP ring record: +0x00 total size (16-byte aligned), +0x04 opcode,
     // +0x08 EE address of the 16-byte request record, +0x0C request id,

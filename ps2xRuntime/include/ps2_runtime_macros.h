@@ -369,6 +369,53 @@ inline __m128 ps2_vmul(__m128 a, __m128 b)
     return ps2_vfinish(a, b, _mm_mul_ps(a, b), Ps2VecOp::Mul);
 }
 
+// VCLIPw appends +X, -X, +Y, -Y, +Z, -Z from low to high. Compare magnitudes
+// as integers so exponent 255 stays finite and exponent zero behaves as zero.
+inline uint32_t ps2_vclipw(uint32_t history, __m128 fs, __m128 ft)
+{
+    const uint32_t w = static_cast<uint32_t>(Ps2ExtractEpi32(_mm_castps_si128(ft), 3)) & 0x7FFFFFFFu;
+    const uint32_t limit = w < 0x00800000u ? 0x007FFFFFu : w;
+    uint32_t lanes[4];
+    std::memcpy(lanes, &fs, sizeof(lanes));
+    uint32_t flags = (history << 6) & 0xFFFFFFu;
+    for (unsigned i = 0; i < 3; ++i)
+    {
+        if ((lanes[i] & 0x7FFFFFFFu) > limit)
+            flags |= 1u << (2 * i + (lanes[i] >> 31));
+    }
+    return flags;
+}
+
+// The VU R register keeps 23 random bits under exponent 127, so it always reads as a float in [1, 2).
+// The context stores it in all four lanes, as the VU0 micro interpreter hands it back.
+inline __m128 ps2_vu_r_make(uint32_t bits)
+{
+    return _mm_castsi128_ps(_mm_set1_epi32(static_cast<int32_t>(0x3F800000u | (bits & 0x007FFFFFu))));
+}
+
+inline uint32_t ps2_vu_r_bits(__m128 r)
+{
+    return 0x3F800000u | (static_cast<uint32_t>(Ps2ExtractEpi32(_mm_castps_si128(r), 0)) & 0x007FFFFFu);
+}
+
+// RNEXT shifts R left by one and feeds bit 4 xor bit 22 into bit 0, like the VU micro interpreter.
+inline __m128 ps2_vu_rnext(__m128 r)
+{
+    const uint32_t v = ps2_vu_r_bits(r);
+    return ps2_vu_r_make((v << 1) ^ ((v >> 4) & 1u) ^ ((v >> 22) & 1u));
+}
+
+// RINIT and RXOR take the raw bits of one fs field.
+inline __m128 ps2_vu_rinit(__m128 fs, int fsf)
+{
+    return ps2_vu_r_make(static_cast<uint32_t>(Ps2ExtractEpi32(_mm_castps_si128(fs), fsf)));
+}
+
+inline __m128 ps2_vu_rxor(__m128 r, __m128 fs, int fsf)
+{
+    return ps2_vu_r_make(ps2_vu_r_bits(r) ^ static_cast<uint32_t>(Ps2ExtractEpi32(_mm_castps_si128(fs), fsf)));
+}
+
 // PS2 VU (Vector Unit) operations
 #define PS2_VADD(a, b) ps2_vadd((__m128)(a), (__m128)(b))
 #define PS2_VSUB(a, b) ps2_vsub((__m128)(a), (__m128)(b))
@@ -767,7 +814,8 @@ inline __m128i ps2_ppacb(__m128i rs, __m128i rt)
 
 // Packed Interleave (PINT)
 #define PS2_PINTH(a, b) _mm_unpacklo_epi16(_mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)))
-#define PS2_PINTEH(a, b) _mm_unpackhi_epi16(_mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)))
+// One even halfword from each operand per word, rt in the low half.
+#define PS2_PINTEH(a, b) _mm_or_si128(_mm_slli_epi32((a), 16), _mm_and_si128((b), _mm_set1_epi32(0xFFFF)))
 
 // Packed Multiply-Add (PMADD)
 #define PS2_PMADDW(a, b) _mm_add_epi32(_mm_mullo_epi32(_mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(1, 0, 3, 2)), _mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(1, 0, 3, 2))), _mm_mullo_epi32(_mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0))))
@@ -851,26 +899,65 @@ inline __m128i ps2_u64_to_epi64_pair(uint64_t value)
 #define FPU_TRUNC_W_S(a) ((int32_t)(float)(a))
 #define FPU_CEIL_W_S(a) ((int32_t)ceilf((float)(a)))
 #define FPU_FLOOR_W_S(a) ((int32_t)floorf((float)(a)))
-#define FPU_CVT_S_W(a) ((float)(int32_t)(a))
+#define FPU_CVT_S_W(a) ps2_cvt_s_w((int32_t)(a))
 #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
 #define FPU_CVT_W_S(a) ((int32_t)nearbyintf((float)(a)))
 #define FPU_CVT_L_S(a) ((int64_t)(float)(a))
+// PS2 EE FPU compares: no NaN or infinity on the PS2 (exponent 255 is an ordinary large number) and exponent 0
+// reads as zero, so order values by sign and magnitude bits.
+inline int64_t ps2_fcmp_key(float f)
+{
+    const uint32_t b = std::bit_cast<uint32_t>(f);
+    if ((b & PS2_FLOAT_EXP_MASK) == 0u)
+        return 0;
+    const int64_t m = static_cast<int64_t>(b & 0x7FFFFFFFu);
+    return (b & PS2_FLOAT_SIGN_MASK) ? -m : m;
+}
+// PS2 MIN.S/MAX.S compare the raw values by sign and magnitude (-0 below +0, exponent 255 and exponent 0 as they
+// are) and return the chosen operand unchanged. Checked against the ps2autotests hardware rows.
+inline int64_t ps2_fminmax_key(uint32_t b)
+{
+    const int64_t m = static_cast<int64_t>(b & 0x7FFFFFFFu);
+    return (b & PS2_FLOAT_SIGN_MASK) ? -m - 1 : m;
+}
+inline float ps2_fmax(float a, float b)
+{
+    const uint32_t ua = std::bit_cast<uint32_t>(a), ub = std::bit_cast<uint32_t>(b);
+    return std::bit_cast<float>(ps2_fminmax_key(ua) >= ps2_fminmax_key(ub) ? ua : ub);
+}
+inline float ps2_fmin(float a, float b)
+{
+    const uint32_t ua = std::bit_cast<uint32_t>(a), ub = std::bit_cast<uint32_t>(b);
+    return std::bit_cast<float>(ps2_fminmax_key(ua) <= ps2_fminmax_key(ub) ? ua : ub);
+}
+#define FPU_MAX_S(a, b) ps2_fmax((float)(a), (float)(b))
+#define FPU_MIN_S(a, b) ps2_fmin((float)(a), (float)(b))
+// PS2 CVT.S.W rounds toward zero: take the nearest float and step back one unit when it overshoots.
+inline float ps2_cvt_s_w(int32_t i)
+{
+    float f = static_cast<float>(i);
+    if (std::fabs(static_cast<double>(f)) > std::fabs(static_cast<double>(i)))
+        f = std::bit_cast<float>(std::bit_cast<uint32_t>(f) - 1u);
+    return f;
+}
+// CTC1 to FCR31: only bits 3-6, 14-17 and 23 are writable; bits 0 and 24 always read as 1 (round toward zero).
+#define FPU_CTC1_FCR31(v) ((static_cast<uint32_t>(v) & 0x0083C078u) | 0x01000001u)
 #define FPU_C_F_S(a, b) (0)
-#define FPU_C_UN_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_EQ_S(a, b) ((float)(a) == (float)(b))
-#define FPU_C_UEQ_S(a, b) ((float)(a) == (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_OLT_S(a, b) ((float)(a) < (float)(b))
-#define FPU_C_ULT_S(a, b) ((float)(a) < (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_OLE_S(a, b) ((float)(a) <= (float)(b))
-#define FPU_C_ULE_S(a, b) ((float)(a) <= (float)(b) || isnan((float)(a)) || isnan((float)(b)))
+#define FPU_C_UN_S(a, b) (0)
+#define FPU_C_EQ_S(a, b) (ps2_fcmp_key((float)(a)) == ps2_fcmp_key((float)(b)))
+#define FPU_C_UEQ_S(a, b) FPU_C_EQ_S(a, b)
+#define FPU_C_OLT_S(a, b) (ps2_fcmp_key((float)(a)) < ps2_fcmp_key((float)(b)))
+#define FPU_C_ULT_S(a, b) FPU_C_OLT_S(a, b)
+#define FPU_C_OLE_S(a, b) (ps2_fcmp_key((float)(a)) <= ps2_fcmp_key((float)(b)))
+#define FPU_C_ULE_S(a, b) FPU_C_OLE_S(a, b)
 #define FPU_C_SF_S(a, b) (0)
-#define FPU_C_NGLE_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_SEQ_S(a, b) ((float)(a) == (float)(b))
-#define FPU_C_NGL_S(a, b) ((float)(a) == (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_LT_S(a, b) ((float)(a) < (float)(b))
-#define FPU_C_NGE_S(a, b) ((float)(a) < (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_LE_S(a, b) ((float)(a) <= (float)(b))
-#define FPU_C_NGT_S(a, b) ((float)(a) <= (float)(b) || isnan((float)(a)) || isnan((float)(b)))
+#define FPU_C_NGLE_S(a, b) (0)
+#define FPU_C_SEQ_S(a, b) FPU_C_EQ_S(a, b)
+#define FPU_C_NGL_S(a, b) FPU_C_EQ_S(a, b)
+#define FPU_C_LT_S(a, b) FPU_C_OLT_S(a, b)
+#define FPU_C_NGE_S(a, b) FPU_C_OLT_S(a, b)
+#define FPU_C_LE_S(a, b) FPU_C_OLE_S(a, b)
+#define FPU_C_NGT_S(a, b) FPU_C_OLE_S(a, b)
 
 // QFSRV: Quadword Funnel Shift Right Variable
 // Concatenates rs || rt (256 bits) and right-shifts by SA bits, taking lower 128 bits.
@@ -1033,5 +1120,20 @@ static inline void Ps2SetGprLow64(R5900Context *ctx, int reg, __m128i new_low)
         if (reg_idx != 0)                  \
             ctx_ptr->r[reg_idx] = (val);   \
     } while (0)
+
+// PHMADH replaces both accumulator banks even for rd == 0. The high word
+// of each half holds the odd signed product, not a sign extension of the sum.
+static inline void Ps2Phmadh(R5900Context *ctx, int rd, __m128i rs, __m128i rt)
+{
+    const __m128i sums = _mm_madd_epi16(rs, rt);
+    const __m128i odd = _mm_madd_epi16(_mm_srli_epi32(rs, 16), _mm_srli_epi32(rt, 16));
+    const __m128i first = _mm_unpacklo_epi32(sums, odd);
+    const __m128i second = _mm_unpackhi_epi32(sums, odd);
+    ctx->lo = PS2_EXTRACT_EPI64_0(first);
+    ctx->hi = PS2_EXTRACT_EPI64_1(first);
+    ctx->lo1 = PS2_EXTRACT_EPI64_0(second);
+    ctx->hi1 = PS2_EXTRACT_EPI64_1(second);
+    SET_GPR_VEC(ctx, rd, sums);
+}
 
 #endif // PS2_RUNTIME_MACROS_H

@@ -537,8 +537,8 @@ namespace ps2x_iop_responder
             }
         }
 
-        // The IOP->EE completion notification. Layout is fixed (see the ring
-        // record constants in IopSifResponder.h). The EE handler dereferences
+        // The IOP->EE completion notification. Layout is fixed; see
+        // docs/spec_file3_ring_protocol.md. The EE handler dereferences
         // eeRecord unconditionally, so it must never be zero.
         InboundPacket makeFileNotifyPacket(uint32_t notifyCid,
                                            uint32_t opcode,

@@ -1,8 +1,12 @@
 #include "MiniTest.h"
+#include "ps2_spu2_playback.h"
 #include "../../ps2xIOP/src/emulator/devices/iop_spu2.h"
 #include "../../ps2xIOP/src/emulator/core/iop_memory.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -80,6 +84,204 @@ void register_ps2_iop_spu2_tests()
 {
     MiniTest::Case("IOPSpu2", [](TestCase &tc)
     {
+        tc.Run("SPU2 playback sustains stereo pitch at half and quarter guest speed", [](TestCase &t)
+        {
+            ps2x::audio::Spu2PlaybackBuffer playback;
+            // 500 Hz square wave with opposite polarity on the two channels.
+            std::vector<int16_t> tone(4800 * 2);
+            for (size_t i = 0; i < 4800; ++i)
+            {
+                tone[2 * i] = (i / 48) % 2 ? -10000 : 10000;
+                tone[2 * i + 1] = -tone[2 * i];
+            }
+            playback.push(tone.data(), 4800);
+            for (unsigned slowdown : {2u, 4u})
+            {
+                unsigned crossings = 0;
+                bool continuous = true;
+                int16_t previous = 0;
+                for (unsigned callback = 0; callback < 200; ++callback)
+                {
+                    // Deliver 10 ms of guest audio in bursts against a steady device clock.
+                    if (callback % slowdown == 0)
+                        playback.push(tone.data(), 480);
+                    int16_t out[480 * 2];
+                    playback.pull(out, 480);
+                    for (size_t i = 0; i < 480; ++i)
+                    {
+                        continuous &= out[2 * i] != 0 && out[2 * i] == -out[2 * i + 1];
+                        crossings += previous < 0 && out[2 * i] > 0;
+                        previous = out[2 * i];
+                    }
+                }
+                t.IsTrue(continuous, "no silence or channel separation after initial buffering");
+                t.IsTrue(crossings >= 995 && crossings <= 1005, "two seconds should contain 1000 periods");
+            }
+        });
+
+        tc.Run("SPU2 stretch preserves continuous bass tones across ring wrap", [](TestCase &t)
+        {
+            for (double frequency : {80.0, 110.0, 500.0})
+            {
+                ps2x::audio::Spu2PlaybackBuffer sink;
+                const double phase = 2.0 * 3.141592653589793 * frequency / 48000.0;
+                size_t sample = 0;
+                auto append = [&](size_t count) {
+                    std::vector<int16_t> pcm(2 * count);
+                    for (size_t i = 0; i < count; ++i, ++sample)
+                    {
+                        pcm[2 * i] = static_cast<int16_t>(std::lround(10000.0 * std::sin(phase * sample)));
+                        pcm[2 * i + 1] = -pcm[2 * i];
+                    }
+                    sink.push(pcm.data(), count);
+                };
+                append(4800);
+                double real = 0, imag = 0;
+                size_t frames = 0;
+                bool stereo = true;
+                for (size_t block = 0; block < 600; ++block)
+                {
+                    if (block % 4 == 0)
+                        append(480);
+                    int16_t pcm[960];
+                    sink.pull(pcm, 137);
+                    sink.pull(pcm + 274, 343);
+                    if (block < 200)
+                        continue;
+                    for (unsigned i = 0; i < 480; ++i, ++frames)
+                    {
+                        stereo &= pcm[2 * i] == -pcm[2 * i + 1];
+                        real += pcm[2 * i] * std::cos(phase * frames);
+                        imag += pcm[2 * i] * std::sin(phase * frames);
+                    }
+                }
+                t.IsTrue(stereo && sink.stats().underruns == 0, "continuous stereo output");
+                t.IsTrue(2.0 * std::hypot(real, imag) / frames > 7500.0, "lost energy at " + std::to_string(frequency));
+            }
+        });
+
+        tc.Run("SPU2 stretch discards the old crossfade after ring overflow", [](TestCase &t)
+        {
+            ps2x::audio::Spu2PlaybackBuffer sink;
+            std::vector<int16_t> input(2 * 48000, 10000);
+            int16_t out[960]{};
+            sink.push(input.data(), 4799);
+            sink.pull(out, 480);
+            t.Equals(sink.stats().blocks, 0u, "must buffer until 4800");
+            sink.push(input.data(), 1);
+            sink.pull(out, 480);
+            for (int i = 0; i < 4; ++i)
+                sink.pull(out, 480);
+            t.Equals(sink.stats().stretched, 1u, "3360 is still direct playback");
+            std::fill(input.begin(), input.end(), -10000);
+            sink.push(input.data(), 48000);
+            sink.pull(out, 480);
+            t.IsTrue(std::all_of(std::begin(out), std::end(out), [](int16_t x) { return x == -10000; }),
+                     "pending tail leaked across dropped input");
+        });
+
+        tc.Run("SPU2 stretch boundaries and restart after an underrun", [](TestCase &t)
+        {
+            ps2x::audio::Spu2PlaybackBuffer sink;
+            std::vector<int16_t> input(2 * 4800, 1234);
+            int16_t out[960]{};
+            for (unsigned queued : {959u, 960u, 3359u, 3360u})
+            {
+                sink.reset();
+                sink.push(input.data(), 4800);
+                // Four direct pulls, then 45 stretch steps leave 958 frames.
+                for (int block = 0; block < 49; ++block)
+                    sink.pull(out, 480);
+                const auto before = sink.stats();
+                sink.push(input.data(), queued - 958);
+                sink.pull(out, 480);
+                const bool stretch = queued >= 960 && queued < 3360;
+                t.Equals(sink.stats().stretched, before.stretched + (stretch ? 1u : 0u), "stretch boundary");
+                t.IsTrue(std::all_of(std::begin(out), std::end(out), [](int16_t x) { return x == 1234; }),
+                         "missing samples at stretch boundary");
+            }
+            for (int block = 0; block < 100; ++block)
+                sink.pull(out, 480);
+            t.Equals(sink.stats().underruns, 1u, "one underrun during pause");
+            std::fill(input.begin(), input.end(), 0);
+            input.front() = 30000;
+            sink.push(input.data(), 4799);
+            sink.pull(out, 1);
+            t.Equals(out[0], 0, "silence before restart");
+            sink.push(input.data() + 2, 1);
+            sink.pull(out, 480);
+            t.Equals(out[0], 30000, "restart preserves leading transient");
+            t.IsTrue(std::all_of(out + 1, std::end(out), [](int16_t x) { return x == 0; }), "stale audio after restart");
+        });
+
+        tc.Run("SPU2 playback covers a delayed guest field then drains on a real pause", [](TestCase &t)
+        {
+            ps2x::audio::Spu2PlaybackBuffer playback;
+            std::vector<int16_t> input(4800 * 2, 1234);
+            playback.push(input.data(), 4800);
+            int16_t out[480 * 2];
+            // 800 frames per field at 15 fields/sec, with one 150 ms gap between deliveries.
+            for (unsigned tick = 0, next = 0; tick < 48000; tick += 480)
+            {
+                if (tick >= next)
+                {
+                    playback.push(input.data(), 800);
+                    next += next == 19200 ? 7200 : 3200;
+                }
+                playback.pull(out, 480);
+                t.IsTrue(std::all_of(std::begin(out), std::end(out), [](int16_t x) { return x == 1234; }),
+                         "a late field should not mute the stream");
+            }
+            for (unsigned i = 0; i < 100; ++i)
+                playback.pull(out, 480);
+            t.IsTrue(std::all_of(std::begin(out), std::end(out), [](int16_t x) { return x == 0; }),
+                     "a stopped guest should not loop stale audio");
+            t.Equals(playback.stats().underruns, 1u, "only the sustained pause should empty the ring");
+        });
+
+        tc.Run("SPU2 playback bridges repeated gaps between paired fields", [](TestCase &t)
+        {
+            ps2x::audio::Spu2PlaybackBuffer playback;
+            const std::vector<int16_t> input(4800 * 2, 1234);
+            playback.push(input.data(), 4800);
+            // Two fields can arrive together in six mixer pushes, then leave 24 device blocks to cover.
+            int16_t out[480 * 2];
+            bool continuous = true;
+            for (unsigned burst = 0; burst < 10; ++burst)
+            {
+                for (unsigned push = 0; push < 6; ++push)
+                    playback.push(input.data(), 256);
+                for (unsigned block = 0; block < 24; ++block)
+                {
+                    playback.pull(out, 480);
+                    continuous &= std::all_of(std::begin(out), std::end(out), [](int16_t x) { return x == 1234; });
+                }
+            }
+            t.IsTrue(continuous, "paired fields should play without gaps after startup");
+            t.Equals(playback.stats().underruns, 0u, "bursty delivery should not restart buffering");
+        });
+
+        tc.Run("SPU2 playback is sample exact at full speed across ring and callback boundaries", [](TestCase &t)
+        {
+            ps2x::audio::Spu2PlaybackBuffer playback;
+            std::vector<int16_t> source(2 * (4800 + 512 * 128));
+            for (size_t i = 0; i < source.size(); ++i)
+                source[i] = static_cast<int16_t>(i * 7919u);
+
+            playback.push(source.data(), 4800);
+            bool exact = true;
+            for (size_t offset = 0; offset < 512 * 128; offset += 512)
+            {
+                int16_t out[512 * 2];
+                playback.pull(out, 512);
+                exact &= std::equal(std::begin(out), std::end(out), source.data() + 2 * offset);
+                const auto *next = source.data() + 2 * (4800 + offset);
+                playback.push(next, 256);
+                playback.push(next + 512, 256);
+            }
+            t.IsTrue(exact, "full-speed playback should preserve every sample in order");
+        });
+
         tc.Run("SPU2 voice NAX advances one ADPCM block per 28 samples at pitch 0x1000", [](TestCase &t)
         {
             uint64_t clock = 1000u;

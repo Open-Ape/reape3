@@ -136,6 +136,21 @@ namespace
         return image;
     }
 
+    void guestCardCallback()
+    {
+        Host host;
+        IopSubsystem iop(host);
+        auto security = provider(0x11000, 0x0103, 0x42);
+        security.words(0x8C, {0x72636573,0x006E616D});
+        security.words(0xA4, {0x11060,0});
+        security.install(host);
+        require(iop.loadModuleBuffer(0x1000).startResult == 0, "security provider failed");
+        auto client = consumer(0x0103);
+        client.words(0x4C, {0x72636573,0x006E616D,0x03E00008,0x24000004});
+        client.install(host);
+        require(iop.loadModuleBuffer(0x1000).startResult == 0x42, "guest SECRMAN callback setter bypassed");
+    }
+
     void physicalImportsEndToEnd()
     {
         Host host;
@@ -164,6 +179,7 @@ int main()
         {"Newest registered minor wins within the requested major", newestMinor},
         {"Ordinal lookup stays in the selected table", missingOrdinal},
         {"LOADCORE query returns function array and honors major", queryFunctionArray},
+        {"live SECRMAN receives card callbacks", guestCardCallback},
         {"Physical IRX consumer links correct version end to end", physicalImportsEndToEnd},
     };
     return run(tests);

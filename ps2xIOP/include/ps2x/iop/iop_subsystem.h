@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps2x/iop/iop_host.h"
+#include "ps2x/iop/card_store.h"
 #include "ps2x/iop/iop_types.h"
 
 #include <memory>
@@ -22,6 +23,9 @@ namespace ps2x::iop
         IopSubsystem &operator=(IopSubsystem &&) noexcept;
 
         void reset();
+        // Development bridge. Keep a guest resident installed across IOP resets.
+        bool setResident(std::vector<uint8_t> image);
+        void mountCard(unsigned slot, CardStore *store) noexcept;
 
         [[nodiscard]] ModuleLoadResult loadModule(std::string_view path, const void *arguments = nullptr, uint32_t argumentSize = 0);
         [[nodiscard]] ModuleLoadResult loadModuleBuffer(uint32_t guestAddress, const void *arguments = nullptr, uint32_t argumentSize = 0);

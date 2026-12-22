@@ -4,9 +4,13 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <utility>
+#include <thread>
 
 namespace {
 std::array<bool,4> available{};
@@ -24,6 +28,14 @@ void selectDevice(const char *value) {
 #else
     if(*value) setenv("PS2X_GAMEPAD_INDEX",value,1);
     else unsetenv("PS2X_GAMEPAD_INDEX");
+#endif
+}
+void setOption(const char *name, const std::string &value) {
+#ifdef _WIN32
+    _putenv_s(name,value.c_str());
+#else
+    if(!value.empty()) setenv(name,value.c_str(),1);
+    else unsetenv(name);
 #endif
 }
 void selectBackend(const char *value) {
@@ -57,11 +69,28 @@ bool ps2ReadXInputState(unsigned int index,PSXInputState &state) noexcept {
 }
 
 int main() {
+#ifdef _WIN32
+    _putenv_s("PS2X_SCRIPTED_PAD", "cross:1:0.1");
+    _putenv_s("PS2X_SCRIPTED_PAD_CLOCK", "vblank");
+    _putenv_s("PS2X_HOST_CONTROLLER_OFF", "");
+#else
+    setenv("PS2X_SCRIPTED_PAD", "cross:1:0.1", 1);
+    setenv("PS2X_SCRIPTED_PAD_CLOCK", "vblank", 1);
+    unsetenv("PS2X_HOST_CONTROLLER_OFF");
+#endif
     PSPadBackend backend;
     bool ok=true;unsigned checks=0;
     auto check=[&](bool value,const char *message){++checks;if(!value){ok=false;std::cerr<<message<<'\n';}};
     selectBackend("");
     available.fill(true);button.fill(GAMEPAD_BUTTON_UNKNOWN);
+    uint8_t initial[32]{};
+    check(backend.readState(0,0,initial,sizeof(initial)) && initial[3]==0xFF && initial[7]==128,
+          "guest should start with a neutral snapshot");
+    check(!raylibCalls && !nativeCalls && !keyboardCalls, "guest read called a window API");
+    auto sample = [&](int port, int slot, uint8_t *out, size_t size) {
+        backend.pollHost();
+        return backend.readState(port, slot, out, size);
+    };
     // A phantom neutral device in slot zero must not mask an explicitly selected pad.
     for(int index=0;index<4;++index) {
         selectDevice(std::to_string(index).c_str());
@@ -71,7 +100,7 @@ int main() {
             button.fill(GAMEPAD_BUTTON_UNKNOWN);button[index]=pair.first;
             std::array<uint8_t,34> bytes;bytes.fill(0xA5);
             reads=-1;
-            check(backend.readState(0,0,bytes.data()+1,32),"selected pad read");
+            check(sample(0,0,bytes.data()+1,32),"selected pad read");
             const unsigned wire=bytes[3]|(unsigned(bytes[4])<<8);
             check(wire==(0xFFFFu&~pair.second),"selected pad button mapping");
             check(reads==index,"wrong controller queried");
@@ -82,11 +111,11 @@ int main() {
     for(const char *invalid: {"","-1","4","1x","99"," 1"}) {
         selectDevice(invalid);button.fill(GAMEPAD_BUTTON_UNKNOWN);
         button[0]=GAMEPAD_BUTTON_RIGHT_FACE_DOWN;uint8_t bytes[32]{};reads=-1;
-        check(backend.readState(0,0,bytes,sizeof(bytes)),"default read");
+        check(sample(0,0,bytes,sizeof(bytes)),"default read");
         check(reads==0 && bytes[3]==0xBF,"invalid/unset index preserves controller zero");
     }
     selectDevice("1");available[1]=false;keyboardCross=true;uint8_t bytes[32]{};
-    check(backend.readState(0,0,bytes,sizeof(bytes)) && bytes[3]==0xBF,"absent selected pad keyboard fallback");
+    check(sample(0,0,bytes,sizeof(bytes)) && bytes[3]==0xBF,"absent selected pad keyboard fallback");
     std::memset(bytes,0xA5,sizeof(bytes));
     check(!backend.readState(0,0,bytes,31),"short buffer rejected");
     for(auto b:bytes)check(b==0xA5,"short buffer untouched");
@@ -97,11 +126,11 @@ int main() {
     keyboardCross=false;available.fill(true);
     button.fill(GAMEPAD_BUTTON_UNKNOWN);button[2]=GAMEPAD_BUTTON_RIGHT_FACE_RIGHT;
     {uint8_t active[32]{};reads=-1;
-     check(backend.readState(0,0,active,sizeof(active)) && active[3]==0xDF && reads==2,"unset index follows the pad with input");
+     check(sample(0,0,active,sizeof(active)) && active[3]==0xDF && reads==2,"unset index follows the pad with input");
      button.fill(GAMEPAD_BUTTON_UNKNOWN);reads=-1;
-     check(backend.readState(0,0,active,sizeof(active)) && active[3]==0xFF && reads==2,"the last-used pad stays selected while idle");
+     check(sample(0,0,active,sizeof(active)) && active[3]==0xFF && reads==2,"the last-used pad stays selected while idle");
      available[2]=false;reads=-1;
-     check(backend.readState(0,0,active,sizeof(active)) && reads==0,"an unplugged active pad falls back to the first available");}
+     check(sample(0,0,active,sizeof(active)) && reads==0,"an unplugged active pad falls back to the first available");}
     available.fill(true);button.fill(GAMEPAD_BUTTON_UNKNOWN);
 
     // The original 107 checks above stay intact; all additional input queries use the fake APIs.
@@ -111,7 +140,7 @@ int main() {
     };
     auto guardedRead=[&](std::array<uint8_t,34> &output) {
         output.fill(0xA5);resetAccess();
-        check(backend.readState(0,0,output.data()+1,32),"guarded backend read");
+        check(sample(0,0,output.data()+1,32),"guarded backend read");
         check(output.front()==0xA5 && output.back()==0xA5,"native/backend output guards");
         check(output[1]==0x01 && output[2]==0x73,"native/backend pad header");
         bool reservedZero=true;
@@ -252,12 +281,82 @@ int main() {
     }
     selectBackend("xinput");selectDevice("3");nativeState[3]=PSXInputState{};
     std::array<uint8_t,42> oversized;oversized.fill(0xA5);resetAccess();
-    check(backend.readState(0,0,oversized.data()+1,40),"oversized native buffer accepted");
+    check(sample(0,0,oversized.data()+1,40),"oversized native buffer accepted");
     bool oversizedGuards=oversized.front()==0xA5;
     for(size_t i=33;i<oversized.size();++i)oversizedGuards &= oversized[i]==0xA5;
     check(oversizedGuards,"native backend writes only the 32-byte state in oversized buffer");
     checkNativeAccess(3);
     selectBackend("");selectDevice("");
+    button.fill(GAMEPAD_BUTTON_UNKNOWN);
+    keyboardCross = false;
+    button[1] = GAMEPAD_BUTTON_RIGHT_FACE_RIGHT;
+    backend.startSession();
+    available[1] = false;
+    resetAccess();
+    std::thread guest([&] {
+        check(backend.readState(0,0,bytes,sizeof(bytes)) && bytes[3]==0xDF, "guest lost last published sample");
+        for (unsigned i = 0; i < 16; ++i)
+            backend.readState(0,0,bytes,sizeof(bytes),120);
+        check(bytes[3]==0xDF, "script should have released");
+    });
+    guest.join();
+    check(!nativeCalls && !raylibCalls && !keyboardCalls, "EE must never query physical input");
+    check(sample(0,0,bytes,sizeof(bytes)) && bytes[3]==0xFF, "disconnect published on next poll");
+#ifdef _WIN32
+    _putenv_s("PS2X_HOST_CONTROLLER_OFF", "1");
+#else
+    setenv("PS2X_HOST_CONTROLLER_OFF", "1", 1);
+#endif
+    available[1] = true;
+    resetAccess();
+    backend.startSession();
+    check(backend.readState(0,0,bytes,sizeof(bytes),120) && bytes[3]==0xBF, "new session restarts scripted polls");
+    PSPadBackend fresh;
+    fresh.startSession();
+    check(fresh.readState(0,0,bytes,sizeof(bytes),0) && bytes[3]==0xFF, "fresh clock starts at zero");
+    check(!nativeCalls && !raylibCalls, "controller-off must bypass the active pad scan");
+
+    // Record a session, then replay it without any host or scripted input.
+    const auto recording=std::filesystem::temp_directory_path()/"reape3-pad-recording-test.txt";
+    const auto copy=std::filesystem::temp_directory_path()/"reape3-pad-recording-copy.txt";
+    const auto read=[](const std::filesystem::path &path) {
+        std::ifstream in(path);
+        return std::string(std::istreambuf_iterator<char>(in),{});
+    };
+    setOption("PS2X_INPUT_RECORD",recording.string());
+    const auto cross=[&](PSPadBackend &pad,uint64_t field) {
+        uint8_t state[32]{};
+        return pad.readState(0,0,state,sizeof(state),field) && state[3]==0xBF && state[6]==128;
+    };
+    {
+        keyboardCross=false;
+        PSPadBackend recorder;recorder.startSession();
+        check(!cross(recorder,10),"recording starts neutral");
+        keyboardCross=true;recorder.pollHost();
+        check(!cross(recorder,10),"one sample serves the whole field");
+        check(cross(recorder,11) && cross(recorder,12),"recorded press reaches the guest");
+        keyboardCross=false;recorder.pollHost();
+        check(!cross(recorder,20),"recorded release reaches the guest");
+    }
+    check(read(recording)=="# reape3 input 1\n10 ffff80808080\n11 ffbf80808080\n20 ffff80808080\n","recording text");
+    setOption("PS2X_INPUT_REPLAY",recording.string());
+    setOption("PS2X_INPUT_RECORD",copy.string());
+    {
+        keyboardCross=true; // Host input must not leak into a replay.
+        PSPadBackend replay;replay.startSession();
+        check(!cross(replay,10) && cross(replay,11) && cross(replay,19) && !cross(replay,20),"replay follows the field clock");
+        keyboardCross=false;
+    }
+    check(read(copy)==read(recording),"recording a replay gives the same recording");
+    std::ofstream(recording) << "10 broken\n";
+    setOption("PS2X_INPUT_RECORD","");
+    {
+        PSPadBackend replay;replay.startSession();
+        check(!cross(replay,11),"a damaged recording stays neutral");
+    }
+    setOption("PS2X_INPUT_REPLAY","");
+    std::filesystem::remove(recording);std::filesystem::remove(copy);
+
     std::cout<<checks<<" controller backend checks "<<(ok?"passed":"FAILED")<<'\n';
     return ok?0:1;
 }

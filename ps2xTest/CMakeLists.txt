@@ -8,6 +8,26 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(gs_cache)
+    if(WIN32)
+        add_executable(card_image_tests src/card_image_tests.cpp)
+        target_include_directories(card_image_tests PRIVATE ${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib)
+        target_link_libraries(card_image_tests PRIVATE ps2_runtime)
+        add_test(NAME card_image_tests COMMAND card_image_tests)
+        if(NOT REAPE3_DEV_LEGACY_MC)
+            add_executable(card_guest_tests src/card_guest_tests.cpp)
+            target_include_directories(card_guest_tests PRIVATE ${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib)
+            target_link_libraries(card_guest_tests PRIVATE ps2_runtime)
+            add_test(NAME card_guest_tests COMMAND card_guest_tests)
+            set_tests_properties(card_guest_tests PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
+        set(card_tools "${CMAKE_SOURCE_DIR}/ps2xRuntime/tools/card")
+        add_executable(card_maintenance_tests src/card_maintenance_tests.cpp
+            "${card_tools}/legacy_snapshot.cpp")
+        target_include_directories(card_maintenance_tests PRIVATE
+            ${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib "${card_tools}")
+        target_link_libraries(card_maintenance_tests PRIVATE ps2_runtime)
+        add_test(NAME card_maintenance_tests COMMAND card_maintenance_tests)
+    endif()
 endif()
 
 # Static library with test logic (no main), used by ps2xStudio
@@ -67,51 +87,69 @@ add_executable(ps2x_tests
     $<TARGET_OBJECTS:ps2_test_function_table>
 )
 
-# Regression tests that build without any game code. The project also has about fifty regression
-# targets that link recompiled Ape Escape 3 functions; those sources are derived from the game and are
-# not part of this repository.
-add_executable(ps2x_stack_regression
-    src/async_stack_regression.cpp
+# These fixtures provide their own inputs and need no generated game code.
+add_executable(ps2x_stack_regression src/async_stack_regression.cpp
     $<TARGET_OBJECTS:ps2_test_function_table>)
-target_link_libraries(ps2x_stack_regression PRIVATE ps2_runtime)
-
-# Offline check of the IPU model against FFmpeg; driven by reference/ipu_reference.py. Header-only: links nothing.
-add_executable(ps2_ipu_reference_test src/ps2_ipu_reference_test.cpp)
-target_include_directories(ps2_ipu_reference_test PRIVATE ${CMAKE_SOURCE_DIR}/ps2xRuntime/include)
-target_compile_features(ps2_ipu_reference_test PRIVATE cxx_std_20)
-
-add_executable(ae3_prot3w_regression src/ae3_prot3w_regression.cpp)
-target_link_libraries(ae3_prot3w_regression PRIVATE ps2_runtime)
-
-add_executable(ae3_missing_irq_regression src/ae3_missing_irq_regression.cpp
+add_executable(ps2x_vif1_owner_regression src/vif1_owner_regression.cpp
     $<TARGET_OBJECTS:ps2_test_function_table>)
-target_link_libraries(ae3_missing_irq_regression PRIVATE ps2_runtime)
-target_compile_features(ae3_missing_irq_regression PRIVATE cxx_std_20)
-
+target_link_libraries(ps2x_vif1_owner_regression PRIVATE ps2_runtime)
+if(COMMAND ps2x_stage_ffmpeg_runtime_dlls)
+    ps2x_stage_ffmpeg_runtime_dlls(ps2x_vif1_owner_regression)
+endif()
+if(BUILD_TESTING)
+    foreach(threaded IN ITEMS 0 1)
+        add_test(NAME vif1_owner_${threaded} COMMAND ps2x_vif1_owner_regression)
+        set_tests_properties(vif1_owner_${threaded} PROPERTIES
+            ENVIRONMENT "PS2X_VIF1_DEFER=1;PS2X_VIF1_THREAD=${threaded}")
+    endforeach()
+endif()
+add_executable(ps2x_vif1_stall_regression src/vif1_stall_regression.cpp
+    $<TARGET_OBJECTS:ps2_test_function_table>)
+if(BUILD_TESTING)
+    foreach(threaded IN ITEMS 0 1)
+        add_test(NAME vif1_stall_deferred_${threaded} COMMAND ps2x_vif1_stall_regression)
+        set_tests_properties(vif1_stall_deferred_${threaded} PROPERTIES
+            ENVIRONMENT "PS2X_VIF1_DEFER=1;PS2X_VIF1_THREAD=${threaded}")
+    endforeach()
+endif()
 add_executable(ps2x_dispatch_yield_regression src/ps2x_dispatch_yield_regression.cpp
     $<TARGET_OBJECTS:ps2_test_function_table>)
-target_link_libraries(ps2x_dispatch_yield_regression PRIVATE ps2_runtime)
-target_compile_features(ps2x_dispatch_yield_regression PRIVATE cxx_std_20)
-
-add_executable(ae3_host_memory_card_regression src/ae3_host_memory_card_regression.cpp
+add_executable(ae3_missing_irq_regression src/ae3_missing_irq_regression.cpp
     $<TARGET_OBJECTS:ps2_test_function_table>)
-target_link_libraries(ae3_host_memory_card_regression PRIVATE ps2_runtime)
-target_compile_features(ae3_host_memory_card_regression PRIVATE cxx_std_20)
+if(REAPE3_DEV_LEGACY_MC)
+    add_executable(ae3_host_memory_card_regression src/ae3_host_memory_card_regression.cpp
+        $<TARGET_OBJECTS:ps2_test_function_table>)
+    set(legacy_card_test ae3_host_memory_card_regression)
+endif()
+add_executable(ae3_prot3w_regression src/ae3_prot3w_regression.cpp)
+foreach(regression IN ITEMS ps2x_stack_regression ps2x_dispatch_yield_regression ps2x_vif1_stall_regression
+        ae3_missing_irq_regression ${legacy_card_test} ae3_prot3w_regression)
+    target_link_libraries(${regression} PRIVATE ps2_runtime)
+    if(BUILD_TESTING)
+        add_test(NAME ${regression} COMMAND ${regression})
+    endif()
+    if(COMMAND ps2x_stage_ffmpeg_runtime_dlls)
+        ps2x_stage_ffmpeg_runtime_dlls(${regression})
+    endif()
+endforeach()
+if(MSVC)
+    target_link_options(ps2x_stack_regression PRIVATE /STACK:8388608)
+    target_link_options(ae3_prot3w_regression PRIVATE /STACK:8388608)
+endif()
 
-foreach(ae3_test IN ITEMS ps2x_stack_regression ae3_prot3w_regression)
-    if(MSVC)
-        target_link_options(${ae3_test} PRIVATE /STACK:8388608)
-    endif()
-    if(COMMAND ps2x_stage_ffmpeg_runtime_dlls)
-        ps2x_stage_ffmpeg_runtime_dlls(${ae3_test})
-    endif()
-endforeach()
-foreach(ae3_test IN ITEMS ae3_missing_irq_regression ps2x_dispatch_yield_regression
-        ae3_host_memory_card_regression)
-    if(COMMAND ps2x_stage_ffmpeg_runtime_dlls)
-        ps2x_stage_ffmpeg_runtime_dlls(${ae3_test})
-    endif()
-endforeach()
+# Private generated-kernel coverage needs a matching local VU1 image and entry PC.
+add_executable(ps2x_vu1_assignment_regression EXCLUDE_FROM_ALL src/vu1_assignment_regression.cpp
+    $<TARGET_OBJECTS:ps2_test_function_table>)
+target_link_libraries(ps2x_vu1_assignment_regression PRIVATE ps2_runtime)
+if(COMMAND ps2x_stage_ffmpeg_runtime_dlls)
+    ps2x_stage_ffmpeg_runtime_dlls(ps2x_vu1_assignment_regression)
+endif()
+
+# The offline comparison script supplies synthetic MPEG and reference frames.
+add_executable(ps2_ipu_reference_test EXCLUDE_FROM_ALL src/ps2_ipu_reference_test.cpp)
+target_include_directories(ps2_ipu_reference_test PRIVATE ${CMAKE_SOURCE_DIR}/ps2xRuntime/include)
+
+include("${CMAKE_CURRENT_SOURCE_DIR}/ae3_regressions.local.cmake" OPTIONAL)
 add_subdirectory(${CMAKE_SOURCE_DIR}/compat/ae3_iop_responder
     ${CMAKE_CURRENT_BINARY_DIR}/ae3_legacy_iop)
 
@@ -122,6 +160,12 @@ target_include_directories(ps2_pad_backend_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/ps2xRuntime/include
     $<TARGET_PROPERTY:raylib,INTERFACE_INCLUDE_DIRECTORIES>)
 target_compile_features(ps2_pad_backend_tests PRIVATE cxx_std_20)
+if(BUILD_TESTING)
+    add_test(NAME ps2_pad_backend_tests COMMAND ps2_pad_backend_tests)
+    add_test(NAME minitest_unknown_suite COMMAND ps2x_tests)
+    set_tests_properties(minitest_unknown_suite PROPERTIES
+        ENVIRONMENT "PS2X_TEST_SUITE=__no_such_suite__" WILL_FAIL TRUE)
+endif()
 if(PRINT_GENERATED_CODE)
 
     target_compile_definitions(ps2x_tests PRIVATE PRINT_GENERATED_CODE)

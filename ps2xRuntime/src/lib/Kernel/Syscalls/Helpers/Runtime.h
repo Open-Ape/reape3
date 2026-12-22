@@ -1,3 +1,6 @@
+#include "ps2x/iop/legacy_card.h"
+#include "ps2x/iop/guest_clock.h"
+
 static void setRegU32(R5900Context *ctx, int reg, uint32_t value)
 {
     if (!ctx || reg < 0 || reg > 31)
@@ -136,6 +139,8 @@ inline std::string translatePs2Path(const char *ps2Path)
     case ps2x::iop::Ps2PathDevice::Cdrom:
         return resolveWithBase(getConfiguredCdRoot(), parsed.path);
     case ps2x::iop::Ps2PathDevice::MemoryCard0:
+        if (!ps2x::iop::legacyCardEnabled())
+            return {};
         return resolveWithBase(getConfiguredMcRoot(), parsed.path);
     case ps2x::iop::Ps2PathDevice::NativeHost:
         return std::filesystem::path(parsed.path).lexically_normal().string();
@@ -313,6 +318,7 @@ static void ensureOsdConfigInitialized()
         return;
 
     int tz = clampTimezoneOffset(getTimezoneOffsetMinutes());
+    ps2x::GuestClock::sample("tz", tz);
     uint32_t spdifMode = 1;   // disabled
     uint32_t screenType = 0;  // 4:3
     uint32_t videoOutput = 0; // RGB
@@ -321,7 +327,12 @@ static void ensureOsdConfigInitialized()
     uint32_t version = 1;  // OSD2
     uint32_t language = 1; // English
     g_osd_config_raw = packOsdConfig(spdifMode, screenType, videoOutput, japLanguage, ps1drvConfig, version, language, tz);
-    g_osd_config2_raw = packOsdConfig2(0, 0, 0, 0, version, language);
+    // The time zone above excludes summer time, which has its own setting.
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+    uint32_t daylightSaving = localtimeSafe(&now, &local) && local.tm_isdst > 0 ? 1u : 0u;
+    ps2x::GuestClock::sample("dst", daylightSaving);
+    g_osd_config2_raw = packOsdConfig2(0, daylightSaving, 0, 0, version, language);
     g_osd_config_initialized = true;
 }
 

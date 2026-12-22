@@ -315,11 +315,13 @@ public:
 
     int setAlarm(uint16_t ticks, uint32_t handler, uint32_t argument, uint32_t gp, uint32_t sp);
     int cancelAlarm(int id);
+    [[nodiscard]] R5900Context captureInvocationContext(const R5900Context &source);
     void queueInvocation(GuestInvocation invocation);
     [[noreturn]] void invokeCurrent(GuestInvocation invocation);
     [[noreturn]] void invokeCurrentSequence(std::vector<GuestInvocation> invocations);
     [[nodiscard]] bool hasInvocation(GuestInvocationKind kind, uint64_t tag) const;
     [[nodiscard]] uint32_t invocationStackTop();
+    void resetInvocationStacks();
 
     int addIrqHandler(bool dmac,
                       uint32_t cause,
@@ -376,6 +378,7 @@ private:
     void removeReady(GuestThread &thread);
     [[nodiscard]] GuestThread *selectReady();
     void makeRunning(GuestThread &thread);
+    void sampleWriteWatch();
     void makeDormant(GuestThread &thread);
     void removeFromWaitObject(GuestThread &thread);
     [[noreturn]] void blockCurrent(EeWaitState wait);
@@ -453,4 +456,6 @@ private:
     mutable std::mutex m_snapshotMutex;
     EeKernelSnapshot m_snapshot;
     uint64_t m_snapshotSequence = 0;
+    // Host time the last VBlankStart reached the guest. Paces the next field.
+    std::chrono::steady_clock::time_point m_lastVBlankHost{};
 };

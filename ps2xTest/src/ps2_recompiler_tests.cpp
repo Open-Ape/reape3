@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <sstream>
 #include <unordered_map>
 #include <vector>
 
@@ -1471,6 +1472,71 @@ void register_ps2_recompiler_tests()
             std::filesystem::remove_all(tempRoot, removeError);
         });
 
+        tc.Run("included config with a patch and an extra code segment translates the code cave", [](TestCase &t) {
+            const std::string uniqueSuffix =
+                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+            const std::filesystem::path tempRoot =
+                std::filesystem::temp_directory_path() / ("ps2recomp-code-segment-" + uniqueSuffix);
+            const std::filesystem::path elfPath = tempRoot / "cave.elf";
+            const std::filesystem::path basePath = tempRoot / "base.toml";
+            const std::filesystem::path configPath = tempRoot / "patched.toml";
+            const std::filesystem::path outputPath = tempRoot / "output";
+            std::filesystem::create_directories(tempRoot);
+
+            const bool elfWritten = writeMinimalMipsElfWithUnmappedEntryHint(elfPath);
+            const bool baseWritten = writeRecompilerTestConfig(basePath, elfPath, outputPath, {});
+            {
+                // known_before (0x100000) jumps to a cave below the ELF; the cave calls the
+                // function at 0x100020 and returns to the caller of known_before.
+                std::ofstream config(configPath);
+                config << "include = \"base.toml\"\n";
+                config << "[patches]\n";
+                config << "instructions = [{ address = \"0x00100000\", value = \"0x0803FC00\" }]\n";
+                config << "code = [{ address = \"0x000FF000\", words = [\"0x0C040008\", 0, \"0x03E00008\", 0] }]\n";
+            }
+            t.IsTrue(elfWritten && baseWritten, "code segment regression inputs should be generated");
+
+            if (elfWritten && baseWritten)
+            {
+                ConfigManager manager(configPath.string());
+                const RecompilerConfig config = manager.loadConfig();
+                t.Equals(config.inputPath, elfPath.generic_string(), "the included file should supply the input");
+                t.Equals(config.patches.size(), static_cast<size_t>(1), "the including file should add its patch");
+                t.Equals(config.codeSegments.size(), static_cast<size_t>(1), "one code segment should load");
+                if (config.codeSegments.size() == 1u)
+                {
+                    t.Equals(config.codeSegments[0].address, 0x000FF000u, "segment address should parse");
+                    t.Equals(config.codeSegments[0].words.size(), static_cast<size_t>(4), "segment words should parse");
+                    t.Equals(config.codeSegments[0].words[0], 0x0C040008u, "first segment word should parse");
+                }
+
+                PS2Recompiler recompiler(configPath.string());
+                t.IsTrue(recompiler.initialize(), "config with a code segment should initialize");
+                t.IsTrue(recompiler.recompile(), "code segment should recompile");
+                recompiler.generateOutput();
+
+                const auto readAll = [](const std::filesystem::path &path)
+                {
+                    std::ifstream file(path);
+                    return std::string{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+                };
+                const std::string registration = readAll(outputPath / "register_functions.cpp");
+                t.IsTrue(registration.find("g_ps2RecompiledFunctionTableBase = 0xff000u") != std::string::npos,
+                         "the function table should start at the code segment");
+                t.IsTrue(registration.find("patch_code_000ff000_0xff000; // 0xff000") != std::string::npos,
+                         "the code segment entry should be registered");
+                t.IsTrue(registration.find("patch_code_000ff000_0xff000; // 0xff008") != std::string::npos,
+                         "the return address of the call inside the segment should be registered");
+                const std::string cave = readAll(outputPath / "patch_code_000ff000_0xff000.cpp");
+                t.IsTrue(cave.find("0x100020u") != std::string::npos, "the cave should call into the ELF");
+                const std::string caller = readAll(outputPath / "known_before_0x100000.cpp");
+                t.IsTrue(caller.find("0xFF000u") != std::string::npos, "the patched function should jump to the cave");
+            }
+
+            std::error_code removeError;
+            std::filesystem::remove_all(tempRoot, removeError);
+        });
+
         tc.Run("standalone entry_ blocks register resume points for their JAL return addresses", [](TestCase &t) {
             const std::string uniqueSuffix =
                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -1652,6 +1718,57 @@ void register_ps2_recompiler_tests()
             std::error_code removeError;
             std::filesystem::remove(elfPath, removeError);
             std::filesystem::remove(mapPath, removeError);
+        });
+
+        tc.Run("Ghidra import diagnoses unaligned EE starts and keeps aligned entries", [](TestCase &t) {
+            const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+            const auto base = std::filesystem::temp_directory_path() / ("ps2recomp-ghidra-align-" + suffix);
+            const auto elfPath = base.string() + ".elf";
+            const auto mapPath = base.string() + ".csv";
+            const bool written = writeMinimalMipsElfWithJalFallbackTarget(elfPath);
+            t.IsTrue(written, "temporary ELF should be generated");
+            if (!written)
+            {
+                return;
+            }
+
+            for (const bool mixed : {false, true})
+            {
+                std::ofstream map(mapPath);
+                map << "name,start,end,size\n"
+                    << "bad1,0x00100005,0x00100010,11\n"
+                    << "bad2,0x00100006,0x00100010,10\n"
+                    << "bad3,0x00100007,0x00100010,9\n";
+                if (mixed)
+                {
+                    map << "aligned_entry,0x00100000,0x00100010,16\n";
+                }
+                map.close();
+                t.IsTrue(map.good(), "the fixture map should be written");
+
+                RecompilerReporter reporter;
+                ElfParser parser(elfPath);
+                t.IsTrue(parser.parse(), "the fixture should parse");
+                parser.setReporter(&reporter);
+                t.Equals(parser.loadGhidraFunctionMap(mapPath), mixed, "only a map with valid starts should load");
+                std::ostringstream report;
+                reporter.printSummary(report);
+                t.IsTrue(reporter.hasWarnings() && report.str().find("unaligned") != std::string::npos,
+                         "both mixed and fully rejected maps should diagnose alignment");
+                t.IsTrue(report.str().find(mixed ? "Ignored 3" : "3 unaligned") != std::string::npos,
+                         "the diagnostic should count all three alignment residues");
+
+                const auto functions = parser.extractExtraFunctions();
+                t.IsFalse(std::any_of(functions.begin(), functions.end(), [](const Function &fn)
+                                      { return (fn.start & 3u) != 0u; }), "no unaligned start should survive import");
+                t.Equals(std::any_of(functions.begin(), functions.end(), [](const Function &fn)
+                                     { return fn.start == 0x00100000u && fn.name == "aligned_entry"; }),
+                         mixed, "the aligned map name should survive filtering");
+            }
+
+            std::error_code ec;
+            std::filesystem::remove(elfPath, ec);
+            std::filesystem::remove(mapPath, ec);
         });
 
         tc.Run("elf parser discovers address-taken callbacks in stripped ELFs", [](TestCase &t) {

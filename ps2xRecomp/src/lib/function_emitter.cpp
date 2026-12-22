@@ -1,5 +1,6 @@
 #include "ps2recomp/Emitters/function_emitter.h"
 #include "ps2recomp/code_generator.h"
+#include "ps2recomp/ee_cycle_costs.h"
 #include "ps2recomp/gif_dma_kick_analyzer.h"
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/r5900_decoder.h"
@@ -88,6 +89,8 @@ namespace ps2recomp
         ss << "    PS_LOG_ENTRY(\"" << sanitizedName << "\");\n";
         ss << "#endif\n";
         ss << "\n";
+        // EE cycles of the executed blocks not yet paid, in eighths of a cycle (see ee_cycle_costs.h).
+        ss << "    [[maybe_unused]] uint32_t eeCost8 = 0u;\n";
         if (!resumeTargets.empty())
         {
             ss << "    switch (ctx->pc) {\n";
@@ -104,16 +107,23 @@ namespace ps2recomp
         ss << "\n";
 
         bool lastInstructionWasControlFlow = false;
+        const auto isBlockStart = [&internalTargets](uint32_t address) { return internalTargets.contains(address); };
 
         for (size_t i = 0; i < instructions.size(); ++i)
         {
             const Instruction &inst = instructions[i];
+            // A block starts at the function entry, at every label and after every branch delay slot.
+            const bool blockStart = i == 0 || lastInstructionWasControlFlow || internalTargets.contains(inst.address);
             lastInstructionWasControlFlow = inst.hasDelaySlot;
 
             if (internalTargets.contains(inst.address))
             {
                 constantRegisters.clear();
                 ss << "label_" << std::hex << inst.address << std::dec << ":\n";
+            }
+            if (blockStart)
+            {
+                ss << "    eeCost8 += " << eeBlockCostEighths(instructions, i, isBlockStart) << "u;\n";
             }
 
             if (cg.m_emitInstructionComments)

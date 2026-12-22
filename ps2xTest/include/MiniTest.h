@@ -16,6 +16,7 @@ class TestCase
 private:
     std::map<std::string, TestRunnerCallback> m_cases;
     std::vector<std::string> m_failReason;
+    std::string m_skipReason;
 
     TestBeforeCallback m_beforeEach;
     TestBeforeCallback m_afterEach;
@@ -94,8 +95,14 @@ public:
         m_after = fn;
     }
 
+    void Skip(const std::string& reason)
+    {
+        m_skipReason = reason;
+    }
+
     void ClearFailures()
     {
+        m_skipReason.clear();
         m_failReason.clear();
     }
 
@@ -125,6 +132,7 @@ public:
     {
         int failedCount = 0;
         int totalTests = 0;
+        int skipped = 0;
 
         for (auto& c : m_cases)
         {
@@ -179,6 +187,11 @@ public:
                             std::cerr << "      - " << reason << std::endl;
                         }
                     }
+                    else if (!testCase.m_skipReason.empty())
+                    {
+                        ++skipped;
+                        std::cout << "  [Skipped] " << testCase.m_skipReason << std::endl;
+                    }
                     else
                     {
                         std::cout << "\033[32m" << "  [Passed]" << "\033[0m" << std::endl;
@@ -209,10 +222,17 @@ public:
 
         std::cout << "\n========================================" << std::endl;
         std::cout << "Total Tests: " << totalTests << std::endl;
-        std::cout << "Passed: " << (totalTests - failedCount) << std::endl;
+        std::cout << "Passed: " << (totalTests - failedCount - skipped) << std::endl;
+        std::cout << "Skipped: " << skipped << std::endl;
         std::cout << "Failed: " << failedCount << std::endl;
         std::cout << "========================================" << std::endl;
 
+        if (totalTests == 0)
+        {
+            const char *suite = std::getenv("PS2X_TEST_SUITE");
+            std::cerr << "No test cases selected for " << (suite ? suite : "all suites") << std::endl;
+            return 1;
+        }
         return failedCount;
     }
 };

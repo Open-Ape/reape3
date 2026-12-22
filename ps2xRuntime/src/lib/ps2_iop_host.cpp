@@ -1,3 +1,4 @@
+#include "runtime/ps2_health.h"
 #include "ps2_iop_host.h"
 
 #include "ps2_runtime.h"
@@ -23,10 +24,18 @@ bool PS2IopHostAdapter::readPad(uint32_t port, ps2x::iop::PadInputState &state)
     state = {};
     // The existing backend exposes one controller with keyboard fallback.
     // Do not duplicate controller zero onto the second physical SIO2 port.
+#if defined(PS2X_PAD_PORT2)
+    // Builds with PS2X_PAD_PORT2 give the second port its own host input (see ps2_pad.cpp).
+    if (port > 1u)
+        return false;
+    const int backendPort = static_cast<int>(port);
+#else
     if (port != 0u)
         return false;
+    const int backendPort = 0;
+#endif
     uint8_t bytes[32]{};
-    if (!m_runtime.padBackend().readState(0, 0, bytes, sizeof(bytes)))
+    if (!m_runtime.padBackend().readState(backendPort, 0, bytes, sizeof(bytes), m_runtime.memory().gs().vsyncTick.load()))
         return false;
     state.connected = true;
     const uint16_t wire = static_cast<uint16_t>(bytes[2] | (uint16_t{bytes[3]} << 8u));
@@ -381,6 +390,7 @@ uint64_t PS2IopHostAdapter::openHostFile(std::string_view path)
 #endif
     if (!stream)
     {
+        ps2x::health::hit("iop.file_open");
         return 0u;
     }
 
@@ -388,6 +398,7 @@ uint64_t PS2IopHostAdapter::openHostFile(std::string_view path)
     const uint64_t size = std::filesystem::file_size(hostPath, error);
     if (error)
     {
+        ps2x::health::hit("iop.file_size");
         std::fclose(stream);
         return 0u;
     }
@@ -442,6 +453,7 @@ bool PS2IopHostAdapter::readHostFile(uint64_t handle,
         fseeko(it->second.stream, static_cast<off_t>(offset), SEEK_SET) != 0)
 #endif
     {
+        ps2x::health::hit("iop.file_seek");
         return false;
     }
 
@@ -450,6 +462,7 @@ bool PS2IopHostAdapter::readHostFile(uint64_t handle,
                     : std::fread(destination, 1u, size, it->second.stream);
     if (bytesRead < size && std::ferror(it->second.stream))
     {
+        ps2x::health::hit("iop.file_read");
         std::clearerr(it->second.stream);
         return false;
     }
@@ -477,6 +490,12 @@ void PS2IopHostAdapter::closeHostFile(uint64_t handle)
 
 int32_t PS2IopHostAdapter::memoryCard(const ps2x::iop::MemoryCardRequest &request)
 {
+#ifndef REAPE3_DEV_LEGACY_MC
+    (void)request;
+    return -1;
+#else
+    if (!ps2x::iop::legacyCardEnabled())
+        return -1;
     using Handler = void (*)(uint8_t *, R5900Context *, PS2Runtime *);
     Handler handler = nullptr;
     switch (request.operation)
@@ -553,6 +572,7 @@ int32_t PS2IopHostAdapter::memoryCard(const ps2x::iop::MemoryCardRequest &reques
             &context,
             &m_runtime);
     return ps2_stubs::getMemoryCardDebugSnapshot().lastResult;
+#endif
 }
 
 bool PS2IopHostAdapter::hasGuestFunction(uint32_t address) const
@@ -568,6 +588,7 @@ bool PS2IopHostAdapter::invokeGuestFunction(uint64_t callToken,
                                             uint32_t a3,
                                             uint32_t *resultAddress)
 {
+    ps2x::health::hit("ee.missing_callback", address);
     (void)callToken;
     (void)address;
     (void)a0;
@@ -600,10 +621,12 @@ void PS2IopHostAdapter::log(ps2x::iop::LogLevel level, std::string_view message)
     const char *prefix = "[ps2xIOP]";
     if (level == ps2x::iop::LogLevel::Warning)
     {
+        ps2x::health::hit("iop.warning");
         prefix = "[ps2xIOP:warning]";
     }
     else if (level == ps2x::iop::LogLevel::Error)
     {
+        ps2x::health::hit("iop.error");
         prefix = "[ps2xIOP:error]";
     }
     std::cerr << prefix << ' ' << message << std::endl;

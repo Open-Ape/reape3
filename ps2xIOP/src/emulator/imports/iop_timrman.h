@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -16,7 +17,10 @@ namespace ps2x::iop::detail
 
         [[nodiscard]] bool dispatchImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle);
         void serviceDue(uint64_t currentCycle, IopGuestExecutor &executor);
-        [[nodiscard]] uint64_t nextEventCycle(uint64_t fallback) const noexcept;
+        [[nodiscard]] uint64_t nextEventCycle(uint64_t fallback) const noexcept
+        {
+            return std::min(fallback, m_nextEventCycle);
+        }
 
     private:
         struct Callback
@@ -57,10 +61,12 @@ namespace ps2x::iop::detail
         [[nodiscard]] static uint64_t ticksToCycles(const Timer &timer, uint64_t ticks) noexcept;
         [[nodiscard]] static uint64_t elapsedTicks(const Timer &timer, uint64_t currentCycle) noexcept;
         [[nodiscard]] static uint32_t counterValue(const Timer &timer, uint64_t currentCycle) noexcept;
-        static void schedule(Timer &timer, uint64_t currentCycle) noexcept;
-        static void stop(Timer &timer, uint64_t currentCycle) noexcept;
+        void refreshNextEvent() noexcept;
+        void schedule(Timer &timer, uint64_t currentCycle) noexcept;
+        void stop(Timer &timer, uint64_t currentCycle) noexcept;
 
         std::array<Timer, 6> m_timers{};
+        uint64_t m_nextEventCycle = UINT64_MAX;
         uint32_t m_holdMode = 0u;
         bool m_servicing = false;
     };

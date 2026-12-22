@@ -1,3 +1,4 @@
+#include "runtime/ps2_health.h"
 #include "runtime/ps2_vu1.h"
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/gs/gs_frontend.h"
@@ -6,9 +7,12 @@
 #include "runtime/ps2_vu1_capture.h"
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
-#include <mutex>
 #include <unordered_map>
+#include <functional>
+#include <mutex>
+#include <string>
 #include <vector>
 #include <bit>
 #if defined(_MSC_VER)
@@ -33,6 +37,18 @@
 
 namespace
 {
+    // PATH1 submission can throw through either execution path. Restore the
+    // calling thread's rounding mode on both normal return and stack unwind.
+    struct RestoreVuRounding
+    {
+        int previous;
+        ~RestoreVuRounding()
+        {
+            if (previous != -1)
+                std::fesetround(previous);
+        }
+    };
+
     // ---- Record / replay of VU1 runs (runtime/ps2_vu1_capture.h) -------------------------------------------------
     // XGKICK output tap: while enabled, every packet handed to the GS is folded into a hash. Replay also
     // suppresses the hand-over itself, so a replayed run draws nothing.
@@ -50,9 +66,9 @@ namespace
     // (there the cache is keyed by PS2Memory's code generation counter; a replay has no PS2Memory).
     const uint8_t *g_vu1ReplayCode = nullptr;
     uint64_t g_vu1ReplayGeneration = 0;
-    // Bumped whenever any VU1 interpreter rebuilds its decode cache. The block timing cache (Vu1Blocks) keeps
-    // pointers into that cache, so it is only valid for the epoch it was built in.
-    uint64_t g_vu1DecodeEpoch = 0;
+    // Issue a distinct identity for each rebuild. Current image identity lives
+    // with the decoded cache, independently of the most recently decoded VU.
+    std::atomic<uint64_t> g_nextDecodeEpoch{1};
 
     constexpr uint64_t kFnvOffset = 0xCBF29CE484222325ull;
     constexpr uint64_t kFnvPrime = 0x100000001B3ull;
@@ -130,10 +146,15 @@ namespace
         double after = 0.0;
         uint64_t count = 3000u;
         uint64_t every = 1u;
+        bool unfinishedOnly = false;
         uint64_t seen = 0u;
         uint64_t written = 0u;
         std::chrono::steady_clock::time_point t0;
         std::vector<uint64_t> codeHashes;
+        // Hash of the tracked code memory, valid for one upload generation (see imageHash).
+        const uint8_t *hashedCode = nullptr;
+        uint64_t hashedGeneration = 0u;
+        uint64_t hashedValue = 0u;
         // The run being recorded.
         bool recording = false;
         uint64_t cycleBefore = 0u;
@@ -153,6 +174,8 @@ namespace
                         count = std::strtoull(value, nullptr, 10);
                     if (const char *value = std::getenv("PS2X_VU1_CAPTURE_EVERY"))
                         every = std::max<uint64_t>(std::strtoull(value, nullptr, 10), 1u);
+                    if (const char *value = std::getenv("PS2X_VU1_CAPTURE_UNFINISHED"))
+                        unfinishedOnly = value[0] == '1';
                     out = std::fopen(path, "wb");
                     if (out)
                         std::fwrite(kVu1CaptureMagic, 1, sizeof(kVu1CaptureMagic), out);
@@ -179,10 +202,24 @@ namespace
             record.insert(record.end(), bytes, bytes + sizeof(T));
         }
 
-        void begin(const VU1State &state, uint64_t cycle, const uint8_t *code, uint32_t codeSize, const uint8_t *data,
-                   uint32_t dataSize, uint32_t startPc, uint32_t top, uint32_t itop, uint32_t maxCycles)
+        // generation is the upload counter of the tracked VU1 code memory, or null for any other buffer.
+        // The tracked memory only changes together with its counter, so one hash serves every run of an upload.
+        uint64_t imageHash(const uint8_t *code, uint32_t codeSize, const uint64_t *generation)
         {
-            const uint64_t codeHash = fnv1a(code, codeSize);
+            if (generation && hashedCode == code && hashedGeneration == *generation)
+                return hashedValue;
+            const uint64_t hash = fnv1a(code, codeSize);
+            hashedCode = generation ? code : nullptr;
+            hashedGeneration = generation ? *generation : 0u;
+            hashedValue = hash;
+            return hash;
+        }
+
+        void begin(const VU1State &state, uint64_t cycle, const uint8_t *code, uint32_t codeSize, const uint8_t *data,
+                   uint32_t dataSize, uint32_t startPc, uint32_t top, uint32_t itop, uint32_t maxCycles,
+                   const uint64_t *generation)
+        {
+            const uint64_t codeHash = imageHash(code, codeSize, generation);
             if (std::find(codeHashes.begin(), codeHashes.end(), codeHash) == codeHashes.end())
             {
                 codeHashes.push_back(codeHash);
@@ -208,8 +245,14 @@ namespace
             g_vu1KickTap.enabled = true;
         }
 
-        void end(const VU1State &state, uint64_t cycle, const uint8_t *data, uint32_t dataSize)
+        void end(const VU1State &state, uint64_t cycle, const uint8_t *data, uint32_t dataSize, bool compiled)
         {
+            if (unfinishedOnly && compiled)
+            {
+                g_vu1KickTap.enabled = false;
+                recording = false;
+                return;
+            }
             uint8_t blob[kVu1StateBytes];
             serializeVu1State(state, blob);
             record.insert(record.end(), blob, blob + sizeof(blob));
@@ -350,6 +393,8 @@ namespace
         struct Record
         {
             Situation key{};
+            int genId = -1; // generated code for this record (ae3_vu1_generated_*.inc), or -1
+            uint64_t plays = 0u; // times entered as a complete record (measurement)
             std::vector<Step> steps;
             std::vector<Situation> after; // timing part of the situation after each step
             std::vector<Link> links;      // successors found for (step index, next pc) with no extra waiting
@@ -374,6 +419,7 @@ namespace
         // of the code bytes, so they stay right whenever the same image is loaded again.
         struct Program
         {
+            uint64_t hash = 0u;
             std::vector<uint8_t> image;
             std::unordered_multimap<uint64_t, Record *> index;
             std::vector<std::unique_ptr<Record>> records;
@@ -382,6 +428,9 @@ namespace
         std::unordered_multimap<uint64_t, std::unique_ptr<Program>> programs;
         Program *program = nullptr;
         uint64_t programSwitches = 0u, programsCreated = 0u;
+        // PS2X_VU1_BLOCKS_DUMP=<file>: report() writes every complete record (program image, starting situation,
+        // steps with their decoded facts) as text for tools/vu1_codegen.py. run() supplies the decoder.
+        std::function<std::string(const uint8_t *code, uint32_t pc)> describePair;
 
         Record *current = nullptr;
         uint32_t position = 0u;
@@ -393,7 +442,7 @@ namespace
         uint32_t sourceIndex = 0u;
         uint64_t sourceCycle = 0u;
 
-        uint64_t playedPairs = 0u, learnedPairs = 0u, lookups = 0u, linkHits = 0u, clears = 0u;
+        uint64_t playedPairs = 0u, learnedPairs = 0u, lookups = 0u, linkHits = 0u, clears = 0u, generatedPairs = 0u;
 
         static uint64_t hash(const Situation &s)
         {
@@ -445,6 +494,7 @@ namespace
                 programs.clear();
             auto fresh = std::make_unique<Program>();
             fresh->image.assign(image, image + size);
+            fresh->hash = h;
             program = fresh.get();
             programs.emplace(h, std::move(fresh));
             ++programsCreated;
@@ -459,22 +509,187 @@ namespace
             learning = false;
             ++clears;
         }
+        void dump()
+        {
+            const char *path = std::getenv("PS2X_VU1_BLOCKS_DUMP");
+            if (path == nullptr || path[0] == 0 || !describePair)
+                return;
+            std::FILE *out = std::fopen(path, "w");
+            if (out == nullptr)
+                return;
+            for (const auto &entry : programs)
+            {
+                const Program &prog = *entry.second;
+                std::fprintf(out, "P %016llx %u\n", static_cast<unsigned long long>(entry.first),
+                             static_cast<unsigned>(prog.image.size()));
+                for (size_t i = 0; i < prog.image.size(); i += 64u)
+                {
+                    std::fputs("I ", out);
+                    for (size_t j = i; j < i + 64u && j < prog.image.size(); ++j)
+                        std::fprintf(out, "%02x", prog.image[j]);
+                    std::fputs("\n", out);
+                }
+                for (const auto &record : prog.records)
+                {
+                    if (!record->complete || record->steps.empty())
+                        continue;
+                    std::fputs("R ", out);
+                    for (uint8_t byte : record->key.b)
+                        std::fprintf(out, "%02x", byte);
+                    std::fprintf(out, " %zu %llu\n", record->steps.size(), static_cast<unsigned long long>(record->plays));
+                    for (const Step &step : record->steps)
+                        std::fprintf(out, "S %u %u %s\n", step.pc, step.stall,
+                                     describePair(prog.image.data(), step.pc).c_str());
+                }
+            }
+            std::fclose(out);
+            std::fprintf(stderr, "[vu1-blocks] dumped %zu programs to %s\n", programs.size(), path);
+        }
         void report()
         {
+            dump();
             if (playedPairs + learnedPairs == 0u)
                 return;
             size_t recordCount = 0u;
             for (const auto &entry : programs)
                 recordCount += entry.second->records.size();
-            std::fprintf(stderr, "[vu1-blocks] played-pairs=%llu learned-pairs=%llu records=%zu programs=%zu program-switches=%llu programs-created=%llu lookups=%llu link-hits=%llu cache-clears=%llu\n",
+            std::fprintf(stderr, "[vu1-blocks] played-pairs=%llu learned-pairs=%llu records=%zu programs=%zu program-switches=%llu programs-created=%llu lookups=%llu link-hits=%llu cache-clears=%llu generated-pairs=%llu\n",
                          static_cast<unsigned long long>(playedPairs), static_cast<unsigned long long>(learnedPairs),
                          recordCount, programs.size(), static_cast<unsigned long long>(programSwitches),
                          static_cast<unsigned long long>(programsCreated), static_cast<unsigned long long>(lookups),
-                         static_cast<unsigned long long>(linkHits), static_cast<unsigned long long>(clears));
-            playedPairs = learnedPairs = lookups = linkHits = programSwitches = programsCreated = 0u;
+                         static_cast<unsigned long long>(linkHits), static_cast<unsigned long long>(clears),
+                         static_cast<unsigned long long>(generatedPairs));
+            playedPairs = learnedPairs = lookups = linkHits = programSwitches = programsCreated = generatedPairs = 0u;
         }
     };
     Vu1Blocks g_vu1Blocks;
+
+    // Generated code for recorded blocks (tools/vu1_codegen.py). The two .inc files are derived from the game's
+    // microcode and exist only in the local game build; without them this is empty and nothing changes.
+    // PS2X_VU1_GEN=0 switches the generated code off.
+    struct Vu1GenEntry
+    {
+        uint64_t program;
+        uint8_t key[160];
+        int id;
+        int steps;
+        uint32_t pcs[64];
+        uint32_t stalls[64];
+    };
+#if __has_include("ae3_vu1_generated_table.inc") && __has_include("ae3_vu1_generated_cases.inc")
+#define PS2X_VU1_GENERATED 1
+    const Vu1GenEntry kVu1Generated[] = {
+#include "ae3_vu1_generated_table.inc"
+    };
+#else
+#define PS2X_VU1_GENERATED 0
+#endif
+
+    // The generated case for a complete record, if one exists for exactly this program, situation and step list.
+    int vu1FindGenerated(uint64_t program, const Vu1Blocks::Record &record)
+    {
+#if PS2X_VU1_GENERATED
+        static const bool enabled = [] {
+            const char *value = std::getenv("PS2X_VU1_GEN");
+            return value == nullptr || value[0] != '0';
+        }();
+        if (!enabled)
+            return -1;
+        static const std::unordered_multimap<uint64_t, const Vu1GenEntry *> index = [] {
+            std::unordered_multimap<uint64_t, const Vu1GenEntry *> map;
+            for (const Vu1GenEntry &entry : kVu1Generated)
+            {
+                Vu1Blocks::Situation key{};
+                std::memcpy(key.b, entry.key, sizeof(key.b));
+                map.emplace(entry.program ^ Vu1Blocks::hash(key), &entry);
+            }
+            return map;
+        }();
+        const auto range = index.equal_range(program ^ Vu1Blocks::hash(record.key));
+        for (auto it = range.first; it != range.second; ++it)
+        {
+            const Vu1GenEntry &entry = *it->second;
+            if (entry.program != program || std::memcmp(entry.key, record.key.b, sizeof(entry.key)) != 0 ||
+                static_cast<size_t>(entry.steps) != record.steps.size())
+                continue;
+            bool same = true;
+            for (int i = 0; i < entry.steps && same; ++i)
+                same = entry.pcs[i] == record.steps[i].pc && entry.stalls[i] == record.steps[i].stall;
+            if (same)
+                return entry.id;
+        }
+#else
+        (void)program;
+        (void)record;
+#endif
+        return -1;
+    }
+
+    // PS2X_VU1_OPSTATS=1 (measurement only, printed at the end of a replay): executed VU1 pairs by upper opcode
+    // (op, or 0x40 + special code) and lower opcode (bits 31..25, or 0x80 + special code for opHi 0x40), plus how
+    // many uppers write flags-relevant FMAC results and how many pairs are upper NOP + lower NOP.
+    struct Vu1OpStats
+    {
+        bool enabled = false;
+        uint64_t upper[0x100] = {};
+        uint64_t lower[0x100] = {};
+        uint64_t pairs = 0, iBit = 0, bothNop = 0;
+        Vu1OpStats()
+        {
+            const char *e = std::getenv("PS2X_VU1_OPSTATS");
+            enabled = e != nullptr && e[0] == '1';
+        }
+        static uint32_t upperKey(uint32_t instr)
+        {
+            const uint32_t op = instr & 0x3Fu;
+            return op >= 0x3Cu ? 0x40u + ((instr & 3u) | ((instr >> 4) & 0x7Cu)) : op;
+        }
+        static uint32_t lowerKey(uint32_t instr)
+        {
+            const uint32_t hi = (instr >> 25) & 0x7Fu;
+            if (hi != 0x40u)
+                return hi; // 0x00..0x7F
+            const uint32_t op = instr & 0x3Fu;
+            if ((op & 0x3Cu) != 0x3Cu)
+                return 0x80u + op; // 0x80..0xBB
+            return 0xC0u + ((((instr >> 6) & 0x1Fu) << 2) | (instr & 3u)) % 0x40u; // special2 (folded)
+        }
+        void count(uint32_t upperInstr, uint32_t lowerInstr, bool i)
+        {
+            ++pairs;
+            ++upper[upperKey(upperInstr)];
+            if (i)
+                ++iBit;
+            else
+                ++lower[lowerKey(lowerInstr)];
+            const uint32_t uk = upperKey(upperInstr);
+            if ((uk == 0x40u + 0x2Fu || uk == 0x40u + 0x30u) && !i && (lowerInstr == 0u || lowerInstr == 0x8000033Cu))
+                ++bothNop;
+        }
+        void report()
+        {
+            if (!enabled || pairs == 0u)
+                return;
+            const auto top = [&](const uint64_t *table, const char *name)
+            {
+                std::vector<std::pair<uint64_t, uint32_t>> v;
+                for (uint32_t k = 0; k < 0x100u; ++k)
+                    if (table[k])
+                        v.push_back({table[k], k});
+                std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+                std::fprintf(stderr, "[vu1-ops] %s:", name);
+                for (size_t n = 0; n < v.size() && n < 24u; ++n)
+                    std::fprintf(stderr, " %02x=%.1f%%", v[n].second, 100.0 * v[n].first / pairs);
+                std::fprintf(stderr, "\n");
+            };
+            std::fprintf(stderr, "[vu1-ops] pairs=%llu i-bit=%.1f%% both-nop=%.1f%%\n", static_cast<unsigned long long>(pairs),
+                         100.0 * iBit / pairs, 100.0 * bothNop / pairs);
+            top(upper, "upper");
+            top(lower, "lower");
+            enabled = false;
+        }
+    };
+    Vu1OpStats g_vu1OpStats;
 
     // Lazy flag commits (eager path only). Every flag write (FMAC flags, CLIP, FSSET, FCSET) becomes visible
     // exactly four cycles after it is issued, so the writes commit in issue order. Instead of putting each one
@@ -584,38 +799,6 @@ namespace
         return true;
     }
 
-    // Earliest readyCycle of any pending pipeline entry, per interpreter instance (VU0, VU1). Lets
-    // commitReadyPipelines() skip its 51-slot scan on the many cycles where nothing can be due yet. Kept here instead
-    // of as a member so VU1Interpreter's layout (embedded by value in PS2Runtime, which recompiled game code is built
-    // against) does not change. Every pipeline insertion lowers the hint, so it is never later than a pending entry.
-    // live[kind]: bit i set means slot i of that pipeline array may be valid. Every slot made valid sets its bit
-    // (notePipelineSlot), and a bit is only cleared when commitReadyPipelines() finds the slot invalid or commits it,
-    // so a clear bit always means an invalid slot. The commit scan visits set bits in ascending slot order, which is
-    // the order of the full scan, so commits happen in the same order.
-    enum PipelineSlotKind : uint32_t
-    {
-        SlotFlag = 0,
-        SlotStore,
-        SlotVf,
-        SlotVi,
-        SlotAcc,
-        SlotKindCount
-    };
-    struct PipelineCommitHint
-    {
-        const void *owner = nullptr;
-        uint64_t next = 0;
-        uint32_t live[SlotKindCount] = {};
-        // Per kind: never later than the earliest readyCycle of a valid slot of that kind (lowered on every insert,
-        // recomputed exactly by each scan of the kind), so a kind with kindNext > cycle has nothing due.
-        uint64_t kindNext[SlotKindCount] = {};
-        // Registers whose m_vfReady / m_vfLatestWrite rows may be non-zero (bit r = VF r): set wherever those rows
-        // are written (markPairWrites, queueVfWrite), so resetScheduler() only has to zero these rows.
-        uint32_t vfReadyRows = 0xFFFFFFFFu;
-        uint32_t vfLatestRows = 0xFFFFFFFFu;
-    };
-    PipelineCommitHint g_pipelineCommitHints[8];
-
 #if defined(_MSC_VER)
 #define PS2X_VU_FORCEINLINE __forceinline
 #define PS2X_VU_NOINLINE __declspec(noinline)
@@ -637,41 +820,6 @@ namespace
 #endif
     }
 
-    PS2X_VU_NOINLINE PipelineCommitHint *pipelineCommitHintSlow(const void *owner) noexcept
-    {
-        static std::mutex s_allocation; // VU0 (EE thread) and VU1 (VIF1 worker thread) may both get here
-        std::lock_guard<std::mutex> lock(s_allocation);
-        for (PipelineCommitHint &hint : g_pipelineCommitHints)
-            if (hint.owner == owner)
-                return &hint;
-        for (PipelineCommitHint &hint : g_pipelineCommitHints)
-            if (hint.owner == nullptr)
-            {
-                hint.owner = owner;
-                hint.next = 0;
-                for (uint32_t &bits : hint.live)
-                    bits = 0xFFFFFFFFu; // unknown: scan every slot once
-                for (uint64_t &kindNext : hint.kindNext)
-                    kindNext = 0u;
-                hint.vfReadyRows = 0xFFFFFFFFu; // unknown: zero every row once
-                hint.vfLatestRows = 0xFFFFFFFFu;
-                return &hint;
-            }
-        return nullptr; // more instances than slots (tests): always scan
-    }
-
-    // Same slot as the scan above (first slot whose owner matches); VU0 and VU1 take slots 0 and 1.
-    PS2X_VU_FORCEINLINE PipelineCommitHint *pipelineCommitHint(const void *owner) noexcept
-    {
-        if (g_pipelineCommitHints[0].owner == owner)
-            return &g_pipelineCommitHints[0];
-        if (g_pipelineCommitHints[1].owner == owner)
-            return &g_pipelineCommitHints[1];
-        if (g_pipelineCommitHints[2].owner == owner) // the replay's interpreter (slot given back after each pass)
-            return &g_pipelineCommitHints[2];
-        return pipelineCommitHintSlow(owner);
-    }
-
     // Reset XGKICK control state without zeroing the 64 KB packet buffer (a 64 KB memset, and often a 64 KB copy, on
     // every VU program start and every XGKICK). Every packet byte that is read was written earlier in the same kick.
     template <class Xgkick>
@@ -686,75 +834,45 @@ namespace
         x.active = false;
         x.currentTagEop = false;
     }
+}
 
-    // Gives an instance's hint slot back (the replay creates a new interpreter per pass; without this, after eight
-    // passes every later instance would get no slot and fall back to full scans, which skews benchmarks).
-    void releasePipelineCommitHint(const void *owner) noexcept
+// Commit in slot order, just like a full scan. Only uncommitted writes retain their bits.
+template <class Array, class Commit>
+PS2X_VU_FORCEINLINE void VU1Interpreter::commitPipelineSlots(Array &array, PipelineSlotKind kind,
+                                                            uint64_t &next, Commit &&commit)
+{
+    if (m_cycle < m_schedule.kindNext[kind])
     {
-        for (PipelineCommitHint &hint : g_pipelineCommitHints)
-            if (hint.owner == owner)
-                hint = PipelineCommitHint{};
+        next = std::min(next, m_schedule.kindNext[kind]);
+        return;
     }
+    uint16_t keep = 0;
+    uint64_t kindNext = std::numeric_limits<uint64_t>::max();
+    for (uint32_t bits = m_schedule.live[kind]; bits != 0; bits &= bits - 1u)
+    {
+        const uint32_t index = lowestSetBit(bits);
+        auto &entry = array[index];
+        if (entry.readyCycle > m_cycle)
+        {
+            kindNext = std::min(kindNext, entry.readyCycle);
+            keep |= static_cast<uint16_t>(1u << index);
+            continue;
+        }
+        commit(entry);
+        entry = {};
+    }
+    m_schedule.live[kind] = keep;
+    m_schedule.kindNext[kind] = kindNext;
+    next = std::min(next, kindNext);
+}
 
-    void notePipelineReady(const void *owner, uint64_t readyCycle) noexcept
-    {
-        if (PipelineCommitHint *hint = pipelineCommitHint(owner))
-            hint->next = std::min(hint->next, readyCycle);
-    }
-
-    // Visits the slots whose live bit is set (all slots without a hint), in ascending slot order, committing the due
-    // ones; slots found invalid or committed drop their bit. Same visit order and effect as scanning every slot.
-    // Not-yet-due valid entries lower `next`. Force-inlined so the per-kind commit bodies inline too.
-    template <class Array, class Commit>
-    PS2X_VU_FORCEINLINE void commitPipelineSlots(Array &array, PipelineCommitHint *hint, PipelineSlotKind kind,
-                                                 uint64_t cycle, uint64_t &next, Commit &&commit)
-    {
-        constexpr uint32_t slotCount = static_cast<uint32_t>(std::tuple_size_v<Array>);
-        static_assert(slotCount <= 32u);
-        constexpr uint32_t allSlots = slotCount == 32u ? 0xFFFFFFFFu : ((1u << slotCount) - 1u);
-        if (hint && cycle < hint->kindNext[kind])
-        {
-            next = std::min(next, hint->kindNext[kind]); // nothing of this kind is due yet
-            return;
-        }
-        uint32_t bits = hint ? (hint->live[kind] & allSlots) : allSlots;
-        uint32_t keep = 0u;
-        uint64_t kindNext = std::numeric_limits<uint64_t>::max();
-        while (bits != 0u)
-        {
-            const uint32_t index = lowestSetBit(bits);
-            bits &= bits - 1u;
-            auto &entry = array[index];
-            if (!entry.valid)
-                continue;
-            if (entry.readyCycle > cycle)
-            {
-                next = std::min(next, entry.readyCycle);
-                kindNext = std::min(kindNext, entry.readyCycle);
-                keep |= 1u << index;
-                continue;
-            }
-            commit(entry);
-            entry = {};
-        }
-        if (hint)
-        {
-            hint->live[kind] = keep;
-            hint->kindNext[kind] = kindNext;
-        }
-    }
-
-    template <class Array, class Entry>
-    void notePipelineSlot(const void *owner, uint64_t readyCycle, PipelineSlotKind kind, const Array &array,
-                          const Entry &entry) noexcept
-    {
-        if (PipelineCommitHint *hint = pipelineCommitHint(owner))
-        {
-            hint->next = std::min(hint->next, readyCycle);
-            hint->kindNext[kind] = std::min(hint->kindNext[kind], readyCycle);
-            hint->live[kind] |= 1u << static_cast<uint32_t>(&entry - array.data());
-        }
-    }
+template <class Array, class Entry>
+void VU1Interpreter::notePipelineSlot(PipelineSlotKind kind, const Array &array, const Entry &entry) noexcept
+{
+    static_assert(std::tuple_size_v<Array> <= 16);
+    m_schedule.next = std::min(m_schedule.next, entry.readyCycle);
+    m_schedule.kindNext[kind] = std::min(m_schedule.kindNext[kind], entry.readyCycle);
+    m_schedule.live[kind] |= static_cast<uint16_t>(1u << (&entry - array.data()));
 }
 
 namespace
@@ -809,40 +927,22 @@ VU1Interpreter::VU1Interpreter(Unit unit)
 
 void VU1Interpreter::resetScheduler()
 {
-    // Same end state as assigning {} to every pipeline array and to m_vfReady / m_vfLatestWrite: a slot whose live
-    // bit is clear is invalid, and invalid slots are always all-zero (slots only ever become invalid through
-    // `entry = {}`), so only live slots need zeroing; VF rows outside the dirty masks are already zero.
-    if (PipelineCommitHint *hint = pipelineCommitHint(this))
+    const auto zeroLive = [this](auto &array, PipelineSlotKind kind) {
+        for (uint32_t bits = m_schedule.live[kind]; bits != 0; bits &= bits - 1u)
+            array[lowestSetBit(bits)] = {};
+    };
+    zeroLive(m_flagPipeline, SlotFlag);
+    zeroLive(m_storePipeline, SlotStore);
+    zeroLive(m_vfWritePipeline, SlotVf);
+    zeroLive(m_viWritePipeline, SlotVi);
+    zeroLive(m_accWritePipeline, SlotAcc);
+    for (uint32_t rows = m_schedule.dirtyVfRows; rows != 0; rows &= rows - 1u)
     {
-        const auto zeroLive = [hint](auto &array, PipelineSlotKind kind) {
-            constexpr uint32_t slotCount = static_cast<uint32_t>(std::tuple_size_v<std::remove_reference_t<decltype(array)>>);
-            constexpr uint32_t allSlots = slotCount == 32u ? 0xFFFFFFFFu : ((1u << slotCount) - 1u);
-            for (uint32_t bits = hint->live[kind] & allSlots; bits != 0u; bits &= bits - 1u)
-                array[lowestSetBit(bits)] = {};
-            hint->live[kind] = 0u;
-        };
-        zeroLive(m_flagPipeline, SlotFlag);
-        zeroLive(m_storePipeline, SlotStore);
-        zeroLive(m_vfWritePipeline, SlotVf);
-        zeroLive(m_viWritePipeline, SlotVi);
-        zeroLive(m_accWritePipeline, SlotAcc);
-        for (uint32_t rows = hint->vfReadyRows; rows != 0u; rows &= rows - 1u)
-            m_vfReady[lowestSetBit(rows)] = {};
-        for (uint32_t rows = hint->vfLatestRows; rows != 0u; rows &= rows - 1u)
-            m_vfLatestWrite[lowestSetBit(rows)] = {};
-        hint->vfReadyRows = 0u;
-        hint->vfLatestRows = 0u;
+        const uint32_t reg = lowestSetBit(rows);
+        m_vfReady[reg] = {};
+        m_vfLatestWrite[reg] = {};
     }
-    else
-    {
-        m_flagPipeline = {};
-        m_storePipeline = {};
-        m_vfWritePipeline = {};
-        m_viWritePipeline = {};
-        m_accWritePipeline = {};
-        m_vfReady = {};
-        m_vfLatestWrite = {};
-    }
+    m_schedule = {};
     m_fdiv = {};
     m_efu = {};
     if (m_unit == Unit::VU1)
@@ -903,6 +1003,7 @@ float VU1Interpreter::normalizeResult(float value, uint32_t &laneFlags) const
     }
     else if (exponent == 0xFFu)
     {
+        ps2x::health::hit("vu.nonfinite_clamp", bits);
         laneFlags |= 0x8u;
         bits = sign | 0x7F7FFFFFu;
     }
@@ -939,6 +1040,10 @@ void VU1Interpreter::recordViWriteForBranch(uint8_t reg, int32_t oldValue)
 
 void VU1Interpreter::applyDest(float *dst, const float *result, uint8_t dest)
 {
+    // VF0 discards writes, even within a pair. FMAC flags have already been issued.
+    if (dst == m_state.vf[0])
+        return;
+
     if (dest & 0x8u)
         dst[0] = result[0];
     if (dest & 0x4u)
@@ -1632,6 +1737,12 @@ void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
         status |= flags;
     }
 
+    queueFmacFlags(mac, status, extraSticky);
+}
+
+// AOT already has the packed registers. Both paths use the same queue and latency.
+void VU1Interpreter::queueFmacFlags(uint32_t mac, uint32_t status, uint32_t extraSticky)
+{
     if (m_unit == Unit::VU1 && g_vu1Eager.runActive)
     {
         if (Vu1LazyFlag *lazy = g_vu1LazyFlags.push(m_state, m_cycle))
@@ -1664,9 +1775,8 @@ void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
 
     *entry = {};
     entry->valid = true;
-    entry->issueCycle = m_cycle;
     entry->readyCycle = m_cycle + kFmacLatency;
-    notePipelineSlot(this, entry->readyCycle, SlotFlag, m_flagPipeline, *entry);
+    notePipelineSlot(SlotFlag, m_flagPipeline, *entry);
     entry->mac = mac;
     entry->status = status;
     entry->extraSticky = extraSticky;
@@ -1708,7 +1818,7 @@ void VU1Interpreter::queueFsset(uint16_t immediate)
     }
     for (FlagPipelineEntry &entry : m_flagPipeline)
     {
-        if (entry.valid && entry.issueCycle == m_cycle)
+        if (entry.valid && entry.readyCycle == m_cycle + kFmacLatency)
             entry.writesStatus = false;
     }
 
@@ -1718,9 +1828,8 @@ void VU1Interpreter::queueFsset(uint16_t immediate)
         {
             entry = {};
             entry.valid = true;
-            entry.issueCycle = m_cycle;
             entry.readyCycle = m_cycle + kFmacLatency;
-            notePipelineSlot(this, entry.readyCycle, SlotFlag, m_flagPipeline, entry);
+            notePipelineSlot(SlotFlag, m_flagPipeline, entry);
             entry.status = static_cast<uint32_t>(immediate) & 0xFC0u;
             entry.writesSticky = true;
             return;
@@ -1749,9 +1858,8 @@ void VU1Interpreter::queueClip(uint32_t clip)
         {
             entry = {};
             entry.valid = true;
-            entry.issueCycle = m_cycle;
             entry.readyCycle = m_cycle + kFmacLatency;
-            notePipelineSlot(this, entry.readyCycle, SlotFlag, m_flagPipeline, entry);
+            notePipelineSlot(SlotFlag, m_flagPipeline, entry);
             entry.clip = m_workingClip;
             entry.writesClip = true;
             return;
@@ -1779,7 +1887,7 @@ void VU1Interpreter::queueFcset(uint32_t clip)
     }
     for (FlagPipelineEntry &entry : m_flagPipeline)
     {
-        if (entry.valid && entry.issueCycle == m_cycle)
+        if (entry.valid && entry.readyCycle == m_cycle + kFmacLatency)
             entry.writesClip = false;
     }
     for (FlagPipelineEntry &entry : m_flagPipeline)
@@ -1788,9 +1896,8 @@ void VU1Interpreter::queueFcset(uint32_t clip)
         {
             entry = {};
             entry.valid = true;
-            entry.issueCycle = m_cycle;
             entry.readyCycle = m_cycle + kFmacLatency;
-            notePipelineSlot(this, entry.readyCycle, SlotFlag, m_flagPipeline, entry);
+            notePipelineSlot(SlotFlag, m_flagPipeline, entry);
             entry.clip = m_workingClip;
             entry.writesClip = true;
             return;
@@ -1805,7 +1912,7 @@ void VU1Interpreter::queueQ(float value, uint32_t latency, uint32_t statusDi)
     value = normalizeResult(value, ignoredFlags);
     m_fdiv.valid = true;
     m_fdiv.readyCycle = m_cycle + latency;
-    notePipelineReady(this, m_fdiv.readyCycle);
+    m_schedule.next = std::min(m_schedule.next, m_fdiv.readyCycle);
     m_fdiv.value = value;
     m_fdiv.statusDi = statusDi & 0x30u;
 }
@@ -1820,7 +1927,7 @@ void VU1Interpreter::queueP(float value, uint32_t latency)
         {
             entry.valid = true;
             entry.readyCycle = m_cycle + latency;
-            notePipelineReady(this, entry.readyCycle);
+            m_schedule.next = std::min(m_schedule.next, entry.readyCycle);
             entry.value = value;
             // EFU throughput is one cycle shorter than result visibility.
             m_efuResourceReady = m_cycle + (latency > 0u ? latency - 1u : 0u);
@@ -1887,7 +1994,7 @@ void VU1Interpreter::queueStore(uint32_t address, const uint32_t words[4], uint8
         {
             store.valid = true;
             store.readyCycle = m_cycle + 1u;
-            notePipelineSlot(this, store.readyCycle, SlotStore, m_storePipeline, store);
+            notePipelineSlot(SlotStore, m_storePipeline, store);
             store.address = address;
             store.laneMask = laneMask;
             std::copy(words, words + 4, store.words.begin());
@@ -1909,7 +2016,9 @@ void VU1Interpreter::queueVfWrite(uint8_t reg, uint8_t laneMask,
             write = {};
             write.valid = true;
             write.readyCycle = m_cycle + latency;
-            notePipelineSlot(this, write.readyCycle, SlotVf, m_vfWritePipeline, write);
+            notePipelineSlot(SlotVf, m_vfWritePipeline, write);
+            // AOT block exits bypass markPairWrites but still set both VF row arrays.
+            m_schedule.dirtyVfRows |= 1u << reg;
             write.sequence = ++m_nextWriteSequence;
             write.reg = reg;
             write.laneMask = laneMask;
@@ -1919,8 +2028,6 @@ void VU1Interpreter::queueVfWrite(uint8_t reg, uint8_t laneMask,
                 if ((laneMask & laneForComponent(component)) != 0u)
                     m_vfLatestWrite[reg][component] = write.sequence;
             }
-            if (PipelineCommitHint *hint = pipelineCommitHint(this))
-                hint->vfLatestRows |= 1u << reg;
             return;
         }
     }
@@ -1938,7 +2045,7 @@ void VU1Interpreter::queueViWrite(uint8_t reg, int32_t value, uint32_t latency)
             write = {};
             write.valid = true;
             write.readyCycle = m_cycle + latency;
-            notePipelineSlot(this, write.readyCycle, SlotVi, m_viWritePipeline, write);
+            notePipelineSlot(SlotVi, m_viWritePipeline, write);
             write.sequence = ++m_nextWriteSequence;
             write.reg = reg;
             write.value = value;
@@ -1960,7 +2067,7 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
             write = {};
             write.valid = true;
             write.readyCycle = m_cycle + latency;
-            notePipelineSlot(this, write.readyCycle, SlotAcc, m_accWritePipeline, write);
+            notePipelineSlot(SlotAcc, m_accWritePipeline, write);
             write.sequence = ++m_nextWriteSequence;
             write.laneMask = laneMask;
             std::copy(value, value + 4, write.value.begin());
@@ -1975,9 +2082,13 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
     reportReservedInstruction(true, 0xFFFFFFF5u);
 }
 
+// AOT starts from resetScheduler with eager execution disabled. Its generated
+// stores and ACC writes retire inside the block, so neither queue can be live.
+// Keep flag, Q/P and register retirement shared, including their order.
+template <bool Aot>
 void VU1Interpreter::commitReadyPipelines()
 {
-    if (m_unit == Unit::VU1 && g_vu1EagerStores.count != 0u)
+    if (!Aot && m_unit == Unit::VU1 && g_vu1EagerStores.count != 0u)
     {
         Vu1EagerStores &stores = g_vu1EagerStores;
         uint32_t kept = 0u;
@@ -2003,9 +2114,8 @@ void VU1Interpreter::commitReadyPipelines()
         }
         stores.count = kept;
     }
-    PipelineCommitHint *hint = pipelineCommitHint(this);
-    if (hint && m_cycle < hint->next)
-        return; // nothing pending can be due before hint->next
+    if (!Aot && m_cycle < m_schedule.next)
+        return;
     uint64_t next = std::numeric_limits<uint64_t>::max();
     const auto later = [&](uint64_t readyCycle) {
         if (readyCycle > m_cycle)
@@ -2015,7 +2125,7 @@ void VU1Interpreter::commitReadyPipelines()
         }
         return false;
     };
-    commitPipelineSlots(m_flagPipeline, hint, SlotFlag, m_cycle, next, [&](FlagPipelineEntry &entry) {
+    commitPipelineSlots(m_flagPipeline, SlotFlag, next, [&](FlagPipelineEntry &entry) {
         if (entry.writesMac)
             m_state.mac = entry.mac;
         if (entry.writesStatus)
@@ -2033,7 +2143,7 @@ void VU1Interpreter::commitReadyPipelines()
 
     if (m_fdiv.valid && !later(m_fdiv.readyCycle))
     {
-        if (m_unit == Unit::VU1 && g_vu1LazyFlags.count != 0u)
+        if (!Aot && m_unit == Unit::VU1 && g_vu1LazyFlags.count != 0u)
             g_vu1LazyFlags.applyDue(m_state, m_cycle); // flag writes commit before the divide's status bits
         m_state.q = m_fdiv.value;
         const uint32_t currentDi = m_fdiv.statusDi & 0x30u;
@@ -2050,21 +2160,24 @@ void VU1Interpreter::commitReadyPipelines()
         }
     }
 
-    commitPipelineSlots(m_storePipeline, hint, SlotStore, m_cycle, next, [&](PendingStore &store) {
-        if (m_activeVuData && store.address + 16u <= m_activeVuDataSize)
-        {
-            uint32_t oldWords[4]{};
-            std::memcpy(oldWords, m_activeVuData + store.address, sizeof(oldWords));
-            for (uint32_t component = 0; component < 4u; ++component)
+    if constexpr (!Aot)
+    {
+        commitPipelineSlots(m_storePipeline, SlotStore, next, [&](PendingStore &store) {
+            if (m_activeVuData && store.address + 16u <= m_activeVuDataSize)
             {
-                if ((store.laneMask & laneForComponent(component)) != 0u)
-                    oldWords[component] = store.words[component];
+                uint32_t oldWords[4]{};
+                std::memcpy(oldWords, m_activeVuData + store.address, sizeof(oldWords));
+                for (uint32_t component = 0; component < 4u; ++component)
+                {
+                    if ((store.laneMask & laneForComponent(component)) != 0u)
+                        oldWords[component] = store.words[component];
+                }
+                std::memcpy(m_activeVuData + store.address, oldWords, sizeof(oldWords));
             }
-            std::memcpy(m_activeVuData + store.address, oldWords, sizeof(oldWords));
-        }
-    });
+        });
+    }
 
-    commitPipelineSlots(m_vfWritePipeline, hint, SlotVf, m_cycle, next, [&](PendingVfWrite &write) {
+    commitPipelineSlots(m_vfWritePipeline, SlotVf, next, [&](PendingVfWrite &write) {
         for (uint32_t component = 0; component < 4u; ++component)
         {
             if ((write.laneMask & laneForComponent(component)) != 0u &&
@@ -2075,23 +2188,25 @@ void VU1Interpreter::commitReadyPipelines()
         }
     });
 
-    commitPipelineSlots(m_viWritePipeline, hint, SlotVi, m_cycle, next, [&](PendingViWrite &write) {
+    commitPipelineSlots(m_viWritePipeline, SlotVi, next, [&](PendingViWrite &write) {
         if (m_viLatestWrite[write.reg] == write.sequence)
             m_state.vi[write.reg] = static_cast<int16_t>(write.value);
     });
 
-    commitPipelineSlots(m_accWritePipeline, hint, SlotAcc, m_cycle, next, [&](PendingAccWrite &write) {
-        for (uint32_t component = 0; component < 4u; ++component)
-        {
-            if ((write.laneMask & laneForComponent(component)) != 0u &&
-                m_accLatestWrite[component] == write.sequence)
+    if constexpr (!Aot)
+    {
+        commitPipelineSlots(m_accWritePipeline, SlotAcc, next, [&](PendingAccWrite &write) {
+            for (uint32_t component = 0; component < 4u; ++component)
             {
-                m_state.acc[component] = write.value[component];
+                if ((write.laneMask & laneForComponent(component)) != 0u &&
+                    m_accLatestWrite[component] == write.sequence)
+                {
+                    m_state.acc[component] = write.value[component];
+                }
             }
-        }
-    });
-    if (hint)
-        hint->next = next;
+        });
+    }
+    m_schedule.next = next;
 }
 
 void VU1Interpreter::progressXgkick()
@@ -2418,13 +2533,11 @@ uint64_t VU1Interpreter::calculatePairReadyCycle(const DecodedInstructionPair &d
 
 void VU1Interpreter::markPairWrites(const DecodedInstructionPair &decoded)
 {
-    PipelineCommitHint *hint = pipelineCommitHint(this);
     const VfAccess lowerWrite = decoded.lowerUsage.vfWrite;
     if (lowerWrite.reg != 0u &&
         decoded.suppressedLowerVf != lowerWrite.reg)
     {
-        if (hint)
-            hint->vfReadyRows |= 1u << lowerWrite.reg;
+        m_schedule.dirtyVfRows |= 1u << lowerWrite.reg;
         const uint32_t latency = decoded.lowerUsage.vfLatency != 0u
                                      ? decoded.lowerUsage.vfLatency
                                      : decoded.lowerUsage.latency;
@@ -2438,8 +2551,7 @@ void VU1Interpreter::markPairWrites(const DecodedInstructionPair &decoded)
     const VfAccess upperWrite = decoded.upperUsage.vfWrite;
     if (upperWrite.reg != 0u)
     {
-        if (hint)
-            hint->vfReadyRows |= 1u << upperWrite.reg;
+        m_schedule.dirtyVfRows |= 1u << upperWrite.reg;
         const uint32_t latency = decoded.upperUsage.vfLatency != 0u
                                      ? decoded.upperUsage.vfLatency
                                      : decoded.upperUsage.latency;
@@ -2825,12 +2937,14 @@ VU1Interpreter::InstructionUsage VU1Interpreter::decodeLowerUsage(uint32_t lower
     case 0x74:
     case 0x75:
     case 0x76:
-    case 0x77:
     case 0x78:
     case 0x79:
     case 0x7A:
     case 0x7C:
     case 0x7D:
+    case 0x7E:
+        // EFU (PCSX2 LowerOP_T3_xx): ESADD 70, ERSADD 71, ELENG 72, ERLENG 73, EATANxy 74, EATANxz 75, ESUM 76, ESQRT 78,
+        // ERSQRT 79, ERCPR 7A, ESIN 7C, EATAN 7D, EEXP 7E (77 is invalid)
         if (m_unit == Unit::VU0)
         {
             usage.reserved = true;
@@ -2844,7 +2958,7 @@ VU1Interpreter::InstructionUsage VU1Interpreter::decodeLowerUsage(uint32_t lower
             break;
         case 0x71:
         case 0x72:
-        case 0x77:
+        case 0x79:
             usage.latency = 18u;
             break;
         case 0x73:
@@ -2852,7 +2966,7 @@ VU1Interpreter::InstructionUsage VU1Interpreter::decodeLowerUsage(uint32_t lower
             break;
         case 0x74:
         case 0x75:
-        case 0x7C:
+        case 0x7D:
             usage.latency = 54u;
             break;
         case 0x76:
@@ -2860,10 +2974,10 @@ VU1Interpreter::InstructionUsage VU1Interpreter::decodeLowerUsage(uint32_t lower
         case 0x7A:
             usage.latency = 12u;
             break;
-        case 0x79:
+        case 0x7C:
             usage.latency = 29u;
             break;
-        case 0x7D:
+        case 0x7E:
             usage.latency = 44u;
             break;
         default:
@@ -2931,9 +3045,7 @@ void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t cod
     m_cachedMemory = memory;
     m_cachedCodeSize = codeSize;
     m_cachedCodeGeneration = generation;
-    m_decodedCodeCacheValid = true;
-    if (m_unit == Unit::VU1)
-        ++g_vu1DecodeEpoch;
+    m_decodeEpoch = g_nextDecodeEpoch.fetch_add(1, std::memory_order_relaxed);
 }
 
 VU1Interpreter::DecodedInstructionPair VU1Interpreter::getDecodedInstructionPairForPc(
@@ -2951,7 +3063,7 @@ VU1Interpreter::DecodedInstructionPair VU1Interpreter::getDecodedInstructionPair
 
     const uint64_t generation = replayCode ? g_vu1ReplayGeneration
                                            : (m_unit == Unit::VU1 ? memory->getVU1CodeGeneration() : memory->getVU0CodeGeneration());
-    if (!m_decodedCodeCacheValid ||
+    if (m_decodeEpoch == 0 ||
         m_cachedVuCode != vuCode ||
         m_cachedMemory != memory ||
         m_cachedCodeSize != codeSize ||
@@ -2967,6 +3079,7 @@ VU1Interpreter::DecodedInstructionPair VU1Interpreter::getDecodedInstructionPair
 
 void VU1Interpreter::reportReservedInstruction(bool upper, uint32_t instruction)
 {
+    ps2x::health::hit(m_unit == Unit::VU1 ? "vu1.reserved" : "vu0.reserved", instruction);
     RUNTIME_ERROR(
         "[VU" << (m_unit == Unit::VU1 ? "1" : "0")
               << " reserved " << (upper ? "upper" : "lower")
@@ -2975,6 +3088,14 @@ void VU1Interpreter::reportReservedInstruction(bool upper, uint32_t instruction)
               << " instruction=0x" << instruction
               << std::dec << '\n');
     m_stopRequested = true;
+}
+
+#include "ps2_vu1_aot.h"
+
+void vu1ReportAotCoverage()
+{
+    if (vu1AotReportRequested())
+        vu1AotCoverage().report();
 }
 
 void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
@@ -2994,15 +3115,15 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
     m_state.branchPending = false;
     m_state.branchTarget = 0;
     m_state.branchDelay = 0;
+    const bool aot = m_unit == Unit::VU1 && vu1AotRequested();
     m_state.vf[0][0] = 0.0f;
     m_state.vf[0][1] = 0.0f;
     m_state.vf[0][2] = 0.0f;
     m_state.vf[0][3] = 1.0f;
-    if (m_unit == Unit::VU1)
-    {
+    // The interpreter's own choice, as without AOT. Also used when AOT is requested but has no
+    // kernel for this image or entry: nothing has run yet, so the start is the same as without AOT.
+    const auto chooseEager = [&]() {
         Vu1Eager &eager = g_vu1Eager;
-        eager.pendingUntil = 0u;
-        g_vu1LazyFlags.clear(); // like resetScheduler(): a new program start drops whatever was still pending
         if (eager.replayOverride)
         {
             eager.runActive = eager.replayEnabled; // the replay has scanned the program itself
@@ -3028,15 +3149,58 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
                 eager.runActive = eager.scannedSafe;
             }
         }
+    };
+    if (m_unit == Unit::VU1)
+    {
+        g_vu1Eager.pendingUntil = 0u;
+        g_vu1LazyFlags.clear(); // like resetScheduler(): a new program start drops whatever was still pending
+        if (aot)
+            g_vu1Eager.runActive = false; // all AOT exits, including short budgets, use the reference scheduler
+        else
+            chooseEager();
     }
     // Recording for replay (PS2X_VU1_CAPTURE). Not while a replay is running (the tap is then already on).
     const bool capture = m_unit == Unit::VU1 && vuCode != nullptr && vuData != nullptr && !g_vu1KickTap.enabled &&
                          g_vu1Capture.wants();
     if (capture)
-        g_vu1Capture.begin(m_state, m_cycle, vuCode, codeSize, vuData, dataSize, startPC, top, itop, maxCycles);
-    run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+    {
+        const bool tracked = memory != nullptr && vuCode == memory->getVU1Code() && codeSize == PS2_VU1_CODE_SIZE;
+        const uint64_t generation = tracked ? memory->getVU1CodeGeneration() : 0u;
+        g_vu1Capture.begin(m_state, m_cycle, vuCode, codeSize, vuData, dataSize, startPC, top, itop, maxCycles,
+                           tracked ? &generation : nullptr);
+    }
+    const bool report = aot && vuCode && vu1AotReportRequested();
+    const uint64_t before = m_cycle, entered = vu1AotStats.entered;
+    bool finished = false;
+#if PS2X_HAS_VU1_AOT
+#include "ps2_vu1_aot_execute.inl"
+    finished = runAot();
+    if (aot && vu1AotStats.entered == entered)
+        chooseEager(); // the kernel declined before running anything
+#endif
+    const uint32_t exitPc = m_state.pc;
+    const uint64_t exitCycle = m_cycle;
+    if (!finished)
+        run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+    const bool vu0 = m_unit == Unit::VU0;
+    const bool fallback = !finished && vuCode && ps2x::health::enabled() && (aot || (vu0 && vu0AotRequested()));
+    if (report || fallback)
+    {
+        const uint8_t *tracked = memory ? (vu0 ? memory->getVU0Code() : memory->getVU1Code()) : g_vu1ReplayCode;
+        const uint64_t generation = !memory ? g_vu1ReplayGeneration
+                                            : (vu0 ? memory->getVU0CodeGeneration() : memory->getVU1CodeGeneration());
+        const bool cached = m_cachedVuCode == vuCode && m_cachedCodeSize == codeSize && m_cachedMemory == memory &&
+                            vuCode == tracked && m_cachedCodeGeneration == generation;
+        const uint64_t hash = Vu1AotCoverage::imageHash(vuCode, codeSize, cached ? m_decodeEpoch : 0);
+        const uint32_t pc = startPC & microAddressMask();
+        if (fallback)
+            ps2x::health::aot(vu0, vu1AotStats.entered != entered, hash, pc);
+        if (report)
+            vu1AotCoverage().record(hash, pc, m_cycle - before, vu1AotStats.entered != entered, finished, exitPc,
+                                    m_cycle - exitCycle);
+    }
     if (capture)
-        g_vu1Capture.end(m_state, m_cycle, vuData, dataSize);
+        g_vu1Capture.end(m_state, m_cycle, vuData, dataSize, finished);
 }
 
 void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
@@ -3062,6 +3226,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
 
     const int previousRoundingMode = std::fegetround();
     const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
+    const RestoreVuRounding restoreRounding{useVuRounding ? previousRoundingMode : -1};
     const uint64_t budgetEnd = m_cycle + maxCycles;
     bool programEnded = false;
     const bool eagerRegisters = m_unit == Unit::VU1 && g_vu1Eager.runActive;
@@ -3087,7 +3252,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             if (blocks.owner != this || blocks.program == nullptr)
                 blocks.clear(); // records point into another interpreter's decode cache
             if (blocks.code != vuCode || blocks.generation != generation || blocks.codeSize != codeSize ||
-                blocks.owner != this || blocks.epoch != g_vu1DecodeEpoch || blocks.program == nullptr)
+                blocks.owner != this || blocks.epoch != m_decodeEpoch || blocks.program == nullptr)
             {
                 blocks.selectProgram(vuCode, codeSize);
                 blocks.current = nullptr;
@@ -3096,10 +3261,28 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                 blocks.generation = generation;
                 blocks.codeSize = codeSize;
                 blocks.owner = this;
-                blocks.epoch = g_vu1DecodeEpoch;
+                blocks.epoch = m_decodeEpoch;
             }
             blocksOn = true;
         }
+    }
+    static const bool s_blocksDumpRequested = std::getenv("PS2X_VU1_BLOCKS_DUMP") != nullptr;
+    if (blocksOn && s_blocksDumpRequested && !blocks.describePair)
+    {
+        blocks.describePair = [this](const uint8_t *code, uint32_t pc) {
+            const DecodedInstructionPair d = decodeInstructionPair(code, pc);
+            char text[256];
+            std::snprintf(text, sizeof(text),
+                          "%08x %08x %d %d %d %d %d %u %u %u %u %u %u %u %u %u %u %u %u %u %d %u",
+                          d.upper, d.lower, d.iBit ? 1 : 0, d.eBit ? 1 : 0, d.dBit ? 1 : 0, d.tBit ? 1 : 0,
+                          d.upperVfShadowReg, d.suppressedLowerVf, d.upperUsage.vfWrite.reg, d.upperUsage.vfWrite.lanes,
+                          d.upperUsage.latency, d.upperUsage.vfLatency, d.lowerUsage.vfWrite.reg,
+                          d.lowerUsage.vfWrite.lanes, d.lowerUsage.latency, d.lowerUsage.vfLatency,
+                          d.lowerUsage.viLatency, d.upperUsage.accWrite, d.lowerUsage.viWrite,
+                          static_cast<unsigned>(d.lowerUsage.pipeline), d.lowerUsage.delaysNextBranchRead ? 1 : 0,
+                          static_cast<unsigned>(PipelineBranch));
+            return std::string(text);
+        };
     }
     const bool blocksWereOn = blocksOn;
     if (m_unit == Unit::VU1) // the cache is VU1's; VU0 may run at the same time on another thread
@@ -3159,8 +3342,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             m_viReady[reg] = base + from.b[128u + reg];
         for (uint32_t lane = 0; lane < 4u; ++lane)
             m_accReady[lane] = base + from.b[144u + lane];
-        if (PipelineCommitHint *hint = pipelineCommitHint(this))
-            hint->vfReadyRows = 0xFFFFFFFFu;
+        m_schedule.dirtyVfRows = 0xFFFFFFFFu;
         blocks.stale = false;
     };
 
@@ -3172,8 +3354,24 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     // pc, commits for this cycle already done, no diagnostic switched on. Anything else takes the generic path.
     static const bool s_fastPathDiagnostics = std::getenv("PS2X_VU1_PC_LOG") != nullptr ||
                                               std::getenv("PS2X_VU1_EXEC_TRACE") != nullptr;
-    const bool fastPathAllowed = blocksOn && eagerRegisters && !s_fastPathDiagnostics && !g_vu1BlockStats.enabled;
+    const bool fastPathAllowed = blocksOn && eagerRegisters && !s_fastPathDiagnostics && !g_vu1BlockStats.enabled &&
+                                 !g_vu1OpStats.enabled;
     uint64_t committedCycle = ~0ull;
+#if PS2X_VU1_GENERATED
+    // Generated code (tools/vu1_codegen.py) in its own function body, so its size does not affect how this loop is
+    // compiled. Runs record `genId` from its first step; returns how many steps ran.
+    const auto runGenerated = [&](int genId) -> uint32_t {
+        uint32_t genSteps = 0u;
+        switch (genId)
+        {
+#include "ae3_vu1_generated_cases.inc"
+        default:
+            break;
+        }
+    vu1GenDone:
+        return genSteps;
+    };
+#endif
     while (m_cycle < budgetEnd && !m_stopRequested)
     {
         if (fastPathAllowed && blocksOn && m_cycle == committedCycle && blocks.current != nullptr && !blocks.learning)
@@ -3182,6 +3380,27 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             if (blocks.position < record->steps.size())
             {
                 const Vu1Blocks::Step &step = record->steps[blocks.position];
+#if PS2X_VU1_GENERATED
+                if (record->genId >= 0 && blocks.position == 0u && step.pc == m_state.pc)
+                {
+                    // The whole record as generated straight-line code; it stops early on a budget limit, a
+                    // different pc, a stop request or the end of the program, reporting how many steps ran.
+                    const uint32_t genSteps = runGenerated(record->genId);
+                    blocks.generatedPairs += genSteps;
+                    if (genSteps != 0u)
+                    {
+                        blocks.position = genSteps;
+                        blocks.playedPairs += genSteps;
+                        blocks.stale = true;
+                        blocks.source = record;
+                        blocks.sourceIndex = genSteps - 1u;
+                        blocks.sourceCycle = m_cycle;
+                        if (programEnded)
+                            break;
+                        continue;
+                    }
+                }
+#endif
                 if (step.pc == m_state.pc && m_cycle + step.stall + 2u < budgetEnd)
                 {
                     ++blocks.position;
@@ -3317,7 +3536,10 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             }
         }
         if (m_cycle != committedCycle)
+        {
             commitReadyPipelines();
+            committedCycle = m_cycle;
+        }
         if (m_state.pc + 8u > codeSize)
             break;
 
@@ -3397,6 +3619,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         if (blocksOn)
         {
             bool budgetHit = false;
+            bool restartLoop = false;
             for (;;)
             {
                 Vu1Blocks::Record *record = blocks.current;
@@ -3446,6 +3669,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                         break;
                     }
                     record->complete = true;
+                    record->genId = vu1FindGenerated(blocks.program->hash, *record);
                     blocks.learning = false;
                 }
                 blocks.current = nullptr;
@@ -3487,6 +3711,14 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                 {
                     blocks.current = next;
                     blocks.position = 0u;
+                    ++next->plays;
+#if PS2X_VU1_GENERATED
+                    if (next->genId >= 0)
+                    {
+                        restartLoop = true; // the fast path at the top of the loop runs its generated code
+                        break;
+                    }
+#endif
                     continue; // plays its first step
                 }
                 // Not known yet: the reference loop runs the block and records it.
@@ -3507,6 +3739,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             }
             if (budgetHit)
                 break;
+            if (restartLoop)
+                continue;
         }
         if (pairPointer == nullptr)
         {
@@ -3669,6 +3903,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                 g_vu1LazyFlags.applyDue(m_state, m_cycle);
         }
 
+        if (g_vu1OpStats.enabled && m_unit == Unit::VU1)
+            g_vu1OpStats.count(decoded.upper, decoded.lower, decoded.iBit);
         if (decoded.iBit)
         {
             execUpper(decoded.upper);
@@ -3853,7 +4089,10 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         if (blocks.learning && blocks.current != nullptr)
         {
             if (programEnded && blocksOn && !blocks.current->steps.empty())
+            {
                 blocks.current->complete = true;
+                blocks.current->genId = vu1FindGenerated(blocks.program->hash, *blocks.current);
+            }
             else
             {
                 blocks.current->steps.clear();
@@ -3876,8 +4115,6 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     if (m_unit == Unit::VU1 && g_vu1LazyFlags.count != 0u)
         g_vu1LazyFlags.applyDue(m_state, m_cycle);
     m_state.cycles = m_cycle;
-    if (useVuRounding && previousRoundingMode != -1)
-        std::fesetround(previousRoundingMode);
 }
 
 // ---- Replay of recorded VU1 runs (runtime/ps2_vu1_capture.h) ---------------------------------------------------
@@ -3894,6 +4131,7 @@ Vu1ReplayResult vu1ReplayCapture(const char *path, GS &gs, unsigned mode)
         return result;
     }
     result.opened = true;
+    vu1AotStats = {};
 
     std::unordered_map<uint64_t, std::vector<uint8_t>> programs;
     std::unordered_map<uint64_t, bool> programAllowsEager;
@@ -3954,6 +4192,7 @@ Vu1ReplayResult vu1ReplayCapture(const char *path, GS &gs, unsigned mode)
         g_vu1KickTap.enabled = true;
         g_vu1KickTap.suppressGs = true;
         g_vu1Eager.replayOverride = true;
+        vu1AotReplay = mode == 3u;
         g_vu1Eager.replayEnabled = (mode == 1u || mode == 2u) && programAllowsEager[codeHash];
         g_vu1Blocks.replayOverride = true;
         g_vu1Blocks.replayEnabled = mode == 2u && g_vu1Eager.replayEnabled;
@@ -3966,6 +4205,7 @@ Vu1ReplayResult vu1ReplayCapture(const char *path, GS &gs, unsigned mode)
         const Vu1KickTap tap = g_vu1KickTap;
         g_vu1KickTap = Vu1KickTap{};
         g_vu1Eager.replayOverride = false;
+        vu1AotReplay = false;
         g_vu1Blocks.replayOverride = false;
         g_vu1Eager.runActive = false;
         g_vu1Eager.pendingUntil = 0u;
@@ -3998,12 +4238,17 @@ Vu1ReplayResult vu1ReplayCapture(const char *path, GS &gs, unsigned mode)
         result.gsBytes += tap.bytes;
     }
     result.programs = programs.size();
+    if (mode == 3u)
+        std::fprintf(stderr, "[vu1-aot] built=%d entered=%llu finished=%llu blocks=%llu pairs=%llu forced=%llu\n",
+                     PS2X_HAS_VU1_AOT, vu1AotStats.entered, vu1AotStats.finished, vu1AotStats.blocks,
+                     vu1AotStats.pairs, vu1AotStats.forced);
     g_vu1ReplayCode = nullptr;
-    releasePipelineCommitHint(interpreter.get());
     if (g_vu1Blocks.owner == interpreter.get())
         g_vu1Blocks.owner = nullptr; // records point into this interpreter's decode cache
     std::fclose(file);
     g_vu1BlockStats.report();
     g_vu1Blocks.report();
+    g_vu1OpStats.report();
+    g_vu1Blocks.describePair = nullptr; // it captures the replay's interpreter, which goes away now
     return result;
 }

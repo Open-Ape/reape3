@@ -1,7 +1,11 @@
+#include "runtime/ps2_health.h"
 #include "runtime/ee_scheduler.h"
 
 #include "ps2_log.h"
+#include "runtime/ps2_slow_log.h"
+#include "runtime/ps2_reference.h"
 #include "ps2_runtime_macros.h"
+#include "../ps2_vif1_deferred.h"
 #include "Stubs/SIF.h"
 
 #include <algorithm>
@@ -11,6 +15,9 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+
+// PS2X_FNCHECK recorder hook (ps2_runtime.cpp): observes each guest context the scheduler runs. Off by default.
+void ps2FncheckSchedulerObserve(uint8_t *rdram, R5900Context *ctx, bool beforeRun);
 
 namespace
 {
@@ -36,6 +43,12 @@ namespace
     constexpr uint32_t WEF_CLEAR_ALL = 0x20u;
     constexpr auto kVBlankPeriod = std::chrono::microseconds(16667);
     constexpr auto kVBlankDuration = std::chrono::microseconds(500);
+    // Host pacing of fields. A field that took longer than a PS2 field lets only the
+    // next field be shorter by the same amount, so a game that draws every other field
+    // keeps its rate. Older lost time stays lost: repaying it after a slow scene showed
+    // a run of fields faster than a PS2 can, which the player saw as a burst of speed.
+    // The slack only absorbs the host timer's wake-up delay.
+    constexpr auto kVBlankTimerSlack = std::chrono::microseconds(2000);
     constexpr uint64_t kAlarmTickMicroseconds = 64u;
     constexpr uint32_t kDebugPublishDispatchInterval = 4096u;
 
@@ -83,13 +96,17 @@ EeScheduler::EeScheduler(PS2Runtime &runtime)
 EeScheduler::~EeScheduler()
 {
     requestStop();
+    m_runtime.memory().stopBatchingEeTimers();
 }
 
 void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
 {
+    // No pending owner may cross ID or invocation sequence reuse.
+    ps2x::vif1defer::flush(m_runtime.memory());
     m_executorThread = std::this_thread::get_id();
     m_rdram = rdram;
     m_readyQueues = {};
+    m_currentThreadId = 0;
     m_threads.clear();
     m_semaphores.clear();
     m_eventFlags.clear();
@@ -109,7 +126,6 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_dmacTailOrder = 1000;
     m_enabledIntcMask = 0xFFFFFFFFu;
     m_enabledDmacMask = 0xFFFFFFFFu;
-    m_currentThreadId = 0;
     m_rescheduleRequested = false;
     m_timeSliceExpired = false;
     m_insideInterrupt = false;
@@ -135,6 +151,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_gsVSyncCallbackSp = 0;
     m_runtime.memory().gs().vsyncTick.store(0u, std::memory_order_release);
     m_runtime.memory().resetEeTimers();
+    (void)m_runtime.memory().batchEeTimers(); // accountCycles() runs at every checkpoint
 
     GuestThread main{};
     main.id = kMainThreadId;
@@ -149,8 +166,9 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     main.status = EeThreadStatus::Ready;
     m_threads.emplace(main.id, std::move(main));
     m_readyQueues[0].push_back(kMainThreadId);
+    m_lastVBlankHost = std::chrono::steady_clock::now();
     scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
-                  std::chrono::steady_clock::now() + kVBlankPeriod,
+                  m_lastVBlankHost + kVBlankPeriod,
                   EeEvent{EeEventType::VBlankStart, 0, 0});
     publishSnapshot();
 }
@@ -214,6 +232,7 @@ void EeScheduler::run()
         assert(running != nullptr);
         if (running->resumeCompletion)
         {
+            ps2x::vif1defer::flushForVpuStat(m_runtime.memory());
             auto completion = std::move(running->resumeCompletion);
             running->resumeCompletion = {};
             try
@@ -246,6 +265,11 @@ void EeScheduler::run()
         {
             if (!running->invocations.empty())
             {
+                // Completion can inspect both contexts. A plain interrupt
+                // return releases only its own invocation, never the parent.
+                const auto &top = running->invocations.back();
+                if (top.onComplete || ps2x::vif1defer::pendingFor(m_runtime.memory(), running->id, top.sequence))
+                    ps2x::vif1defer::flushForVpuStat(m_runtime.memory());
                 GuestInvocation completed = std::move(running->invocations.back());
                 running->invocations.pop_back();
                 if (completed.onComplete)
@@ -276,6 +300,8 @@ void EeScheduler::run()
             {
                 SET_GPR_U32(&invocation.context, 29, invocationStackTop());
             }
+            // A queued callback covers the thread's base context without
+            // replacing it. Its pending VPU result still belongs to that base.
             running->invocations.push_back(std::move(invocation));
             continue;
         }
@@ -308,11 +334,13 @@ void EeScheduler::run()
             continue;
         }
 
+        ps2FncheckSchedulerObserve(m_rdram, &context, true);
         try
         {
             m_insideInterrupt = !running->invocations.empty() && running->invocations.back().kind == GuestInvocationKind::Interrupt;
             m_guestExecuting.store(true, std::memory_order_release);
             function(m_rdram, &context, &m_runtime);
+            ps2FncheckSchedulerObserve(m_rdram, &context, false);
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
         }
@@ -341,6 +369,7 @@ void EeScheduler::run()
         }
     }
 
+    ps2x::vif1defer::flush(m_runtime.memory());
     m_guestExecuting.store(false, std::memory_order_release);
     m_running.store(false, std::memory_order_release);
     copyMainContextToRuntime();
@@ -661,7 +690,8 @@ void EeScheduler::sleepCurrent()
     if (self->wakeupCount != 0u)
     {
         --self->wakeupCount;
-        setReturnS32(&self->activeContext(), KE_OK);
+        // Consume exactly one pending wake and return the sleeping thread's ID.
+        setReturnS32(&self->activeContext(), self->id);
         return;
     }
     blockCurrent(EeWaitState{EeWaitReason::Sleep, std::monostate{}});
@@ -686,7 +716,7 @@ int EeScheduler::wakeupThread(int id, bool interruptSafe)
     if ((target->status == EeThreadStatus::Waiting || target->status == EeThreadStatus::WaitingSuspended) &&
         target->wait.reason == EeWaitReason::Sleep)
     {
-        makeReady(*target, KE_OK, interruptSafe);
+        makeReady(*target, target->id, interruptSafe);
     }
     else
     {
@@ -1082,6 +1112,7 @@ int EeScheduler::setAlarm(uint16_t ticks,
     assertExecutor();
     if (handler == 0u || !m_runtime.hasFunction(handler))
     {
+        ps2x::health::hit("ee.missing_callback", handler);
         return KE_ERROR;
     }
     const int id = allocatePositiveId(m_nextAlarmId, m_alarms);
@@ -1114,6 +1145,14 @@ int EeScheduler::cancelAlarm(int id)
     return KE_OK;
 }
 
+R5900Context EeScheduler::captureInvocationContext(const R5900Context &source)
+{
+    // An inherited context is a guest-visible read. Waiting at invokeCurrent
+    // would leave the copy with the previous VPU_STAT.
+    ps2x::vif1defer::flushForVpuStat(m_runtime.memory());
+    return source;
+}
+
 void EeScheduler::queueInvocation(GuestInvocation invocation)
 {
     assertExecutor();
@@ -1132,6 +1171,7 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
         SET_GPR_U32(&invocation.context, 29, invocationStackTop());
     }
     invocation.sequence = ++m_invocationSequence;
+    ps2x::vif1defer::flushForVpuStat(m_runtime.memory());
     owner->invocations.push_back(std::move(invocation));
     publishSnapshot();
     throw EeDispatcherTransfer{};
@@ -1143,6 +1183,7 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
     GuestThread *owner = currentThread();
     assert(owner != nullptr);
     assert(!invocations.empty());
+    ps2x::vif1defer::flushForVpuStat(m_runtime.memory());
     for (auto it = invocations.rbegin(); it != invocations.rend(); ++it)
     {
         if (getRegU32(&it->context, 29) == 0u)
@@ -1170,6 +1211,11 @@ bool EeScheduler::hasInvocation(GuestInvocationKind kind, uint64_t tag) const
                        });
 }
 
+void EeScheduler::resetInvocationStacks()
+{
+    m_invocationStackTops.clear();
+}
+
 uint32_t EeScheduler::invocationStackTop()
 {
     assertExecutor();
@@ -1185,6 +1231,18 @@ uint32_t EeScheduler::invocationStackTop()
     if (existing != m_invocationStackTops.end())
     {
         return existing->second;
+    }
+    // A slot is live only while its invocation is on the owner's stack.
+    // Waiting and suspended owners retain their frames, even when preempted.
+    for (auto it = m_invocationStackTops.begin(); it != m_invocationStackTops.end(); ++it)
+    {
+        const auto *previous = thread(static_cast<int32_t>(it->first >> 32u));
+        const auto previousDepth = static_cast<uint32_t>(it->first);
+        if (previous && previous->invocations.size() > previousDepth)
+            continue;
+        auto slot = m_invocationStackTops.extract(it);
+        slot.key() = key;
+        return m_invocationStackTops.insert(std::move(slot)).position->second;
     }
     constexpr uint32_t kInvocationStackSize = 0x4000u;
     const uint32_t top = m_runtime.reserveAsyncCallbackStack(kInvocationStackSize, 16u);
@@ -1663,9 +1721,14 @@ void EeScheduler::makeRunning(GuestThread &item)
 
 void EeScheduler::makeDormant(GuestThread &item)
 {
+    // A sleeping owner can be terminated by another thread. Retire before
+    // clearing its stack or making the thread ID eligible for restart.
+    ps2x::vif1defer::flushForVpuStat(m_runtime.memory());
     removeReady(item);
     removeFromWaitObject(item);
     item.status = EeThreadStatus::Dormant;
+    // Unlink from the old priority queue before restoring the creation priority.
+    item.currentPriority = item.initialPriority;
     item.wait = {};
     item.resumeCompletion = {};
     item.suspendCount = 0;
@@ -1823,6 +1886,7 @@ void EeScheduler::processDueDeadlines()
 
             if (now < pacingDeadline)
             {
+                const ps2x::slowlog::ScopedWait wait(ps2x::slowlog::Wait::Pace);
                 m_eventCv.wait_until(lock, pacingDeadline, [this]()
                                      { return !m_events.empty() ||
                                               m_stopRequested.load(std::memory_order_acquire); });
@@ -1870,14 +1934,58 @@ void EeScheduler::processDueDeadlines()
         {
             if (scheduled.event.type == EeEventType::VBlankStart)
             {
+                const auto delivered = std::chrono::steady_clock::now();
+                const auto overrun = delivered - m_lastVBlankHost - kVBlankPeriod;
+                const auto repay = std::clamp<std::chrono::steady_clock::duration>(
+                    overrun, kVBlankTimerSlack, kVBlankPeriod);
+                const auto hostStart = std::max(scheduled.hostDeadline, delivered - repay);
+                m_lastVBlankHost = delivered;
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
-                              scheduled.hostDeadline + kVBlankDuration,
+                              hostStart + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
                 scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
-                              scheduled.hostDeadline + kVBlankPeriod,
+                              hostStart + kVBlankPeriod,
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
             processEvent(scheduled.event);
+        }
+    }
+}
+
+// Read watched RAM only on the EE, after the field's DMA has retired.
+void EeScheduler::sampleWriteWatch()
+{
+    if (g_ps2WriteWatchLo < g_ps2WriteWatchHi && g_ps2WriteWatchHi <= PS2_RAM_SIZE &&
+        g_ps2WriteWatchHi - g_ps2WriteWatchLo <= 0x10000u)
+    {
+        static thread_local std::vector<uint8_t> s_watchSnapshot;
+        static thread_local uint32_t s_watchReports = 0u;
+        const uint8_t *watched = m_runtime.memory().getRDRAM() + g_ps2WriteWatchLo;
+        const size_t watchedSize = g_ps2WriteWatchHi - g_ps2WriteWatchLo;
+        if (m_vsyncTick == 0u)
+            s_watchReports = 0;
+        if (m_vsyncTick == 0u || s_watchSnapshot.size() != watchedSize)
+            s_watchSnapshot.assign(watched, watched + watchedSize);
+        else if (std::memcmp(s_watchSnapshot.data(), watched, watchedSize) != 0)
+        {
+            size_t first = 0;
+            size_t changed = 0;
+            for (size_t i = 0; i < watchedSize; ++i)
+                if (s_watchSnapshot[i] != watched[i])
+                {
+                    if (changed++ == 0)
+                        first = i;
+                }
+            uint32_t before = 0, after = 0;
+            const size_t word = first & ~size_t{3};
+            std::memcpy(&before, s_watchSnapshot.data() + word, std::min<size_t>(4, watchedSize - word));
+            std::memcpy(&after, watched + word, std::min<size_t>(4, watchedSize - word));
+            if (s_watchReports++ < 200u)
+                std::fprintf(stderr, "[write-watch:changed] tick=%llu bytes=%zu first=0x%x old=0x%08x new=0x%08x guestPc=0x%x guestRa=0x%x\n",
+                             static_cast<unsigned long long>(m_vsyncTick),
+                             changed, static_cast<uint32_t>(g_ps2WriteWatchLo + word), before, after,
+                             m_runtime.m_debugPc.load(std::memory_order_relaxed), m_runtime.m_debugRa.load(std::memory_order_relaxed));
+            s_watchSnapshot.assign(watched, watched + watchedSize);
         }
     }
 }
@@ -1890,8 +1998,35 @@ void EeScheduler::processEvent(const EeEvent &event)
         requestStop();
         break;
     case EeEventType::VBlankStart:
+        {
+            // Retire all effects submitted in this tick before advancing the guest
+            // clock. Only the EE thread may flush the parser or publish VPU_STAT.
+            if (m_stopRequested.load(std::memory_order_acquire))
+                break;
+            ps2x::vif1defer::flush(m_runtime.memory(), ps2x::vif1defer::kVblankFence);
+            sampleWriteWatch();
+            const uint64_t nextTick = m_vsyncTick + 1u;
+            const uint64_t limit = PS2Runtime::diagnosticVblankLimit();
+            if (limit && nextTick >= limit)
+            {
+                // A reference trace includes the limit itself. Stop before reads
+                // from the next, possibly unfinished, field of a play session.
+                if (ps2x::ReferenceSession::trace)
+                    m_runtime.gs().latchHostPresentationFrame(nextTick);
+                m_vsyncTick = nextTick;
+                m_runtime.memory().gs().vsyncTick.store(nextTick, std::memory_order_release);
+                std::cerr << "[probe:vblank-limit] vblanks=" << nextTick << std::endl;
+                m_runtime.requestStop();
+                break;
+            }
+            // No following job can race this sample. Publish the tick to the UI
+            // only after the complete surface has been installed under its lock.
+            m_runtime.gs().latchHostPresentationFrame(nextTick);
+        }
         m_runtime.memory().m_ioRegisters[0x1000F000u] |= 1u<<2u;
         ++m_vsyncTick;
+        ps2x::slowlog::field(m_vsyncTick);
+        ps2x::health::field(m_vsyncTick, m_runtime.memory().m_vif1DmaStalled);
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         if ((m_vsyncTick & 1u) != 0u)
         {
@@ -1913,7 +2048,8 @@ void EeScheduler::processEvent(const EeEvent &event)
         m_vsyncFlagAddress = 0u;
         m_vsyncTickAddress = 0u;
         completeVSync(m_vsyncTick);
-        if (m_gsVSyncCallback != 0u && m_runtime.hasFunction(m_gsVSyncCallback))
+        // Nonzero callbacks go through the same exact-PC check as IRQs.
+        if (m_gsVSyncCallback != 0u)
         {
             GuestInvocation invocation{};
             invocation.kind = GuestInvocationKind::GsCallback;
@@ -2035,6 +2171,7 @@ void EeScheduler::waitForEvent()
         return;
     }
 
+    const ps2x::slowlog::ScopedWait idle(ps2x::slowlog::Wait::Idle);
     uint64_t deadlineCycle = 0u;
     auto hostDeadline = std::chrono::steady_clock::time_point::max();
     if (!m_deadlines.empty())
@@ -2134,6 +2271,12 @@ void EeScheduler::copyMainContextToRuntime()
     const GuestThread *main = thread(kMainThreadId);
     if (main)
     {
+        // SIF callbacks can inherit this snapshot. Complete any write to
+        // its source or destination first.
+        auto &memory = m_runtime.memory();
+        if (ps2x::vif1defer::pendingFor(memory, kMainThreadId, 0) ||
+            ps2x::vif1defer::pendingFor(memory, 0, 0))
+            ps2x::vif1defer::flushForVpuStat(memory);
         m_runtime.m_cpuContext = main->context;
     }
 }

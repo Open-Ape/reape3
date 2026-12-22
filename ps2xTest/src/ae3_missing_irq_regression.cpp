@@ -21,6 +21,29 @@ void begin(uint8_t*,R5900Context* c,PS2Runtime* rt){
 }
 void callback(uint8_t*,R5900Context* c,PS2Runtime*){++callbacks;c->pc=0u;}
 void finish(uint8_t*,R5900Context*,PS2Runtime* rt){++continuations;rt->requestStop();}
+
+void beginVblank(uint8_t *, R5900Context *context, PS2Runtime *runtime)
+{
+    auto &ee = runtime->eeScheduler();
+    ee.setGsVSyncCallback(callbackPc, 0, 0);
+    ee.postEvent(EeEvent{EeEventType::VBlankStart, 0u, 0u});
+    context->pc = endPc;
+}
+
+void missingVblank()
+{
+    auto runtime = std::make_unique<PS2Runtime>();
+    require(runtime->memory().initialize(), "initialize VSync test");
+    runtime->registerFunction(beginPc, beginVblank);
+    runtime->registerFunction(endPc, finish);
+    runtime->registerFunction(callbackPc, nullptr);
+    continuations = 0;
+    R5900Context context{};
+    context.pc = beginPc;
+    runtime->eeScheduler().reset(runtime->memory().getRDRAM(), context);
+    runtime->eeScheduler().run();
+    require(!continuations && runtime->isStopRequested(), "missing VSync callback silently skipped");
+}
 }
 int main(){try{
     unsigned cases=0;
@@ -28,7 +51,7 @@ int main(){try{
         enabled=mask;compiled=available;callbacks=continuations=0;
         auto rt=std::make_unique<PS2Runtime>();auto c=std::make_unique<R5900Context>();
         require(rt->memory().initialize(),"memory initialization failed");
-        rt->setMissingFunctionPolicy(PS2Runtime::MissingFunctionPolicy::Stop);
+        require(rt->missingFunctionPolicy()==PS2Runtime::MissingFunctionPolicy::Stop,"missing entries must stop by default");
         rt->registerFunction(beginPc,begin);rt->registerFunction(endPc,finish);
         rt->registerFunction(callbackPc,compiled?callback:nullptr);
         c->pc=beginPc;SET_GPR_U32(c.get(),29,0x1FFF000u);
@@ -45,5 +68,6 @@ int main(){try{
         if(missing)require(captured.str().find("101020")!=std::string::npos,"missing IRQ target absent from diagnostic");
         ++cases;
     }
-    std::cout<<"PASS: "<<cases<<" missing/available IRQ cases with enabled/masked delivery: explicit failure, no parent continuation after failure, normal callback and mask semantics\n";return 0;
+    missingVblank();
+    std::cout<<"PASS: "<<cases<<" IRQ cases and missing VSync callback\n";return 0;
 }catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<'\n';return 1;}}

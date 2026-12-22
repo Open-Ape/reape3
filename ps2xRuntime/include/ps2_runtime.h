@@ -239,7 +239,7 @@ inline uint8_t ps2PathWatchExtractByteFromWrite(uint32_t writeAddr, uint32_t wat
 
 // Temporary diagnostic instrumentation (2026-08-03): implemented in
 // ps2_runtime.cpp. Logs writes landing in a specific guest address range
-// being investigated (the PC=0x4391f8 stall). Kept
+// being investigated (see docs/investigation_stall_0x4391f8.md). Kept
 // out-of-line since ps2TraceGuestWrite is inline and called from every
 // generated WRITE8/16/32/64/128 site in the whole codebase.
 void logGuestWriteForDiagnostics(uint32_t guestAddr,
@@ -344,7 +344,7 @@ public:
 
     enum class MissingFunctionPolicy : uint32_t
     {
-        // Strict mode for tests/CI: log the bad target and request the runtime to stop.
+        // Default: log the bad target and request the runtime to stop.
         Stop = 0,
 
         // Debug mode: log once, leave ctx->pc on the bad target, and let the caller unwind.
@@ -386,6 +386,7 @@ public:
     void SignalException(R5900Context *ctx, PS2Exception exception);
 
     void executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint32_t address);
+    uint32_t readVpuStat(const R5900Context *ctx);
     void vu0StartMicroProgram(uint8_t *rdram, R5900Context *ctx, uint32_t address);
 
 public:
@@ -413,6 +414,7 @@ public:
 
     void requestStop();
     bool isStopRequested() const;
+    static uint64_t diagnosticVblankLimit();
 
     EeScheduler &eeScheduler();
     const EeScheduler &eeScheduler() const;
@@ -540,7 +542,7 @@ private:
     uint32_t m_asyncCallbackStackFloor = 0x01F00000u;
     uint32_t m_asyncCallbackStackTop = PS2_RAM_SIZE;
 
-    std::atomic<uint32_t> m_missingFunctionPolicy{static_cast<uint32_t>(MissingFunctionPolicy::ContinueToTarget)};
+    std::atomic<uint32_t> m_missingFunctionPolicy{static_cast<uint32_t>(MissingFunctionPolicy::Stop)};
     std::atomic<bool> m_missingFunctionReported{false};
     std::atomic<bool> m_stopRequested{false};
     DebugUiCallback m_debugUiInitCallback = nullptr;

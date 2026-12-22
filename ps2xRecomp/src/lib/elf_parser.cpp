@@ -1977,6 +1977,42 @@ namespace ps2recomp
         return m_extraFunctions;
     }
 
+    bool ElfParser::addCodeSegment(uint32_t address, const std::vector<uint32_t> &words)
+    {
+        const uint64_t size = static_cast<uint64_t>(words.size()) * sizeof(uint32_t);
+        const uint64_t end = address + size;
+        if (words.empty() || (address & 3u) != 0u || end > 0x100000000ull)
+        {
+            return false;
+        }
+        for (const auto &section : m_sections)
+        {
+            if (address < static_cast<uint64_t>(section.address) + section.size && section.address < end)
+            {
+                return false;
+            }
+        }
+
+        auto data = std::make_unique<uint8_t[]>(static_cast<size_t>(size));
+        std::memcpy(data.get(), words.data(), static_cast<size_t>(size));
+
+        Section section{};
+        std::ostringstream name;
+        name << ".patch." << std::hex << address;
+        section.name = name.str();
+        section.address = address;
+        section.size = static_cast<uint32_t>(size);
+        section.offset = 0;
+        section.isCode = true;
+        section.isData = false;
+        section.isBSS = false;
+        section.isReadOnly = true;
+        section.data = data.get();
+        m_codeSegmentData.push_back(std::move(data));
+        m_sections.push_back(section);
+        return true;
+    }
+
     bool ElfParser::isValidAddress(uint32_t address) const
     {
         for (const auto &section : m_sections)
@@ -2141,6 +2177,7 @@ namespace ps2recomp
         int count = 0;
         int skippedNonExecutable = 0;
         int skippedInvalidRange = 0;
+        int skippedUnaligned = 0;
         std::unordered_set<uint32_t> mapStarts;
         while (std::getline(file, line))
         {
@@ -2162,6 +2199,13 @@ namespace ps2recomp
             {
                 uint32_t start = std::stoul(startStr, nullptr, 0);
                 uint32_t end = std::stoul(endStr, nullptr, 0);
+
+                // Reject partial EE instructions before they can reach the function table.
+                if ((start & 3u) != 0u)
+                {
+                    ++skippedUnaligned;
+                    continue;
+                }
 
                 const Section *section = FindFunctionSectionByAddress(m_sections, start);
                 if (!section)
@@ -2217,6 +2261,11 @@ namespace ps2recomp
                     m_reporter->warning("ghidra-map", "Ignored " + std::to_string(skippedInvalidRange) + " Ghidra function(s) with invalid ranges after section clamping.");
                 }
             }
+            if (skippedUnaligned > 0 && m_reporter)
+            {
+                m_reporter->warning("ghidra-map", "Ignored " + std::to_string(skippedUnaligned) +
+                                    " Ghidra function(s) with unaligned start addresses (expected 4-byte alignment).");
+            }
 
             m_extraFunctions.erase(
                 std::remove_if(m_extraFunctions.begin(), m_extraFunctions.end(),
@@ -2265,11 +2314,14 @@ namespace ps2recomp
             return true;
         }
 
-        if (skippedNonExecutable > 0 || skippedInvalidRange > 0)
+        if (skippedNonExecutable > 0 || skippedInvalidRange > 0 || skippedUnaligned > 0)
         {
             if (m_reporter)
             {
-                m_reporter->warning("ghidra-map", "Loaded 0 functions from Ghidra map after filtering (" + std::to_string(skippedNonExecutable) + " non-executable, " + std::to_string(skippedInvalidRange) + " invalid range).");
+                m_reporter->warning("ghidra-map", "Loaded 0 functions from Ghidra map after filtering (" +
+                                    std::to_string(skippedNonExecutable) + " non-executable, " +
+                                    std::to_string(skippedInvalidRange) + " invalid range, " +
+                                    std::to_string(skippedUnaligned) + " unaligned).");
             }
         }
 

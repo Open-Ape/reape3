@@ -14,11 +14,7 @@
 #include <string>
 #include <vector>
 
-// Ape Escape 3 loads its own MCSERV/MCMAN from the disc into IOP memory. That physical pair talks to the
-// card through SIO2, and the SIO2 emulation has controllers only, so the game always saw "no memory card"
-// and could not save. A memory-card SID owned by a physical module must be served by the host-folder card
-// instead (PS2X_HOST_MEMORY_CARD=0 keeps the physical route), and it must be a usable card: directory
-// listings have to return the real entries, because the game finds its save through sceMcGetDir.
+// Explicit comparison only. Both routes use an isolated profile.
 namespace
 {
     namespace fs = std::filesystem;
@@ -47,7 +43,7 @@ namespace
     }
 
     // A real IOP module whose start routine registers an RPC server on the memory-card SID,
-    // standing in for the disc's MCSERV (same fixture shape as loadAbortRpcIrx in ps2_sif_rpc_tests.cpp).
+    // standing in for the disc's MCSERV (same fixture shape as ae3_sif_wire_regression).
     void loadPhysicalCardServer(PS2Runtime *runtime, uint8_t *ram, R5900Context *ctx)
     {
         constexpr uint32_t base = 0x180000u, stub = base + 0x74u;
@@ -151,7 +147,7 @@ namespace
 
     unsigned hostCardScenario(const fs::path &root)
     {
-        setHostCardEnv("");
+        setHostCardEnv("1");
         auto runtime = std::make_unique<PS2Runtime>();
         auto ctx = std::make_unique<R5900Context>();
         std::vector<uint8_t> ram(PS2_RAM_SIZE, 0);

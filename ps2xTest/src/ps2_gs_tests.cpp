@@ -4,7 +4,9 @@
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_display_aspect.h"
+#include "../../ps2xRuntime/src/lib/ps2_vif1_deferred.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
@@ -25,6 +27,8 @@ using namespace ps2_syscalls;
 
 namespace
 {
+    // The CPU raster tests inspect or reuse the backing allocation directly.
+    // A display snapshot drains any outstanding GS commands before raw access.
     std::atomic<uint32_t> g_gsSyncCallbackHits{0u};
     std::atomic<uint32_t> g_gsSyncCallbackLastTick{0u};
     std::atomic<int32_t> g_gsSyncFirstField{-1};
@@ -676,6 +680,7 @@ void register_ps2_gs_tests()
             setRegU32(ctx, 5, 0u);
             ps2_stubs::sceGsSwapDBuffDc(rdram.data(), &ctx, &runtime);
 
+            runtime.gs().refreshDisplaySnapshot();
             uint32_t clearedPixel = 0u;
             std::memcpy(&clearedPixel, runtime.memory().getGSVRAM(), sizeof(clearedPixel));
             t.Equals(clearedPixel, kClearColor,
@@ -731,6 +736,7 @@ void register_ps2_gs_tests()
             setRegU32(ctx, 5, 0u);
             ps2_stubs::sceGsSwapDBuffDc(rdram.data(), &ctx, &runtime);
 
+            runtime.gs().refreshDisplaySnapshot();
             uint32_t clearedPixel = 0u;
             std::memcpy(&clearedPixel, runtime.memory().getGSVRAM(), sizeof(clearedPixel));
             t.Equals(clearedPixel, kClearColor,
@@ -757,6 +763,7 @@ void register_ps2_gs_tests()
             t.IsTrue(gs.clearFramebufferContext(0u, kCtx0Color),
                      "context-targeted clear should succeed for a configured CT32 framebuffer");
 
+            gs.refreshDisplaySnapshot();
             const uint32_t ctx0Pixel = readReferenceFramePSMCT32Pixel(vram, 0u, 1u, 0u, 1u);
             t.Equals(ctx0Pixel, kCtx0Color,
                      "context-targeted clear should write the requested context even when PRIM.ctxt points elsewhere");
@@ -801,6 +808,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_XYZ3, xyz(0u, 6u));
             gs.writeRegister(GS_REG_XYZ2, xyz(6u, 6u));
 
+            gs.refreshDisplaySnapshot();
             t.Equals(readReferencePSMCT32Pixel(vram, 0u, 1u, 1u, 1u), 0u,
                      "XYZ3 should suppress the completed ABC triangle");
             t.Equals(readReferencePSMCT32Pixel(vram, 0u, 1u, 4u, 4u), kColor,
@@ -835,6 +843,7 @@ void register_ps2_gs_tests()
                 gs.writeRegister(GS_REG_FOG, static_cast<uint64_t>(fog) << 56);
                 gs.writeRegister(GS_REG_XYZ2, 0ull);
 
+                gs.refreshDisplaySnapshot();
                 return readReferencePSMCT32Pixel(vram, 0u, 1u, 0u, 0u);
             };
 
@@ -877,6 +886,7 @@ void register_ps2_gs_tests()
                 gs.writeRegister(GS_REG_PRIM, static_cast<uint64_t>(GS_PRIM_POINT));
                 gs.writeRegister(GS_REG_XYZ2, 0ull);
 
+                gs.refreshDisplaySnapshot();
                 return readReferencePSMCT32Pixel(vram, 0u, 1u, 0u, 0u);
             };
 
@@ -906,6 +916,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x01000000ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
+            gs.refreshDisplaySnapshot();
             uint32_t blendedPixel = 0u;
             std::memcpy(&blendedPixel, vram.data(), sizeof(blendedPixel));
             t.Equals(blendedPixel, 0x013F3F3Fu,
@@ -918,6 +929,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x01000000ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
+            gs.refreshDisplaySnapshot();
             uint32_t pabeBypassedPixel = 0u;
             std::memcpy(&pabeBypassedPixel, vram.data(), sizeof(pabeBypassedPixel));
             t.Equals(pabeBypassedPixel, 0x01000000u,
@@ -930,6 +942,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x80000000ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
+            gs.refreshDisplaySnapshot();
             uint32_t highAlphaPixel = 0u;
             std::memcpy(&highAlphaPixel, vram.data(), sizeof(highAlphaPixel));
             t.Equals(highAlphaPixel, 0x803F3F3Fu,
@@ -952,6 +965,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x01112233ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
+            gs.refreshDisplaySnapshot();
             uint32_t pixelWithoutFba = 0u;
             std::memcpy(&pixelWithoutFba, vram.data(), sizeof(pixelWithoutFba));
             t.Equals(pixelWithoutFba, 0x01112233u,
@@ -964,6 +978,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, 0x01112233ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
+            gs.refreshDisplaySnapshot();
             uint32_t pixelWithFba = 0u;
             std::memcpy(&pixelWithFba, vram.data(), sizeof(pixelWithFba));
             t.Equals(pixelWithFba, 0x81112233u,
@@ -1036,6 +1051,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_UV, kUvRow1);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
+            gs.refreshDisplaySnapshot();
             const uint32_t dstPixel = readReferenceFramePSMCT32Pixel(vram, 150u, 1u, 0u, 0u);
             t.Equals(dstPixel, static_cast<uint32_t>(kSourceColor),
                      "CT32 primitives should land in the same local-memory layout that later CT32 texture sampling expects");
@@ -1107,6 +1123,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_UV, kUv1);
             gs.writeRegister(GS_REG_XYZ2, kXyz1);
 
+            gs.refreshDisplaySnapshot();
             for (uint32_t y = 0u; y < 4u; ++y)
             {
                 for (uint32_t x = 0u; x < 4u; ++x)
@@ -1205,6 +1222,7 @@ void register_ps2_gs_tests()
                             gs.writeRegister(GS_REG_XYZ2, (static_cast<uint64_t>((kDrawY + height) * 16u) << 16) |
                                 ((kDrawX + width) * 16u));
 
+                            gs.refreshDisplaySnapshot();
                             const std::string label = std::string(vertical ? "V" : "U") + " context=" + std::to_string(context) +
                                 " endpoints=" + std::to_string(first) + "," + std::to_string(last) + " span=" + std::to_string(sample.span);
                             bool guardsIntact = true;
@@ -1832,6 +1850,45 @@ void register_ps2_gs_tests()
                      "single-circuit presentation should normalize the last row alpha");
         });
 
+        tc.Run("window texture retains the latched field, tail pixel and transparent padding", [](TestCase &t)
+        {
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE);
+            GSRegisters regs{};
+            regs.pmode = 0x8063; // identical inputs, fixed blend
+            regs.smode2 = 1;
+            regs.dispfb1 = regs.dispfb2 = 511ull | (2ull << 9);
+            regs.display1 = (64ull << 32) | (64ull << 44);
+            regs.display2 = regs.display1 | (1ull << 12); // same source rectangle
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &regs);
+            constexpr uint32_t base = 511u * 32u;
+            gs.WriteVram(GS_PSM_CT32, base, 2, 7, 0, 0x00112233u);
+            gs.WriteVram(GS_PSM_CT32, base, 2, 7, 1, 0x00445566u);
+            gs.WriteVram(GS_PSM_CT32, base, 2, 64, 64, 0x00778899u);
+            for (uint64_t tick : {2ull, 3ull})
+            {
+                gs.latchHostPresentationFrame(tick);
+                std::vector<uint8_t> texture(640u * 512u * 4u, 0xaau);
+                GSHostFrameInfo info{};
+                t.IsTrue(gs.copyLatchedHostTexture(texture, info), "copy texture");
+                t.Equals(info.tick, tick, "same tick as the pixels");
+                auto pixel = [&](size_t x, size_t y) {
+                    uint32_t value;
+                    std::memcpy(&value, texture.data() + (640u * y + x) * 4u, sizeof(value));
+                    return value;
+                };
+                t.Equals(pixel(7, 0), tick == 2 ? 0xff112233u : 0xff445566u, "selected parity");
+                t.Equals(pixel(7, 1), pixel(7, 0), "doubled pair");
+                t.Equals(pixel(64, 64), 0xff778899u, "wrapped tail and unpaired final row");
+                t.Equals(pixel(65, 64), 0u, "right padding");
+                t.Equals(pixel(0, 65), 0u, "bottom padding");
+                texture.pop_back();
+                t.IsTrue(!gs.copyLatchedHostTexture(texture, info) && !info.valid, "reject undersized destination");
+            }
+            gs.WriteVram(GS_PSM_CT32, base, 2, 7, 0, 0x12345678u);
+            t.Equals(gs.ReadVram(GS_PSM_CT32, base, 2, 7, 0), 0x12345678u, "a read drains a short queue without Flush");
+        });
+
         tc.Run("latched host presentation line-doubles interlaced field output", [](TestCase &t)
         {
             std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
@@ -1891,6 +1948,91 @@ void register_ps2_gs_tests()
                      "field presentation should still preserve different source content across field rows");
         });
 
+        tc.Run("PS2X_VIDEO_OUTPUT values select the host presentation lock", [](TestCase &t)
+        {
+            t.IsTrue(gsParseVideoOutput(nullptr) == GSVideoOutput::Auto, "unset means auto");
+            t.IsTrue(gsParseVideoOutput("auto") == GSVideoOutput::Auto, "auto");
+            t.IsTrue(gsParseVideoOutput("480p") == GSVideoOutput::Progressive, "480p");
+            t.IsTrue(gsParseVideoOutput("480i") == GSVideoOutput::Interlaced, "480i");
+            t.IsTrue(gsParseVideoOutput("1080p") == GSVideoOutput::Auto, "unknown values keep auto");
+        });
+
+        // Rows 0..3 of a 640 x height CT32 display at FBP 10, one colour per row; returns those rows as presented.
+        auto presentFourRows = [](uint64_t smode2, uint32_t height, GSVideoOutput mode, uint64_t vsyncTick,
+                                  std::array<uint32_t, 4> &rows, uint32_t &presentedHeight) -> bool
+        {
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GSRegisters regs{};
+            regs.pmode = 0x0001ull;
+            regs.smode2 = smode2;
+            regs.dispfb1 = (10ull << 9) | (static_cast<uint64_t>(GS_PSM_CT32) << 15);
+            regs.display1 = (639ull << 32) | (static_cast<uint64_t>(height - 1u) << 44);
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &regs);
+            const uint32_t colours[4] = {0x000000FFu, 0x0000FF00u, 0x00FF0000u, 0x00FFFF00u};
+            for (uint32_t y = 0; y < 4u; ++y)
+                writeReferencePSMCT32Pixel(vram, 0u, 10u, 0u, y, colours[y]);
+            gsSetVideoOutput(mode);
+            gs.latchHostPresentationFrame(vsyncTick);
+            gsSetVideoOutput(GSVideoOutput::Auto);
+            std::vector<uint8_t> frame;
+            uint32_t width = 0u;
+            presentedHeight = 0u;
+            if (!gs.copyLatchedHostPresentationFrame(frame, width, presentedHeight) || frame.size() < 4u * 640u * 4u)
+                return false;
+            for (uint32_t y = 0; y < 4u; ++y)
+            {
+                const uint8_t *p = frame.data() + static_cast<size_t>(y) * 640u * 4u;
+                rows[y] = p[0] | (p[1] << 8) | (p[2] << 16);
+            }
+            return true;
+        };
+
+        tc.Run("480p presents both fields of an interlaced FIELD-mode display without bob", [&](TestCase &t)
+        {
+            std::array<uint32_t, 4> rows{};
+            uint32_t height = 0u;
+            t.IsTrue(presentFourRows(0x0001ull, 448u, GSVideoOutput::Progressive, 2u, rows, height), "a frame is presented");
+            t.Equals(height, 448u, "display height is kept");
+            t.Equals(rows[0], 0x000000FFu, "row 0 is its own line");
+            t.Equals(rows[1], 0x0000FF00u, "row 1 is its own line (not a copy of row 0)");
+            t.Equals(rows[2], 0x00FF0000u, "row 2 is its own line");
+            t.Equals(rows[3], 0x00FFFF00u, "row 3 is its own line");
+        });
+
+        tc.Run("auto keeps the FIELD-mode bob and progressive output untouched", [&](TestCase &t)
+        {
+            std::array<uint32_t, 4> rows{};
+            uint32_t height = 0u;
+            t.IsTrue(presentFourRows(0x0001ull, 448u, GSVideoOutput::Auto, 2u, rows, height), "a field is presented");
+            t.Equals(rows[0], rows[1], "auto bobs interlaced FIELD mode (even field)");
+            t.Equals(rows[2], rows[3], "auto bobs later rows too");
+            t.IsTrue(presentFourRows(0x0000ull, 448u, GSVideoOutput::Auto, 2u, rows, height), "a frame is presented");
+            t.IsTrue(rows[0] != rows[1], "auto shows a progressive display as it is");
+        });
+
+        tc.Run("480i shows one field of a full-height progressive display per vsync", [&](TestCase &t)
+        {
+            std::array<uint32_t, 4> rows{};
+            uint32_t height = 0u;
+            t.IsTrue(presentFourRows(0x0000ull, 448u, GSVideoOutput::Interlaced, 2u, rows, height), "even field");
+            t.Equals(rows[0], 0x000000FFu, "even field keeps row 0");
+            t.Equals(rows[1], 0x000000FFu, "even field repeats row 0 on row 1");
+            t.Equals(rows[3], 0x00FF0000u, "even field repeats row 2 on row 3");
+            t.IsTrue(presentFourRows(0x0000ull, 448u, GSVideoOutput::Interlaced, 3u, rows, height), "odd field");
+            t.Equals(rows[0], 0x0000FF00u, "odd field repeats row 1 on row 0");
+            t.Equals(rows[1], 0x0000FF00u, "odd field keeps row 1");
+        });
+
+        tc.Run("480i leaves a half-height FRAME-mode field as it is", [&](TestCase &t)
+        {
+            std::array<uint32_t, 4> rows{};
+            uint32_t height = 0u;
+            t.IsTrue(presentFourRows(0x0003ull, 224u, GSVideoOutput::Interlaced, 3u, rows, height), "a field is presented");
+            t.Equals(height, 224u, "field height is kept");
+            t.Equals(rows[0], 0x000000FFu, "row 0 unchanged");
+            t.Equals(rows[1], 0x0000FF00u, "row 1 unchanged");
+        });
         tc.Run("GIF PACKED A+D writes DISPFB1 and DISPLAY1 privileged registers", [](TestCase &t)
         {
             std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
@@ -2099,6 +2241,7 @@ void register_ps2_gs_tests()
                 gs.writeRegister(GS_REG_ST, packSt(s, tVal));
                 gs.writeRegister(GS_REG_XYZ2, (0ull << 0) | (64ull << 16));
 
+                gs.refreshDisplaySnapshot();
                 const uint32_t pixel = readReferencePSMCT32Pixel(vram, 0u, 1u, 1u, 1u);
                 t.Equals(pixel, sample.color,
                          "T4 triangle sampling should fetch the manual-layout atlas texel from the correct 128x128 page");
@@ -2172,6 +2315,7 @@ void register_ps2_gs_tests()
 
             gs.processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
 
+            gs.refreshDisplaySnapshot();
             bool imageOk = true;
             for (uint32_t x = 0; x < 4u && imageOk; ++x)
             {
@@ -2226,6 +2370,7 @@ void register_ps2_gs_tests()
 
             gs.processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
 
+            gs.refreshDisplaySnapshot();
             bool imageOk = true;
             for (uint32_t x = 0; x < 4u && imageOk; ++x)
             {
@@ -2299,6 +2444,7 @@ void register_ps2_gs_tests()
 
             gs.processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
 
+            gs.refreshDisplaySnapshot();
             bool same = true;
             for (uint32_t y = 0; y < 2u && same; ++y)
             {
@@ -2360,6 +2506,7 @@ void register_ps2_gs_tests()
 
             t.Equals(gs.nativeImageUploadCount(), 1ull, "load-image packet should use the native image upload fast path");
 
+            gs.refreshDisplaySnapshot();
             bool same = true;
             for (uint32_t y = 0; y < 2u && same; ++y)
             {
@@ -2635,6 +2782,7 @@ void register_ps2_gs_tests()
             packet.insert(packet.end(), upload.begin(), upload.end());
             gs.processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
 
+            gs.refreshDisplaySnapshot();
             bool aliasOk = true;
             uint32_t badX = 0u;
             uint32_t badY = 0u;
@@ -2793,6 +2941,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_ALPHA_1, 0ull);
             gs.writeRegister(GS_REG_TEX0_1, kTex0);
 
+            gs.refreshDisplaySnapshot();
             // TEX0 loads the palette into the GS CLUT temporary buffer. The
             // source VRAM can subsequently be reused without changing the
             // palette seen by this draw.
@@ -2806,6 +2955,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
+            gs.refreshDisplaySnapshot();
             uint32_t pixel = 0u;
             std::memcpy(&pixel, vram.data(), sizeof(pixel));
             t.Equals(pixel, kExpectedColor,
@@ -2951,6 +3101,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
+            gs.refreshDisplaySnapshot();
             uint32_t pixel = 0u;
             std::memcpy(&pixel, vram.data(), sizeof(pixel));
             t.Equals(pixel, kExpectedColor,
@@ -3013,6 +3164,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
+            gs.refreshDisplaySnapshot();
             uint32_t pixel = 0u;
             std::memcpy(&pixel, vram.data(), sizeof(pixel));
             t.Equals(pixel, kExpectedColor,
@@ -3079,6 +3231,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
+            gs.refreshDisplaySnapshot();
             uint32_t pixel = 0u;
             std::memcpy(&pixel, vram.data(), sizeof(pixel));
             t.Equals(pixel, kExpectedColor,
@@ -3303,6 +3456,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, (16ull << 0) | (16ull << 16));
 
+            gs.refreshDisplaySnapshot();
             uint32_t pixel = 0u;
             std::memcpy(&pixel, vram.data(), sizeof(pixel));
             t.Equals(pixel, kExpectedColor,
@@ -3368,6 +3522,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, (16ull << 0) | (16ull << 16));
 
+            gs.refreshDisplaySnapshot();
             uint32_t pixel = 0u;
             std::memcpy(&pixel, vram.data(), sizeof(pixel));
             t.Equals(pixel, kExpectedColor,
@@ -3443,6 +3598,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_UV, (16ull << 0));
             gs.writeRegister(GS_REG_XYZ2, (32ull << 0) | (16ull << 16));
 
+            gs.refreshDisplaySnapshot();
             const uint32_t redPixel = readReferencePSMCT32Pixel(vram, 0u, 1u, 0u, 0u);
             const uint32_t blackPixel = readReferencePSMCT32Pixel(vram, 0u, 1u, 1u, 0u);
             t.Equals(redPixel, kExpectedRed,
@@ -3508,6 +3664,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, (16ull << 0) | (16ull << 16));
 
+            gs.refreshDisplaySnapshot();
             const uint32_t pixel = readReferencePSMCT32Pixel(vram, 0u, 1u, 0u, 0u);
             t.Equals(pixel, kExpectedPixel,
                      "TCC=0 MODULATE should still use texture RGB while sourcing alpha from the shaded vertex");
@@ -3570,6 +3727,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, (16ull << 0) | (16ull << 16));
 
+            gs.refreshDisplaySnapshot();
             const uint32_t pixel = readReferencePSMCT32Pixel(vram, 0u, 1u, 0u, 0u);
             t.Equals(pixel, kExpectedPixel,
                      "HIGHLIGHT should add the shaded vertex alpha into RGB and accumulate texture plus vertex alpha");
@@ -3632,6 +3790,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, (16ull << 0) | (16ull << 16));
 
+            gs.refreshDisplaySnapshot();
             const uint32_t pixel = readReferencePSMCT32Pixel(vram, 0u, 1u, 0u, 0u);
             t.Equals(pixel, kExpectedPixel,
                      "HIGHLIGHT2 should add the shaded vertex alpha into RGB while preserving the texture alpha");
@@ -3711,6 +3870,7 @@ void register_ps2_gs_tests()
                 gs.writeRegister(GS_REG_ST, packSt(0.0f, 0.0f));
                 gs.writeRegister(GS_REG_XYZ2, (0ull << 0) | (64ull << 16));
 
+                gs.refreshDisplaySnapshot();
                 return readReferencePSMCT32Pixel(vram, 0u, 1u, 1u, 1u);
             };
 
@@ -3792,6 +3952,7 @@ void register_ps2_gs_tests()
                 gs.writeRegister(GS_REG_UV, uv);
                 gs.writeRegister(GS_REG_XYZ2, (32ull << 16));
 
+                gs.refreshDisplaySnapshot();
                 return readReferencePSMCT32Pixel(vram, 0u, 1u, 0u, 0u);
             };
 
@@ -3880,6 +4041,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_RGBAQ, packRgbaq(1.0f));
             gs.writeRegister(GS_REG_XYZ2, (64ull << 16));
 
+            gs.refreshDisplaySnapshot();
             const uint32_t pixel =
                 readReferencePSMCT32Pixel(vram, 0u, 1u, 1u, 1u);
             t.Equals(pixel, kHomogeneousTexel,
@@ -4082,6 +4244,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_XYZF2, makeXyzf(420u, 420u));
             gs.writeRegister(GS_REG_XYZF2, makeXyzf(102u, 420u));
 
+            gs.refreshDisplaySnapshot();
             bool sawFilledRow = false;
             for (uint32_t y = 6u; y <= 26u; ++y)
             {
@@ -4454,6 +4617,7 @@ void register_ps2_gs_tests()
             packetB.insert(packetB.end(), packedB.begin(), packedB.end());
             gs.processGIFPacket(packetB.data(), static_cast<uint32_t>(packetB.size()));
 
+            gs.refreshDisplaySnapshot();
             bool planesMatch = true;
             bool memReadersMatch = true;
             for (uint32_t y = 0; y < kRrh; ++y)
@@ -4519,6 +4683,7 @@ void register_ps2_gs_tests()
             packetT8H.insert(packetT8H.end(), packedT8H.begin(), packedT8H.end());
             gs.processGIFPacket(packetT8H.data(), static_cast<uint32_t>(packetT8H.size()));
 
+            gs.refreshDisplaySnapshot();
             bool t8hByteMatches = true;
             bool t8hMemReaderMatches = true;
             for (uint32_t y = 0; y < kRrh; ++y)
@@ -4613,6 +4778,7 @@ void register_ps2_gs_tests()
             packetMixNibble.insert(packetMixNibble.end(), packedMixNibble.begin(), packedMixNibble.end());
             gs.processGIFPacket(packetMixNibble.data(), static_cast<uint32_t>(packetMixNibble.size()));
 
+            gs.refreshDisplaySnapshot();
             bool mixClobberMatches = true;
             for (uint32_t y = 0; y < kRrh; ++y)
             {
@@ -4707,6 +4873,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
+            gs.refreshDisplaySnapshot();
             uint32_t pixelHL = 0u;
             std::memcpy(&pixelHL, vram.data(), sizeof(pixelHL));
             t.Equals(pixelHL, kExpectedColorA,
@@ -4730,6 +4897,7 @@ void register_ps2_gs_tests()
             gs.writeRegister(GS_REG_UV, 0ull);
             gs.writeRegister(GS_REG_XYZ2, 0ull);
 
+            gs.refreshDisplaySnapshot();
             uint32_t pixelHH = 0u;
             std::memcpy(&pixelHH, vram.data(), sizeof(pixelHH));
             t.Equals(pixelHH, kExpectedColorB,
@@ -4855,5 +5023,179 @@ void register_ps2_gs_tests()
             t.IsTrue(pattern2Ok,
                      "second T4HL transfer to a different DBP should be byte-correct, proving the discarded excess bytes from the first transfer did not leak into subsequent transfer state");
         });
+
+        tc.Run("Host field carries its own tick, display page and logical width", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            auto &memory = runtime.memory();
+            t.IsTrue(memory.initialize() && runtime.syncCoreSubsystems(), "initialize GS");
+            auto &gs = runtime.gs();
+            auto &regs = memory.gs();
+            regs.pmode = 1;
+            auto select = [&](bool wide) {
+                regs.dispfb1 = (wide ? 5ull : 21ull) | (8ull << 9);
+                regs.display1 = (wide ? (4ull << 23) | (2559ull << 32) : (511ull << 32)) | (63ull << 44);
+            };
+            gs.WriteVram(GS_PSM_CT32, 5u * 32u, 8, 0, 0, 0xff000011);
+            gs.WriteVram(GS_PSM_CT32, 21u * 32u, 8, 0, 0, 0xff000022);
+            for (uint64_t tick = 1; tick <= 4; ++tick)
+            {
+                const bool wide = tick % 2 != 0;
+                select(wide);
+                gs.latchHostPresentationFrame(tick);
+                select(!wide); // The EE has programmed the next field before the UI copies this one.
+                std::vector<uint8_t> pixels;
+                GSHostFrameInfo info{};
+                t.IsTrue(gs.copyLatchedHostPresentationFrame(pixels, info), "copy field");
+                t.Equals(info.tick, tick, "published tick");
+                t.Equals(static_cast<uint32_t>(info.displayFbp), wide ? 5u : 21u, "display page");
+                t.Equals(info.width, 512u, "source width");
+                t.Equals(static_cast<uint32_t>(info.logicalWidth), wide ? 640u : 512u, "logical width");
+                t.Equals(pixels.empty() ? 0u : static_cast<uint32_t>(pixels.front()), wide ? 0x11u : 0x22u, "page pixel");
+            }
+        });
+
+        if (ps2x::vif1defer::enabled())
+        {
+            tc.Run("VBlank retires deferred MSCAL before latching the incoming field", [](TestCase &t)
+            {
+                PS2Runtime runtime;
+                auto &memory = runtime.memory();
+                t.IsTrue(memory.initialize() && runtime.syncCoreSubsystems(), "runtime should initialize");
+                runtime.gs().setDebugHistoryPaused(false);
+                memory.gs().pmode = 1;
+                memory.gs().smode2 = 1; // interlaced field mode
+                memory.gs().dispfb1 = 5u | (1u << 9);
+                memory.gs().display1 = (63ull << 32) | (63ull << 44);
+                uint64_t endTick = UINT64_MAX;
+                memory.setVu1MscalCallback([&](uint32_t, uint32_t, uint32_t) {
+                    // Deliberately outlast a host refresh. Only the incoming odd
+                    // field will copy this pixel to the first row.
+                    std::this_thread::sleep_for(std::chrono::milliseconds(35));
+                    runtime.gs().WriteVram(GS_PSM_CT32, 5u * 32u, 1, 0, 1, 0xff563412);
+                    endTick = memory.gs().vsyncTick.load();
+                });
+                runtime.registerFunction(kGsCallbackMainPc, [](uint8_t *ram, R5900Context *ctx, PS2Runtime *rt) {
+                    ctx->pc = kGsCallbackResumePc;
+                    ps2_syscalls::WaitVSyncTick(ram, ctx, rt, -1);
+                });
+                runtime.registerFunction(kGsCallbackResumePc, testGsCallbackResume);
+                R5900Context main{};
+                main.pc = kGsCallbackMainPc;
+                runtime.eeScheduler().reset(memory.getRDRAM(), main);
+                std::vector<uint8_t> mscal{0, 0, 0, 0x14};
+                t.IsTrue(ps2x::vif1defer::tryDefer(memory, mscal), "MSCAL should defer");
+                runtime.eeScheduler().run();
+                t.IsFalse(ps2x::vif1defer::g_pending, "the vblank fence should have retired the job");
+                ps2x::vif1defer::flush(memory);
+                t.Equals(endTick, 0ull, "MSCAL must complete on its submission tick");
+                std::vector<uint8_t> pixels;
+                uint32_t w = 0, h = 0;
+                t.IsTrue(runtime.gs().copyLatchedHostPresentationFrame(pixels, w, h) &&
+                         w == 64 && h == 64 && pixels[0] == 0x12 && pixels[1] == 0x34 && pixels[2] == 0x56,
+                         "the incoming field must include the completed write");
+                const auto history = runtime.gs().getDebugHistory();
+                t.IsTrue(!history.empty() && history.back().kind == GSDebugEventKind::Present &&
+                         history.back().vsyncTick == 1, "the presentation must report the incoming tick");
+            });
+
+            tc.Run("VIF1 status follows the kicking EE invocation through nesting and return", [](TestCase &t)
+            {
+                PS2Runtime runtime;
+                auto &mem = runtime.memory();
+                t.IsTrue(mem.initialize() && runtime.syncCoreSubsystems(), "runtime initialized");
+                auto &ee = runtime.eeScheduler();
+                R5900Context main{};
+                main.vu0_vpu_stat = 0x400u;
+                ee.bindMainContextForSyscall(main, mem.getRDRAM());
+                // D-bit IADDIU, then an ordinary E-bit pair if FBRST.D was not captured.
+                const uint32_t program[] = {0x10010004, 0x100002ff, 0x10020006, 0x400002ff, 0, 0x2ff};
+                std::memcpy(mem.getVU1Code(), program, sizeof(program));
+                auto enter = [&](GuestInvocation call) {
+                    try { ee.invokeCurrent(std::move(call)); }
+                    catch (const EeDispatcherTransfer &) {}
+                };
+                auto kick = [&] {
+                    auto *cpu = ee.currentContext();
+                    cpu->vu0_fbrst = 0x400u;
+                    std::vector<uint8_t> mscal{0, 0, 0, 0x14};
+                    t.IsTrue(ps2x::vif1defer::tryDefer(mem, mscal), "MSCAL should defer");
+                    cpu->vu0_fbrst = 0u;
+                };
+                GuestInvocation outer{};
+                bool done = false;
+                outer.onComplete = [&](const R5900Context &completed, R5900Context &caller) {
+                    t.Equals(completed.vu0_vpu_stat, 0x200u, "outer must see its own D-bit result");
+                    t.Equals(caller.vu0_vpu_stat, 0x400u, "main status must survive");
+                    done = true;
+                    runtime.requestStop();
+                };
+                enter(std::move(outer));
+                kick();
+                GuestInvocation nested{};
+                nested.onComplete = [&](const R5900Context &completed, R5900Context &caller) {
+                    t.Equals(completed.vu0_vpu_stat, 0x200u, "completion must precede callback return");
+                    t.Equals(caller.vu0_vpu_stat, 0x200u, "caller status must precede nesting");
+                };
+                enter(std::move(nested));
+                t.IsFalse(ps2x::vif1defer::g_pending, "retire before invocation storage can move");
+                ps2x::vif1defer::forget(mem);
+                kick();
+                ee.run();
+                t.IsTrue(done, "both invocations must retire");
+                t.IsFalse(ps2x::vif1defer::g_pending, "no completion may outlive its context");
+
+                enter(GuestInvocation{});
+                kick();
+                t.Equals(runtime.readVpuStat(ee.currentContext()), 0x200u, "a status read fences MSCAL");
+                kick();
+                try { ee.exitCurrent(true); }
+                catch (const EeDispatcherTransfer &) {}
+                t.IsFalse(ps2x::vif1defer::g_pending, "exit must retire the last invocation");
+                t.IsTrue(ee.currentContext() == nullptr, "no owner should remain after exit");
+            });
+
+            tc.Run("Deferred VIF1 hooks belong to one runtime", [](TestCase &t)
+            {
+                PS2Memory other;
+                t.IsTrue(other.initialize(), "standalone memory should initialize");
+                {
+                    PS2Runtime runtime;
+                    t.IsTrue(runtime.memory().initialize() && runtime.syncCoreSubsystems(), "runtime should initialize");
+                    std::vector<uint8_t> nop(16);
+                    t.IsTrue(ps2x::vif1defer::tryDefer(other, nop), "standalone VIF1 should defer");
+                    t.IsFalse(ps2x::vif1defer::g_inFlight, "standalone memory must not borrow another EE's worker");
+                    ps2x::vif1defer::flush(other);
+                }
+                t.IsNull(ps2x::vif1defer::g_hooks.user, "destroyed runtimes must release their callbacks");
+            });
+
+            tc.Run("VIF1 propagates a failed full pass and the next runtime can restart", [](TestCase &t)
+            {
+                for (int pass = 0; pass < 2; ++pass)
+                {
+                    PS2Runtime runtime;
+                    auto &mem = runtime.memory();
+                    t.IsTrue(mem.initialize() && runtime.syncCoreSubsystems(), "runtime initialized");
+                    mem.setVu1MscalCallback([](uint32_t, uint32_t, uint32_t) {
+                        throw std::runtime_error("injected VIF1 failure");
+                    });
+                    std::vector<uint8_t> mscal{0, 0, 0, 0x14};
+                    t.IsTrue(ps2x::vif1defer::tryDefer(mem, mscal), "should defer failing MSCAL");
+                    bool caught = false;
+                    try { ps2x::vif1defer::flush(mem); }
+                    catch (const std::runtime_error &e) { caught = std::string(e.what()) == "injected VIF1 failure"; }
+                    t.IsTrue(caught, "EE must receive the original exception");
+                    t.IsFalse(ps2x::vif1defer::g_inFlight || ps2x::vif1defer::g_pending, "failed pass is retired");
+                    t.Equals(ps2x::vif1defer::g_pass, 0, "reset the parser pass");
+                    std::vector<uint8_t> mark{0x34, 0x12, 0, 7};
+                    t.IsTrue(ps2x::vif1defer::tryDefer(mem, mark), "worker must accept the next job");
+                    ps2x::vif1defer::flush(mem);
+                    t.Equals(mem.vif1_regs.mark, 0x1234u, "second job was lost");
+                    std::vector<uint8_t> pending{0, 0, 0, 0x14};
+                    t.IsTrue(ps2x::vif1defer::tryDefer(mem, pending), "teardown with pending work");
+                }
+            });
+        }
     });
 }

@@ -1,3 +1,4 @@
+#include "runtime/ps2_health.h"
 #include "Common.h"
 #include "RPC.h"
 #include "../../ps2_iop_transport.h"
@@ -548,11 +549,9 @@ namespace ps2_syscalls
             // Internal native-handler abort contract: the request was claimed,
             // but its bounded thread did not return. This is not a successful
             // RPC and must never enter fallback dispatch or end callbacks.
-            if (iopResult.handled &&
-                iopResult.serverDispatchPolicy == ps2x::iop::ServerDispatchPolicy::Suppress &&
-                iopResult.callbackPolicy == ps2x::iop::CallbackPolicy::Suppress &&
-                !iopResult.signalCompletion && !iopResult.signalNowaitCompletion)
+            if (PS2IopTransport::aborted(iopResult))
             {
+                ps2x::health::hit("rpc.aborted", sid);
                 {
                     std::lock_guard<std::mutex> lock(g_rpc_mutex);
                     g_rpc_clients[clientPtr].busy = false;
@@ -615,6 +614,8 @@ namespace ps2_syscalls
                 }
             }
 
+            if (!handled)
+                ps2x::health::hit("rpc.unhandled", sid);
             if (receiveBuffer != 0u && receiveSize != 0u)
             {
                 if (handled && resultPointer != 0u && resultPointer != receiveBuffer)
@@ -688,6 +689,7 @@ namespace ps2_syscalls
             }
             if (!runtime->hasFunction(callbackFunction))
             {
+                ps2x::health::hit("ee.missing_callback", callbackFunction);
                 (void)signalRpcCompletionSema(runtime, completionSemaphore);
                 completeClient(parent, false);
                 return;
@@ -695,7 +697,7 @@ namespace ps2_syscalls
 
             GuestInvocation callback{};
             callback.kind = GuestInvocationKind::RpcCallback;
-            callback.context = parent;
+            callback.context = runtime->eeScheduler().captureInvocationContext(parent);
             callback.context.pc = callbackFunction;
             SET_GPR_U32(&callback.context, 4, endParameter);
             SET_GPR_U32(&callback.context, 29, runtime->eeScheduler().invocationStackTop());
@@ -711,7 +713,7 @@ namespace ps2_syscalls
         {
             GuestInvocation invocation{};
             invocation.kind = GuestInvocationKind::RpcCallback;
-            invocation.context = *ctx;
+            invocation.context = runtime->eeScheduler().captureInvocationContext(*ctx);
             invocation.context.pc = guestFunction;
             SET_GPR_U32(&invocation.context, 4, guestA0);
             SET_GPR_U32(&invocation.context, 5, guestA1);

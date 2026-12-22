@@ -65,6 +65,7 @@ namespace ps2x::iop::detail
         [[nodiscard]] RpcResult handleRpcFromIopBuffer(const RpcRequest &request, uint32_t source, IopGuestExecutor &executor);
         void onSifTransfer(const SifTransfer &transfer);
         [[nodiscard]] bool receiveCommand(const void *packet, size_t size);
+        [[nodiscard]] bool hasPendingCommands() const noexcept { return !m_pendingCommands.empty(); }
         void dispatchPendingCommands(IopGuestExecutor &executor);
         void removeServersInRange(uint32_t base, uint32_t size);
 
@@ -101,9 +102,20 @@ namespace ps2x::iop::detail
         std::unordered_map<uint32_t, RpcServer> m_servers;
         std::unordered_map<uint32_t, LoopStack> m_loopStacks;
         std::array<uint32_t, 32> m_sregs{};
-        struct CmdHandler { uint32_t function=0u, argument=0u, gp=0u; };
-        std::unordered_map<uint32_t,CmdHandler> m_cmdHandlers;
-        std::deque<std::vector<uint8_t>> m_pendingCommands;
+        struct CmdHandler
+        {
+            uint32_t function, argument, gp, installer;
+            uint64_t registration;
+        };
+        struct PendingCommand
+        {
+            uint32_t command;
+            uint64_t registration;
+            std::vector<uint8_t> packet;
+        };
+        uint64_t m_registration = 0;
+        std::unordered_map<uint32_t, CmdHandler> m_cmdHandlers;
+        std::deque<PendingCommand> m_pendingCommands;
         uint32_t m_commandPacket=0u;
         uint32_t m_userTable=0u, m_systemTable=0u;
         uint32_t m_userCount=32u, m_systemCount=32u;

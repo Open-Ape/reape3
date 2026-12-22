@@ -31,6 +31,10 @@ namespace ps2recomp
                 std::vector<Section> getSections();
                 std::vector<Relocation> getRelocations();
 
+                // Adds guest code that is not in the ELF as one more code section. Returns false
+                // if the range is empty, not word aligned or overlaps a section.
+                bool addCodeSegment(uint32_t address, const std::vector<uint32_t> &words);
+
                 // Helper methods
                 bool isValidAddress(uint32_t address) const;
                 uint32_t readWord(uint32_t address) const;
@@ -49,6 +53,7 @@ namespace ps2recomp
                 std::vector<Symbol> m_symbols;
                 std::vector<Relocation> m_relocations;
                 std::vector<Function> m_extraFunctions;
+                std::vector<std::unique_ptr<uint8_t[]>> m_codeSegmentData;
                 bool m_hasLoadedGhidraMap = false;
                 RecompilerReporter *m_reporter = nullptr;
                 std::unordered_set<uint32_t> m_ghidraMapStarts;

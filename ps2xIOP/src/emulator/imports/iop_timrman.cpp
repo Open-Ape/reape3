@@ -54,6 +54,7 @@ namespace ps2x::iop::detail
             m_timers[i].maxPrescale = kMaxPrescales[i];
             m_timers[i].irq = kIrqs[i];
         }
+        m_nextEventCycle = UINT64_MAX;
         m_holdMode = 0u;
         m_servicing = false;
     }
@@ -117,7 +118,10 @@ namespace ps2x::iop::detail
         timer.compareCycle = UINT64_MAX;
         timer.overflowCycle = UINT64_MAX;
         if (!timer.running)
+        {
+            refreshNextEvent();
             return;
+        }
 
         const uint64_t current = counterValue(timer, currentCycle);
         timer.counterBase = static_cast<uint32_t>(current);
@@ -141,6 +145,7 @@ namespace ps2x::iop::detail
                 delta = modulus;
             timer.overflowCycle = currentCycle + ticksToCycles(timer, delta);
         }
+        refreshNextEvent();
     }
 
     void IopTimrman::stop(Timer &timer, uint64_t currentCycle) noexcept
@@ -151,6 +156,7 @@ namespace ps2x::iop::detail
         timer.liveMode = 0u;
         timer.compareCycle = UINT64_MAX;
         timer.overflowCycle = UINT64_MAX;
+        refreshNextEvent();
     }
 
     bool IopTimrman::dispatchImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle)
@@ -215,6 +221,7 @@ namespace ps2x::iop::detail
                 timer->width = width;
                 timer->maxPrescale = maxPrescale;
                 timer->irq = irq;
+                refreshNextEvent();
             }
             setV0(0u);
             return true;
@@ -416,7 +423,7 @@ namespace ps2x::iop::detail
 
     void IopTimrman::serviceDue(uint64_t currentCycle, IopGuestExecutor &executor)
     {
-        if (m_servicing)
+        if (m_servicing || currentCycle < m_nextEventCycle)
             return;
         m_servicing = true;
         struct ServiceGuard
@@ -438,6 +445,8 @@ namespace ps2x::iop::detail
             const Callback callback = compareDue ? timer.compareCallback : timer.overflowCallback;
             timer.compareCycle = UINT64_MAX;
             timer.overflowCycle = UINT64_MAX;
+            // The callback may re-enter the scheduler or change any timer.
+            refreshNextEvent();
             const uint32_t result = callback.function != 0u
                                         ? executor.executeGuestFunctionWithBudget(callback.function,
                                                                                   callback.common,
@@ -460,17 +469,16 @@ namespace ps2x::iop::detail
             timer.counterBaseCycle = currentCycle;
             schedule(timer, currentCycle);
         }
-
     }
 
-    uint64_t IopTimrman::nextEventCycle(uint64_t fallback) const noexcept
+    void IopTimrman::refreshNextEvent() noexcept
     {
-        uint64_t next = fallback;
+        uint64_t next = UINT64_MAX;
         for (const Timer &timer : m_timers)
         {
             next = std::min(next, timer.compareCycle);
             next = std::min(next, timer.overflowCycle);
         }
-        return next;
+        m_nextEventCycle = next;
     }
 }

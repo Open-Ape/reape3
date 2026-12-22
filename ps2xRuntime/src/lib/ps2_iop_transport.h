@@ -9,6 +9,16 @@
 class PS2IopTransport
 {
 public:
+    // A bounded physical handler that did not return owns the request but
+    // publishes neither a server fallback nor any form of completion.
+    [[nodiscard]] static bool aborted(const ps2x::iop::RpcResult &result) noexcept
+    {
+        return result.handled &&
+               result.serverDispatchPolicy == ps2x::iop::ServerDispatchPolicy::Suppress &&
+               result.callbackPolicy == ps2x::iop::CallbackPolicy::Suppress &&
+               !result.signalCompletion && !result.signalNowaitCompletion;
+    }
+
     [[nodiscard]] static bool receiveCommand(PS2Runtime *runtime, const void *packet, size_t size)
     {
         return runtime && runtime->m_iopSubsystem->receiveSifCommand(packet,size);

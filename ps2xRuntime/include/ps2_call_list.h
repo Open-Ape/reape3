@@ -242,49 +242,6 @@
     X(sceSifLoadModule)                       \
     X(sceSifSendCmd)                          \
     X(sceVu0ecossin)                          \
-    X(mcCallMessageTypeSe)                    \
-    X(mcCheckReadStartConfigFile)             \
-    X(mcCheckReadStartSaveFile)               \
-    X(mcCheckWriteStartConfigFile)            \
-    X(mcCheckWriteStartSaveFile)              \
-    X(mcCreateConfigInit)                     \
-    X(mcCreateFileSelectWindow)               \
-    X(mcCreateIconInit)                       \
-    X(mcCreateSaveFileInit)                   \
-    X(mcDispFileName)                         \
-    X(mcDispFileNumber)                       \
-    X(mcDispWindowCurSol)                     \
-    X(mcDispWindowFoundtion)                  \
-    X(mcDisplayFileSelectWindow)              \
-    X(mcDisplaySelectFileInfo)                \
-    X(mcDisplaySelectFileInfoMesCount)        \
-    X(mcGetConfigCapacitySize)                \
-    X(mcGetFileSelectWindowCursol)            \
-    X(mcGetFreeCapacitySize)                  \
-    X(mcGetIconCapacitySize)                  \
-    X(mcGetIconFileCapacitySize)              \
-    X(mcGetPortSelectDirInfo)                 \
-    X(mcGetSaveFileCapacitySize)              \
-    X(mcGetStringEnd)                         \
-    X(mcMoveFileSelectWindowCursor)           \
-    X(mcNewCreateConfigFile)                  \
-    X(mcNewCreateIcon)                        \
-    X(mcNewCreateSaveFile)                    \
-    X(mcReadIconData)                         \
-    X(mcReadStartConfigFile)                  \
-    X(mcReadStartSaveFile)                    \
-    X(mcSelectFileInfoInit)                   \
-    X(mcSelectSaveFileCheck)                  \
-    X(mcSetFileSelectWindowCursol)            \
-    X(mcSetFileSelectWindowCursolInit)        \
-    X(mcSetStringSaveFile)                    \
-    X(mcSetTyepWriteMode)                     \
-    X(mcWriteIconData)                        \
-    X(mcWriteStartConfigFile)                 \
-    X(mcWriteStartSaveFile)                   \
-    X(mceGetInfoApdx)                         \
-    X(mceIntrReadFixAlign)                    \
-    X(mceStorePwd)                            \
     X(sceCdApplyNCmd)                         \
     X(sceCdBreak)                             \
     X(sceCdCallback)                          \
@@ -418,27 +375,6 @@
     X(sceIpuStopDMA)                          \
     X(sceIpuSync)                             \
     X(sceLseek)                               \
-    X(sceMcChangeThreadPriority)              \
-    X(sceMcChdir)                             \
-    X(sceMcClose)                             \
-    X(sceMcDelete)                            \
-    X(sceMcEnd)                               \
-    X(sceMcFlush)                             \
-    X(sceMcFormat)                            \
-    X(sceMcGetDir)                            \
-    X(sceMcGetEntSpace)                       \
-    X(sceMcGetInfo)                           \
-    X(sceMcGetSlotMax)                        \
-    X(sceMcInit)                              \
-    X(sceMcMkdir)                             \
-    X(sceMcOpen)                              \
-    X(sceMcRead)                              \
-    X(sceMcRename)                            \
-    X(sceMcSeek)                              \
-    X(sceMcSetFileInfo)                       \
-    X(sceMcSync)                              \
-    X(sceMcUnformat)                          \
-    X(sceMcWrite)                             \
     X(sceMpegAddBs)                           \
     X(sceMpegAddCallback)                     \
     X(sceMpegAddStrCallback)                  \

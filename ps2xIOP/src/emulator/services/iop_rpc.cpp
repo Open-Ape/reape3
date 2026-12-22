@@ -219,7 +219,7 @@ namespace ps2x::iop::detail
             const uint32_t command=cpu.gpr[4], index=command&0x7FFFFFFFu;
             const uint32_t count=(command&0x80000000u) ? m_systemCount : m_userCount;
             if (index>=count || !m_memory.ownsRamRange(cpu.gpr[5],8u)) {setV0(0xFFFFFFFFu);return true;}
-            m_cmdHandlers[command]={cpu.gpr[5],cpu.gpr[6],cpu.gpr[28]};
+            m_cmdHandlers[command] = {cpu.gpr[5], cpu.gpr[6], cpu.gpr[28], cpu.pc, ++m_registration};
             setV0(0u);
             return true;
         }
@@ -357,9 +357,24 @@ namespace ps2x::iop::detail
         }
             setV0(0);
             return true;
-        case 23:
-            setV0(0);
+        case 23: // Blocking sceSifGetOtherData(rd, eeSource, iopDestination, bytes, mode)
+        {
+            const uint32_t size = cpu.gpr[7];
+            const uint32_t destination = cpu.gpr[6];
+            const uint32_t sp = cpu.gpr[29];
+            if (!IopMemory::isRamRange(sp, 20) || (m_memory.read32(sp + 16) & 1u) ||
+                !IopMemory::isRamRange(destination, size))
+            {
+                setV0(0xFFFFFFFFu);
+                return true;
+            }
+            // Stage the complete EE read before exposing any bytes to the IOP.
+            std::vector<uint8_t> data(size);
+            const bool ok = m_host.readGuest(cpu.gpr[5], data.data(), size) &&
+                            m_memory.writeRam(destination, data.data(), size);
+            setV0(ok ? 0u : 0xFFFFFFFEu);
             return true;
+        }
         case 24: // RemoveRpc
         {
             const uint32_t serverData = cpu.gpr[4];
@@ -519,30 +534,39 @@ namespace ps2x::iop::detail
             m_sregs[words[4]] = words[5];
             return true;
         }
-        if (m_cmdHandlers.find(words[2])!=m_cmdHandlers.end() && m_pendingCommands.size()<64u)
-        {
-            const auto *bytes=static_cast<const uint8_t*>(packet);
-            m_pendingCommands.emplace_back(bytes,bytes+size);
-            return true;
-        }
-        return false;
+        const auto handler = m_cmdHandlers.find(words[2]);
+        if (handler == m_cmdHandlers.end() || m_pendingCommands.size() >= 64u)
+            return false;
+        const auto *bytes = static_cast<const uint8_t *>(packet);
+        m_pendingCommands.push_back({words[2], handler->second.registration, {bytes, bytes + size}});
+        return true;
     }
 
     void IopRpcBridge::dispatchPendingCommands(IopGuestExecutor &executor)
     {
-        if (m_pendingCommands.empty()) return;
-        if (m_commandPacket==0u) m_commandPacket=m_memory.allocate(112u,16u);
-        if (m_commandPacket==0u) return;
-        // One command per scheduler boundary; actual IOP instructions handle it.
-        const auto packet=std::move(m_pendingCommands.front());
-        m_pendingCommands.pop_front();
-        uint32_t command=0u;
-        std::memcpy(&command,packet.data()+8u,4u);
-        const auto found=m_cmdHandlers.find(command);
-        if (found==m_cmdHandlers.end()) return;
-        const CmdHandler handler=found->second;
-        if (!m_memory.writeRam(m_commandPacket,packet.data(),packet.size())) return;
-        (void)executor.executeGuestFunctionWithBudget(handler.function,m_commandPacket,handler.argument,0u,0u,handler.gp,100000u);
+        // A command number can be rebound even to the same entry and GP.
+        // Discard retired packets without delaying the next live command.
+        while (!m_pendingCommands.empty())
+        {
+            auto &pending = m_pendingCommands.front();
+            const auto found = m_cmdHandlers.find(pending.command);
+            if (found == m_cmdHandlers.end() || found->second.registration != pending.registration)
+            {
+                m_pendingCommands.pop_front();
+                continue;
+            }
+            if (m_commandPacket == 0u)
+                m_commandPacket = m_memory.allocate(112u, 16u);
+            if (m_commandPacket == 0u)
+                return;
+            const auto handler = found->second;
+            const bool copied = m_memory.writeRam(m_commandPacket, pending.packet.data(), pending.packet.size());
+            m_pendingCommands.pop_front();
+            if (copied)
+                (void)executor.executeGuestFunctionWithBudget(handler.function, m_commandPacket, handler.argument,
+                                                              0u, 0u, handler.gp, 100000u);
+            return;
+        }
     }
 
     void IopRpcBridge::onSifTransfer(const SifTransfer &transfer)
@@ -556,10 +580,20 @@ namespace ps2x::iop::detail
 
     void IopRpcBridge::removeServersInRange(uint32_t base, uint32_t size)
     {
+        const auto owned = [base, size](uint32_t address) {
+            const uint32_t physical = IopMemory::physicalAddress(address);
+            return physical >= base && physical - base < size;
+        };
+        std::erase_if(m_cmdHandlers, [&](const auto &entry) {
+            return owned(entry.second.function) || owned(entry.second.installer);
+        });
+        std::erase_if(m_pendingCommands, [&](const PendingCommand &pending) {
+            const auto handler = m_cmdHandlers.find(pending.command);
+            return handler == m_cmdHandlers.end() || handler->second.registration != pending.registration;
+        });
         for (auto server = m_servers.begin(); server != m_servers.end();)
         {
-            const uint32_t function = IopMemory::physicalAddress(server->second.function);
-            if (function >= base && function < base + size)
+            if (owned(server->second.function))
                 server = m_servers.erase(server);
             else
                 ++server;

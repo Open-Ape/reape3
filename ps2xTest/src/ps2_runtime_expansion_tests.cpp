@@ -315,6 +315,39 @@ void register_ps2_runtime_expansion_tests()
 {
     MiniTest::Case("PS2RuntimeExpansion", [](TestCase &tc)
     {
+        tc.Run("PINTEH and PHMADH use each signed pair and both accumulator banks", [](TestCase &t)
+        {
+            const __m128i a = _mm_setr_epi16(1, -2, 3, -4, 5, -6, 7, -8);
+            const __m128i b = _mm_setr_epi16(2, 3, 4, 5, 6, 7, 8, 9);
+            const auto lanes = PS2_PINTEH(a, b);
+            const auto expected = _mm_setr_epi16(2, 1, 4, 3, 6, 5, 8, 7);
+            t.Equals(_mm_movemask_epi8(_mm_cmpeq_epi8(lanes, expected)), 0xFFFF, "even rt,rs halfwords");
+
+            R5900Context ctx{};
+            ctx.r[1] = a;
+            ctx.r[2] = b;
+            Ps2Phmadh(&ctx, 1, ctx.r[1], ctx.r[2]);
+            const auto sums = _mm_setr_epi32(-4, -8, -12, -16);
+            t.Equals(_mm_movemask_epi8(_mm_cmpeq_epi8(ctx.r[1], sums)), 0xFFFF, "rd may alias rs");
+            t.Equals(ctx.lo,  0xFFFFFFFAFFFFFFFCull, "LO holds sum 0 and odd product 0");
+            t.Equals(ctx.hi,  0xFFFFFFECFFFFFFF8ull, "HI holds sum 1 and odd product 1");
+            t.Equals(ctx.lo1, 0xFFFFFFD6FFFFFFF4ull, "LO1 holds sum 2 and odd product 2");
+            t.Equals(ctx.hi1, 0xFFFFFFB8FFFFFFF0ull, "HI1 holds sum 3 and odd product 3");
+            Ps2Phmadh(&ctx, 0, a, _mm_setzero_si128());
+            t.Equals(ctx.lo | ctx.hi | ctx.lo1 | ctx.hi1, uint64_t{0}, "rd zero still replaces HI/LO");
+        });
+
+        tc.Run("MTSA and MFSA convert bytes to and from the internal bit count", [](TestCase &t)
+        {
+            R5900Decoder decoder;
+            const std::vector<Section> sections;
+            CodeGenerator gen({}, sections);
+            const auto put = gen.translateInstruction(decoder.decodeInstruction(0x1000, 0x00200029));
+            const auto get = gen.translateInstruction(decoder.decodeInstruction(0x1004, 0x00001828));
+            t.IsTrue(put.find("(GPR_U32(ctx, 1) & 15u) << 3") != std::string::npos, "mask before scaling");
+            t.IsTrue(get.find("ctx->sa >> 3") != std::string::npos, "MFSA returns bytes");
+        });
+
         tc.Run("differential decoder/codegen gpr-write contract for MULT and DIV families", [](TestCase &t)
         {
             R5900Decoder decoder;
@@ -1208,6 +1241,74 @@ void register_ps2_runtime_expansion_tests()
             _mm_storeu_si128(reinterpret_cast<__m128i *>(vf1Words),
                              _mm_castps_si128(ctx.vu0_vf[1]));
             t.Equals(vf1Words[0], expected, "RNEXT should expose the same R value through VF1.x");
+        });
+
+        tc.Run("EE macro-mode R helpers give the same random stream as the VU0 micro interpreter", [](TestCase &t)
+        {
+            // The game's random-vector routine at 0x359DE4 (RINIT R, vf2x; RNEXT x3 into each of
+            // vf1.x/y/z/w; RGET.x vf2), followed by RXOR R, vf3y and RNEXT.xyzw vf4. COP2 macro and
+            // VU lower encodings share the low 25 bits, so the micro program runs the same words.
+            const uint32_t words[] = {
+                0x4A00143Eu,
+                0x4B01043Cu, 0x4B01043Cu, 0x4B01043Cu, 0x4A81043Cu, 0x4A81043Cu, 0x4A81043Cu,
+                0x4A41043Cu, 0x4A41043Cu, 0x4A41043Cu, 0x4A21043Cu, 0x4A21043Cu, 0x4A21043Cu,
+                0x4B02043Du,
+                0x4A201C3Fu, // RXOR R, vf3y
+                0x4BE4043Cu, // RNEXT.xyzw vf4
+            };
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "PS2Memory initialize should succeed");
+            t.IsTrue(runtime.syncCoreSubsystems(), "runtime core subsystems should bind");
+            uint8_t *const code = runtime.memory().getVU0Code();
+            std::memset(code, 0, PS2_VU0_CODE_SIZE);
+            constexpr uint32_t kVuUpperNop = 0x000002FFu;
+            constexpr uint32_t kVuUpperEndNop = 0x400002FFu;
+            const uint32_t count = static_cast<uint32_t>(sizeof(words) / sizeof(words[0]));
+            for (uint32_t i = 0; i < count; ++i)
+                writeVuInstructionPair(code, i * 8u, (0x40u << 25) | (words[i] & 0x01FFFFFFu),
+                                       i + 1u == count ? kVuUpperEndNop : kVuUpperNop);
+            writeVuInstructionPair(code, count * 8u, 0u, kVuUpperNop);
+
+            R5900Context micro{};
+            micro.vu0_r = ps2_vu_r_make(0u);
+            micro.vu0_vf[1] = _mm_set_ps(7.0f, 6.0f, 5.0f, 4.0f);
+            micro.vu0_vf[2] = _mm_castsi128_ps(_mm_set_epi32(0, 0, 0, static_cast<int32_t>(0xC0A5F00Du)));
+            micro.vu0_vf[3] = _mm_castsi128_ps(_mm_set_epi32(0, 0, 0x00123456, 0));
+            micro.vu0_vf[4] = _mm_set1_ps(-3.0f);
+            R5900Context macro = micro;
+            runtime.executeVU0Microprogram(runtime.memory().getRDRAM(), &micro, 0u);
+
+            // What the translated EE code does for the same instructions.
+            const __m128 x = _mm_castsi128_ps(_mm_set_epi32(0, 0, 0, -1));
+            const __m128 y = _mm_castsi128_ps(_mm_set_epi32(0, 0, -1, 0));
+            const __m128 z = _mm_castsi128_ps(_mm_set_epi32(0, -1, 0, 0));
+            const __m128 w = _mm_castsi128_ps(_mm_set_epi32(-1, 0, 0, 0));
+            const __m128 all = _mm_castsi128_ps(_mm_set1_epi32(-1));
+            macro.vu0_r = ps2_vu_rinit(macro.vu0_vf[2], 0);
+            for (const __m128 mask : {x, x, x, y, y, y, z, z, z, w, w, w})
+            {
+                macro.vu0_r = ps2_vu_rnext(macro.vu0_r);
+                macro.vu0_vf[1] = _mm_blendv_ps(macro.vu0_vf[1], macro.vu0_r, mask);
+            }
+            macro.vu0_vf[2] = _mm_blendv_ps(macro.vu0_vf[2], macro.vu0_r, x);
+            macro.vu0_r = ps2_vu_rxor(macro.vu0_r, macro.vu0_vf[3], 1);
+            macro.vu0_r = ps2_vu_rnext(macro.vu0_r);
+            macro.vu0_vf[4] = _mm_blendv_ps(macro.vu0_vf[4], macro.vu0_r, all);
+
+            for (int reg : {1, 2, 4})
+            {
+                alignas(16) uint32_t a[4]{}, b[4]{};
+                _mm_store_si128(reinterpret_cast<__m128i *>(a), _mm_castps_si128(macro.vu0_vf[reg]));
+                _mm_store_si128(reinterpret_cast<__m128i *>(b), _mm_castps_si128(micro.vu0_vf[reg]));
+                for (int lane = 0; lane < 4; ++lane)
+                    t.Equals(a[lane], b[lane], "macro and micro VF" + std::to_string(reg) + " lane " + std::to_string(lane));
+            }
+            t.Equals(ps2_vu_r_bits(macro.vu0_r), ps2_vu_r_bits(micro.vu0_r), "macro and micro R");
+            alignas(16) uint32_t vf1[4]{};
+            _mm_store_si128(reinterpret_cast<__m128i *>(vf1), _mm_castps_si128(macro.vu0_vf[1]));
+            for (int lane = 0; lane < 4; ++lane)
+                t.IsTrue(vf1[lane] >= 0x3F800000u && vf1[lane] <= 0x3FFFFFFFu, "RNEXT values are floats in [1, 2)");
+            t.IsTrue(vf1[0] != vf1[1] && vf1[1] != vf1[2] && vf1[2] != vf1[3], "each field gets a new value");
         });
 
         tc.Run("VU0 direct MicroMem writes invalidate the fixed decode cache", [](TestCase &t)

@@ -8,6 +8,22 @@
 
 namespace ps2recomp
 {
+    namespace
+    {
+        std::string vuDestMask(uint8_t dest)
+        {
+            return fmt::format("_mm_castsi128_ps(_mm_set_epi32({}, {}, {}, {}))",
+                               (dest & 0x1) ? -1 : 0, (dest & 0x2) ? -1 : 0, (dest & 0x4) ? -1 : 0, (dest & 0x8) ? -1 : 0);
+        }
+
+        // VU0 data memory as the EE sees it. Macro-mode VLQI/VSQI/VLQD/VSQD address it in quadwords.
+        // Only VI0-VI15 exist, so callers pass a 4-bit index.
+        std::string vu0DataAddress(uint8_t vi)
+        {
+            return fmt::format("(0x11004000u + ((uint32_t)(ctx->vi[{}] & 0xFFu) << 4))", vi);
+        }
+    }
+
     std::string CodeGenerator::translateVU_VADD_Field(const Instruction &inst)
     {
         uint8_t vfd = inst.sa;
@@ -162,37 +178,20 @@ namespace ps2recomp
             target_byte_addr, target_byte_addr);
     }
 
-    std::string CodeGenerator::translateVU_VCALLMSR(const Instruction &inst)
+    std::string CodeGenerator::translateVU_VCALLMSR(const Instruction &)
     {
-        // VCALLMSR calls a VU0 microprogram at address stored in integer register
-        uint8_t vis_reg_idx = inst.rd; // Source integer register (vis)
-
-        return fmt::format(
-            "{{ "
-            "    uint16_t instr_index = ctx->vi[{}] & 0x1FF; "             // Get instruction index from VI[IS], mask to 9 bits
-            "    uint32_t target_byte_addr = (uint32_t)instr_index << 3; " // Convert to byte address
-            "    ctx->vu0_pc = target_byte_addr; "
-            "    runtime->vu0StartMicroProgram(rdram, ctx, target_byte_addr); "
-            "}}",
-            vis_reg_idx);
+        // VI27 denotes CMSAR0. Like VCALLMS, wrap the instruction index to 4 KiB.
+        return "{ ctx->vu0_pc = (ctx->vu0_cmsar0 & 0x1FFu) << 3; "
+               "runtime->vu0StartMicroProgram(rdram, ctx, ctx->vu0_pc); }";
     }
 
     std::string CodeGenerator::translateVU_VRNEXT(const Instruction &inst)
     {
-        return fmt::format(
-            "{{\n"
-            "    uint32_t r_vals[4];\n"
-            "    _mm_storeu_si128((__m128i*)r_vals, _mm_castps_si128(ctx->vu0_r));\n"
-            "\n"
-            "    // Simple LFSR-based random number generation (PS2-like behavior)\n"
-            "    uint32_t feedback = r_vals[0] ^ (r_vals[0] << 13) ^ (r_vals[1] >> 19) ^ (r_vals[2] << 7);\n"
-            "    r_vals[0] = r_vals[1];\n"
-            "    r_vals[1] = r_vals[2];\n"
-            "    r_vals[2] = r_vals[3];\n"
-            "    r_vals[3] = feedback;\n"
-            "\n"
-            "    ctx->vu0_r = _mm_castsi128_ps(_mm_loadu_si128((__m128i*)r_vals));\n"
-            "}}");
+        // VRNEXT.dest ft, R: advance R, then write it to the ft fields (VF0 stays constant).
+        if (inst.rt == 0)
+            return "ctx->vu0_r = ps2_vu_rnext(ctx->vu0_r);";
+        return fmt::format("{{ ctx->vu0_r = ps2_vu_rnext(ctx->vu0_r); ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], ctx->vu0_r, {}); }}",
+                           inst.rt, inst.rt, vuDestMask(inst.vectorInfo.vectorField));
     }
 
     std::string CodeGenerator::translateVU_VMADD_Field(const Instruction &inst)
@@ -767,120 +766,76 @@ namespace ps2recomp
 
     std::string CodeGenerator::translateVU_VLQI(const Instruction &inst)
     {
-        uint8_t vis = inst.rd;
-        uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ uint32_t addr = ((uint32_t)(ctx->vi[{}] & 0x3FF)) << 4; "
-                           "__m128 res = _mm_castsi128_ps(READ128(addr)); "
-                           "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
-                           "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); "
-                           "ctx->vi[{}] = (ctx->vi[{}] + 1) & 0x3FF; }}",
-                           vis,
-                           (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0,
-                           (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0,
-                           inst.rt, inst.rt,
-                           vis, vis);
+        // VLQI.dest ft, (is++): load from VU0 data memory, then increment is. VF0 and VI0 stay constant.
+        const uint8_t ft = inst.rt, is = inst.rd & 0xF;
+        std::string out = fmt::format("{{ const uint32_t addr = {}; ", vu0DataAddress(is));
+        if (ft != 0)
+            out += fmt::format("ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], _mm_castsi128_ps(READ128(addr)), {}); ",
+                               ft, ft, vuDestMask(inst.vectorInfo.vectorField));
+        else
+            out += "(void)addr; ";
+        if (is != 0)
+            out += fmt::format("ctx->vi[{}] = (uint16_t)(ctx->vi[{}] + 1u); ", is, is);
+        return out + "}";
     }
 
     std::string CodeGenerator::translateVU_VSQI(const Instruction &inst)
     {
-        uint8_t vis = inst.rd;
-        uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ uint32_t addr = ((uint32_t)(ctx->vi[{}] & 0x3FF)) << 4; "
-                           "__m128i old_val = READ128(addr); "
-                           "__m128 res = _mm_blendv_ps(_mm_castsi128_ps(old_val), ctx->vu0_vf[{}], _mm_castsi128_ps(_mm_set_epi32({}, {}, {}, {}))); "
-                           "WRITE128(addr, _mm_castps_si128(res)); "
-                           "ctx->vi[{}] = (ctx->vi[{}] + 1) & 0x3FF; }}",
-                           vis,
-                           inst.rt,
-                           (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0,
-                           (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0,
-                           vis, vis);
+        // VSQI.dest fs, (it++): fs is bits 11-15 and it is bits 16-20. Store to VU0 data memory, then increment it.
+        const uint8_t fs = inst.rd, it = inst.rt & 0xF;
+        std::string out = fmt::format("{{ const uint32_t addr = {}; "
+                                      "WRITE128(addr, _mm_castps_si128(_mm_blendv_ps(_mm_castsi128_ps(READ128(addr)), ctx->vu0_vf[{}], {}))); ",
+                                      vu0DataAddress(it), fs, vuDestMask(inst.vectorInfo.vectorField));
+        if (it != 0)
+            out += fmt::format("ctx->vi[{}] = (uint16_t)(ctx->vi[{}] + 1u); ", it, it);
+        return out + "}";
     }
 
     std::string CodeGenerator::translateVU_VLQD(const Instruction &inst)
     {
-        uint8_t vis = inst.rd;
-        uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ ctx->vi[{}] = (ctx->vi[{}] - 1) & 0x3FF; "
-                           "uint32_t addr = ((uint32_t)(ctx->vi[{}] & 0x3FF)) << 4; "
-                           "__m128 res = _mm_castsi128_ps(READ128(addr)); "
-                           "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
-                           "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",
-                           vis, vis,
-                           vis,
-                           (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0,
-                           (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0,
-                           inst.rt, inst.rt);
+        // VLQD.dest ft, (--is): decrement is, then load from VU0 data memory. VF0 and VI0 stay constant.
+        const uint8_t ft = inst.rt, is = inst.rd & 0xF;
+        std::string out = "{ ";
+        if (is != 0)
+            out += fmt::format("ctx->vi[{}] = (uint16_t)(ctx->vi[{}] - 1u); ", is, is);
+        if (ft != 0)
+            out += fmt::format("ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], _mm_castsi128_ps(READ128({})), {}); ",
+                               ft, ft, vu0DataAddress(is), vuDestMask(inst.vectorInfo.vectorField));
+        return out + "}";
     }
 
     std::string CodeGenerator::translateVU_VSQD(const Instruction &inst)
     {
-        uint8_t vis = inst.rd;
-        uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ ctx->vi[{}] = (ctx->vi[{}] - 1) & 0x3FF; "
-                           "uint32_t addr = ((uint32_t)(ctx->vi[{}] & 0x3FF)) << 4; "
-                           "__m128i old_val = READ128(addr); "
-                           "__m128 res = _mm_blendv_ps(_mm_castsi128_ps(old_val), ctx->vu0_vf[{}], _mm_castsi128_ps(_mm_set_epi32({}, {}, {}, {}))); "
-                           "WRITE128(addr, _mm_castps_si128(res)); }}",
-                           vis, vis,
-                           vis,
-                           inst.rt,
-                           (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0,
-                           (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0);
+        // VSQD.dest fs, (--it): fs is bits 11-15 and it is bits 16-20. Decrement it, then store to VU0 data memory.
+        const uint8_t fs = inst.rd, it = inst.rt & 0xF;
+        std::string out = "{ ";
+        if (it != 0)
+            out += fmt::format("ctx->vi[{}] = (uint16_t)(ctx->vi[{}] - 1u); ", it, it);
+        out += fmt::format("const uint32_t addr = {}; "
+                           "WRITE128(addr, _mm_castps_si128(_mm_blendv_ps(_mm_castsi128_ps(READ128(addr)), ctx->vu0_vf[{}], {}))); ",
+                           vu0DataAddress(it), fs, vuDestMask(inst.vectorInfo.vectorField));
+        return out + "}";
     }
 
     std::string CodeGenerator::translateVU_VRGET(const Instruction &inst)
     {
-        uint8_t dest_mask = inst.vectorInfo.vectorField;
-        uint8_t ft_reg = inst.rt;
-        return fmt::format("{{ __m128 res = ctx->vu0_r; __m128i mask = _mm_set_epi32({}, {}, {}, {}); ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}", (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0, (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0, ft_reg, ft_reg);
+        // VRGET.dest ft, R: copy R, a float in [1, 2), to the ft fields.
+        if (inst.rt == 0)
+            return "// VRGET to VF0 has no effect";
+        return fmt::format("ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], ctx->vu0_r, {});",
+                           inst.rt, inst.rt, vuDestMask(inst.vectorInfo.vectorField));
     }
 
     std::string CodeGenerator::translateVU_VRINIT(const Instruction &inst)
     {
-        uint8_t fs_reg = inst.rd;
-        uint8_t fsf = inst.vectorInfo.fsf;
-
-        return fmt::format(
-            "{{\n"
-            "    float src = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{})));\n"
-            "    uint32_t seed; std::memcpy(&seed, &src, sizeof(seed));\n"
-            "\n"
-            "    // PS2 uses a specific LFSR initialization pattern\n"
-            "    if (seed == 0) seed = 1;\n"
-            "\n"
-            "    uint32_t r0 = seed;\n"
-            "    uint32_t r1 = seed * 0x41C64E6D + 0x3039;\n"
-            "    uint32_t r2 = r1 * 0x41C64E6D + 0x3039;\n"
-            "    uint32_t r3 = r2 * 0x41C64E6D + 0x3039;\n"
-            "\n"
-            "    ctx->vu0_r = _mm_castsi128_ps(_mm_set_epi32(r3, r2, r1, r0));\n"
-            "}}",
-            fs_reg, fs_reg, fsf);
+        // VRINIT R, fs.fsf: R = 0x3F800000 | (low 23 bits of fs.fsf).
+        return fmt::format("ctx->vu0_r = ps2_vu_rinit(ctx->vu0_vf[{}], {});", inst.rd, inst.vectorInfo.fsf);
     }
 
     std::string CodeGenerator::translateVU_VRXOR(const Instruction &inst)
     {
-        uint8_t fs_reg = inst.rd;
-        uint8_t fsf = inst.vectorInfo.fsf;
-
-        return fmt::format(
-            "{{\n"
-            "    float src = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{})));\n"
-            "    uint32_t src_bits; std::memcpy(&src_bits, &src, sizeof(src_bits));\n"
-            "    __m128i r_current = _mm_castps_si128(ctx->vu0_r);\n"
-            "    __m128i fs_data = _mm_set1_epi32((int)src_bits);\n"
-            "\n"
-            "    // XOR the current random value with the data from the VU vector register\n"
-            "    __m128i xored = _mm_xor_si128(r_current, fs_data);\n"
-            "\n"
-            "    // Apply a simple mixing function similar to PS2's LFSR\n"
-            "    __m128i mixed = _mm_xor_si128(xored, _mm_slli_epi32(xored, 7));\n"
-            "    mixed = _mm_xor_si128(mixed, _mm_srli_epi32(mixed, 9));\n"
-            "\n"
-            "    ctx->vu0_r = _mm_castsi128_ps(mixed);\n"
-            "}}",
-            fs_reg, fs_reg, fsf);
+        // VRXOR R, fs.fsf: R = 0x3F800000 | (low 23 bits of R xor fs.fsf).
+        return fmt::format("ctx->vu0_r = ps2_vu_rxor(ctx->vu0_r, ctx->vu0_vf[{}], {});", inst.rd, inst.vectorInfo.fsf);
     }
 
 }

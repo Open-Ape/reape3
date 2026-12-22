@@ -4,6 +4,10 @@
 
 namespace ps2_stubs
 {
+    // Synchronous RPC argument window in the runtime's kernel arena. Keep
+    // inline strings and data addressable until the service returns.
+    inline constexpr uint32_t kRawRpcScratch = 0x000A0000u;
+    inline constexpr uint32_t kRawRpcCapacity = 0x4000u;
     bool dispatchSifCommand(uint8_t *rdram, PS2Runtime *runtime, uint32_t commandId, const void *packet, size_t packetSize) noexcept;
     // Run only on the EE executor, at a scheduler dispatch boundary.
     void pumpRawSifCommands(uint8_t *rdram, PS2Runtime *runtime);
@@ -11,6 +15,7 @@ namespace ps2_stubs
     void sceSifLoadModule(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void sceSifSendCmd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void resetSifState();
+    void resetRawSifTransport();
     void sceSifAddCmdHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void sceSifAllocIopHeap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void sceSifAllocSysMemory(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);

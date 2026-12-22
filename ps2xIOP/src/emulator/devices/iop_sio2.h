@@ -1,14 +1,15 @@
 // Adapted from TaylorNAlbarnaz/PS2Recomp ac9efa070638ad3b3accd284de6f898d5ab271d1.
-// GPL-3.0; see the repository LICENSE. AE3 candidate: controller-only, no card images.
+// GPL-3.0; see the repository LICENSE.
 #pragma once
 
 #include "iop_dualshock2.h"
+#include "ps2_card.h"
 
 #include <array>
 #include <cstdint>
-#include <deque>
+#include <span>
 #include <optional>
-#include <vector>
+
 
 namespace ps2x::iop
 {
@@ -31,12 +32,15 @@ namespace ps2x::iop::detail
 
         struct Completion
         {
+            uint64_t generation = 0;
             uint64_t delayCycles = 0u;
         };
 
         struct Stats
         {
             uint64_t transfers = 0u;
+            uint64_t cardCommands = 0;
+            uint64_t completedPageOperations = 0;
             uint64_t padCommands = 0u;
             uint64_t unansweredCommands = 0u;
         };
@@ -44,6 +48,21 @@ namespace ps2x::iop::detail
         IopSio2(IopHost &host, IopMemory &memory) noexcept;
 
         void reset();
+        uint32_t complete(uint64_t generation);
+        // The session owns the store and detaches it before closing the lease.
+        void mount(unsigned slot, CardStore *store) noexcept
+        {
+            mount(slot, store, store && slot < m_auth.size() ? &m_auth[slot] : nullptr);
+        }
+        void mount(unsigned slot, CardStore *store, CardAuthenticator *auth) noexcept
+        {
+            if (slot < m_cards.size())
+            {
+                if (m_busy)
+                    m_cancelled = true;
+                m_cards[slot].mount(store, auth);
+            }
+        }
 
         [[nodiscard]] static bool owns(uint32_t physicalAddress) noexcept
         {
@@ -55,6 +74,12 @@ namespace ps2x::iop::detail
 
         bool dmaRequest(uint32_t channel, uint32_t address, uint32_t blockWords, uint32_t blockCount, uint32_t direction);
         bool dmaTransfer(uint32_t channel);
+        static bool ownsChannel(uint32_t address) noexcept
+        {
+            return address >= 0x1F801540 && address < 0x1F801560 && (address & 15) <= 8;
+        }
+        uint32_t readChannel(uint32_t address) const noexcept;
+        void writeChannel(uint32_t address, uint32_t value);
 
         [[nodiscard]] std::optional<Completion> takeCompletion() noexcept;
         [[nodiscard]] const Stats &stats() const noexcept { return m_stats; }
@@ -66,11 +91,15 @@ namespace ps2x::iop::detail
             uint32_t address = 0u;
             uint32_t bytes = 0u;
             uint32_t blockBytes = 0u;
+            uint32_t bcr = 0;
+            uint32_t chcr = 0;
             bool armed = false;
+            bool invalid = false;
+            void retire(bool completed) noexcept;
         };
 
         void startTransfer();
-        void runCommand(uint32_t send3, std::deque<uint8_t> &input, std::vector<uint8_t> &output, uint32_t &recv1, uint64_t &cycles);
+        bool runCommand(uint32_t port, std::span<const uint8_t> input, std::span<uint8_t> output);
 
         IopHost &m_host;
         IopMemory &m_memory;
@@ -83,14 +112,20 @@ namespace ps2x::iop::detail
         uint32_t m_reg278 = 0u;
         uint32_t m_reg27C = 0u;
         uint32_t m_interruptStatus = 0u;
-        std::deque<uint8_t> m_fifoIn;
-        std::deque<uint8_t> m_fifoOut;
+        static constexpr size_t capacity = 16 * 511;
+        std::array<uint8_t, capacity> m_fifoIn{}, m_fifoOut{};
+        size_t m_inSize = 0, m_outSize = 0, m_outIndex = 0;
         DmaRequest m_dmaIn;
         DmaRequest m_dmaOut;
+        std::array<MagicGateCard, 2> m_auth{};
+        std::array<Ps2Card, 2> m_cards{};
         std::array<VirtualDualShock2, kPadPorts> m_pads{};
         std::array<uint8_t, kPadPorts> m_smallMotor{};
         std::array<uint8_t, kPadPorts> m_largeMotor{};
         std::array<uint8_t, kPadPorts> m_reportedMode{};
+        uint64_t m_generation = 0;
+        bool m_busy = false;
+        bool m_cancelled = false;
         std::optional<Completion> m_completion;
         Stats m_stats;
         uint32_t m_traceLines = 0u;

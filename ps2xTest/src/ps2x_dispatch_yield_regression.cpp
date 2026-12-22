@@ -1,5 +1,6 @@
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
+#include "runtime/ee_scheduler.h"
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -28,6 +29,8 @@ namespace
     int g_selfJumpEntries = 0;
     int g_leafCalls = 0;
     int g_callerAfterCall = 0;
+    int g_checkpointEntries = 0;
+    int g_continuations = 0;
 
     void require(bool value, const char *message)
     {
@@ -40,6 +43,25 @@ namespace
     {
         ++g_nativeCalls;
         SET_GPR_U32(ctx, 2, 0x1234u);
+    }
+
+    void loopAtEntry(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (++g_checkpointEntries <= 2)
+        {
+            // First from a nested call, then directly from the scheduler.
+            runtime->eeScheduler().postEvent(EeEvent{EeEventType::VBlankEnd, 0u, 0u});
+            ctx->pc = kSelfJump;
+            require(runtime->eeCheckpointDue(), "a pending event must preempt a loop at entry");
+            return;
+        }
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    void finishLoop(uint8_t *, R5900Context *, PS2Runtime *runtime)
+    {
+        ++g_continuations;
+        runtime->requestStop();
     }
 
     // Generated-style function whose first action is a jump back to its own entry
@@ -146,6 +168,18 @@ int main()
         returned = runtime->dispatchGuestBranch(ram.data(), ctx.get(), kNative, kCallSite, kFallthrough,
                                                 PS2Runtime::GuestBranchKind::DirectCall, "JAL");
         require(returned && ctx->pc == kFallthrough && g_nativeCalls == 2, "native stub after an unwind must count as returned");
+        ++cases;
+
+        require(runtime->memory().initialize(), "initialize scheduler memory");
+        runtime->registerFunction(kSelfJump, loopAtEntry);
+        runtime->registerFunction(kCaller + 0x10u, finishLoop);
+        *ctx = R5900Context{};
+        ctx->pc = kCaller;
+        SET_GPR_U32(ctx.get(), 29, 0x01F00000u);
+        runtime->eeScheduler().reset(runtime->memory().getRDRAM(), *ctx);
+        runtime->eeScheduler().run();
+        require(g_checkpointEntries == 3 && g_callerAfterCall == 0 && g_continuations == 1,
+                "a checkpoint at entry must resume the loop before its caller continues");
         ++cases;
 
         std::cout << "PASS: " << cases

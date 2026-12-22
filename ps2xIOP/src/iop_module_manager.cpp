@@ -1,4 +1,5 @@
 #include "iop_module_manager.h"
+#include "ps2x/iop/legacy_card.h"
 
 #include "ps2x/iop/ps2_path.h"
 
@@ -28,15 +29,6 @@ namespace ps2x::iop::detail
             "thmsgbx",
             "timrman",
             "vblank",
-            "secrman",
-            "sio2man",
-            "xsio2man",
-            "sio2d",
-            "padman",
-            "xpadman",
-            "mcman",
-            "xmcman",
-            "mcserv",
             "libsd",
             "cdvdman",
             "cdvdfsv",
@@ -51,6 +43,9 @@ namespace ps2x::iop::detail
             "dbcman",
             "dbcm",
         };
+        if (legacyCardEnabled())
+            for (auto name : {"secrman", "sio2man", "xsio2man", "sio2d", "padman", "xpadman", "mcman", "xmcman"})
+                m_builtinKeys.emplace(name);
         for (const std::string_view module : modules)
             m_builtinKeys.emplace(module);
     }

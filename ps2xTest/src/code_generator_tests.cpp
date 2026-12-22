@@ -1,7 +1,9 @@
 #include "MiniTest.h"
 #include "ps2recomp/code_generator.h"
+#include "ps2recomp/ee_cycle_costs.h"
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/ps2_recompiler.h"
+#include "ps2recomp/r5900_decoder.h"
 #include "ps2recomp/types.h"
 #include <filesystem>
 #include <fstream>
@@ -189,6 +191,27 @@ void register_code_generator_tests()
                  "the registration source must use the same unambiguous declaration header");
         t.IsTrue(registration.find("#include <ps2_recompiled_stubs.h>") != std::string::npos,
                  "the registration source must use the same unambiguous stub header");
+    });
+
+    tc.Run("EE quadword accesses align the sum before choosing the memory path", [](TestCase &t) {
+        const std::vector<Section> sections;
+        CodeGenerator gen({}, sections);
+        auto lq = makeIType(0x1100, OPCODE_LQ, 1, 2, 7);
+        auto sq = makeIType(0x1104, OPCODE_SQ, 1, 2, 7);
+        for (const auto &inst : {lq, sq})
+        {
+            const auto dynamic = gen.translateInstruction(inst);
+            t.IsTrue(dynamic.find("ADD32(GPR_U32(ctx, 1), 7) & ~15u") != std::string::npos,
+                     "align the effective address, including any carry from the offset");
+            const auto ram = gen.translateInstruction(inst, {true, 0x201Bu});
+            t.IsTrue(ram.find("0x2010u") != std::string::npos && ram.find("0x201Bu") == std::string::npos &&
+                     ram.find("FAST_") != std::string::npos, "constant RAM and its trace must use the aligned literal");
+            const auto mmio = gen.translateInstruction(inst, {true, 0x1000400Fu});
+            t.IsTrue(mmio.find("128(rdram, ctx, 0x10004000u") != std::string::npos,
+                     "constant MMIO must go straight to the aligned device");
+        }
+        const auto ld = gen.translateInstruction(makeIType(0x1108, OPCODE_LD, 1, 2, 0), {true, 0x2018u});
+        t.IsTrue(ld.find("FAST_READ64(0x2018u)") != std::string::npos, "LD keeps bit 3");
     });
 
     tc.Run("unsigned integer loads use explicit zero extension", [](TestCase &t) {
@@ -1046,7 +1069,7 @@ void register_code_generator_tests()
 
             std::string ctc1Code = gen.translateInstruction(ctc1);
             printGeneratedCode("FCR access uses CFC1/CTC1 (CTC1)", ctc1Code);
-            t.IsTrue(ctc1Code.find("ctx->fcr31 = GPR_U32(ctx, 4) & 0x0183FFFF") != std::string::npos,
+            t.IsTrue(ctc1Code.find("ctx->fcr31 = FPU_CTC1_FCR31(GPR_U32(ctx, 4))") != std::string::npos,
                      "CTC1 FCR31 should mask and write fcr31");
             t.IsTrue(ctc1Code.find("ignored") == std::string::npos, "CTC1 FCR31 should not be ignored");
         });
@@ -1103,6 +1126,10 @@ void register_code_generator_tests()
                 t.IsTrue(cfc2Code.find("SET_GPR_U32(ctx, 2") != std::string::npos,"CFC2 should write to rt");
                 t.IsTrue(cfc2Code.find("ctx->vu0_status") != std::string::npos, "CFC2 STATUS should read vu0_status");
                 t.IsTrue(cfc2Code.find("Unimplemented") == std::string::npos,"CFC2 STATUS should be implemented");
+
+                cfc2.rd = VU0_CR_VPU_STAT;
+                t.IsTrue(gen.translateInstruction(cfc2).find("runtime->readVpuStat(ctx)") != std::string::npos,
+                         "CFC2 VPU_STAT must observe deferred VU1 completion");
 
                 Instruction ctc2{};
                 ctc2.opcode = OPCODE_COP2;
@@ -1256,6 +1283,34 @@ void register_code_generator_tests()
             std::string pcpyldOut = gen.translateInstruction(pcpyld);
             t.IsTrue(pcpyldOut.find("PS2_PCPYLD(GPR_VEC(ctx, 7), GPR_VEC(ctx, 8))") != std::string::npos,
                      "PCPYLD should use PS2_PCPYLD helper");
+        });
+
+        tc.Run("Packed shifts use four count bits for halfwords and five for words", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+            R5900Decoder decoder;
+            struct Shift
+            {
+                uint32_t function;
+                const char *intrinsic;
+                uint32_t width;
+            };
+            constexpr Shift shifts[] = {
+                {MMI_PSLLH, "_mm_slli_epi16", 16}, {MMI_PSRLH, "_mm_srli_epi16", 16},
+                {MMI_PSRAH, "_mm_srai_epi16", 16}, {MMI_PSLLW, "_mm_slli_epi32", 32},
+                {MMI_PSRLW, "_mm_srli_epi32", 32}, {MMI_PSRAW, "_mm_srai_epi32", 32},
+            };
+            for (const auto &shift : shifts)
+            {
+                for (uint32_t sa = 0; sa < 32; ++sa)
+                {
+                    const uint32_t word = (OPCODE_MMI << 26) | (5u << 16) | (3u << 11) | (sa << 6) | shift.function;
+                    const auto inst = decoder.decodeInstruction(0x100000u, word, false);
+                    const std::string expected = std::string(shift.intrinsic) + "(GPR_VEC(ctx, 5), " +
+                                                 std::to_string(sa % shift.width) + ")";
+                    t.IsTrue(gen.translateInstruction(inst).find(expected) != std::string::npos,
+                             "sa " + std::to_string(sa) + " should emit " + expected);
+                }
+            }
         });
 
         tc.Run("Unary MMI permutations read their source from rt", [](TestCase &t) {
@@ -1704,8 +1759,17 @@ void register_code_generator_tests()
                      "mid-function backward loop head should be re-enterable after returning to the dispatcher");
             t.IsTrue(generated.find("ctx->pc = 0x1104u;") != std::string::npos,
                      "backward internal branch should preserve the loop target in ctx->pc");
-            t.IsTrue(generated.find("if (runtime->eeCheckpointDue()) {") != std::string::npos,
-                     "backward internal branch should consult the EE event checkpoint before re-entering the loop");
+            // Entry block: nop (9 eighths). Loop block: nop + beq + delay-slot nop (9 + 11 + 9 eighths).
+            t.IsTrue(generated.find("eeCost8 = 0u;") != std::string::npos,
+                     "generated functions should start with no unpaid EE cycles");
+            t.IsTrue(generated.find("ctx->pc = 0x1100u;\n\n    eeCost8 += 9u;") != std::string::npos,
+                     "the entry block should add its own EE cost");
+            t.IsTrue(generated.find("label_1104:\n    eeCost8 += 29u;") != std::string::npos,
+                     "the loop block should add its EE cost each time control enters it");
+            t.IsTrue(generated.find("if (runtime->eeCheckpointDue(eeCost8 >> 3)) {") != std::string::npos,
+                     "backward internal branch should pay the executed blocks before re-entering the loop");
+            t.IsTrue(generated.find("eeCost8 &= 7u;") != std::string::npos,
+                     "backward internal branch should keep the unpaid fraction of a cycle");
             t.IsTrue(generated.find("return;") != std::string::npos,
                      "backward internal branch should return to the dispatcher when the runtime preemption policy requests it");
             t.IsTrue(generated.find("runtime->cooperativeGuestYield();") == std::string::npos,
@@ -1714,6 +1778,42 @@ void register_code_generator_tests()
                      "backward internal branch should still re-enter the in-function label when it keeps the current slice");
         });
 
+        tc.Run("EE loop cycle charge follows the per-instruction cost table", [](TestCase &t)
+        {
+            using namespace ps2recomp::ee_cycles;
+            t.Equals(eeInstructionCostEighths(0x00000000u), kDefault, "SLL (nop) is an ordinary instruction");
+            t.Equals(eeInstructionCostEighths(0x00850018u), kMult, "MULT a0,a1");
+            t.Equals(eeInstructionCostEighths(0x0085001Bu), kDiv, "DIVU a0,a1");
+            t.Equals(eeInstructionCostEighths(0x7085001Au), kDiv, "DIV1 a0,a1");
+            t.Equals(eeInstructionCostEighths(0x8C820000u), kLoadStore, "LW v0,0(a0)");
+            t.Equals(eeInstructionCostEighths(0x7C820000u), kLoadStore, "SQ v0,0(a0)");
+            t.Equals(eeInstructionCostEighths(0x1440FFFFu), kBranch, "BNE");
+            t.Equals(eeInstructionCostEighths(0x46020003u), kFpuDiv, "DIV.S");
+            t.Equals(eeInstructionCostEighths(0x46000004u), kFpuDiv, "SQRT.S");
+            t.Equals(eeInstructionCostEighths(0x46020016u), kFpuRsqrt, "RSQRT.S");
+            t.Equals(eeInstructionCostEighths(0x46020002u), kFpuMult, "MUL.S");
+            t.Equals(eeInstructionCostEighths(0x46020000u), kCopDefault, "ADD.S");
+            t.Equals(eeInstructionCostEighths(0x70850349u), kMmiDiv, "PDIVW (MMI2 sa 0x0D)");
+            t.Equals(eeInstructionCostEighths(0x70850309u), kMmiMult, "PMULTW (MMI2 sa 0x0C)");
+            t.Equals(eeInstructionCostEighths(0x70850208u), kMmiDefault, "an MMI0 operation");
+
+            // A byte copy loop: lbu, addiu, sb, bne, addiu (delay) = 14 + 9 + 14 + 11 + 9 = 57 eighths.
+            std::vector<Instruction> loop;
+            const uint32_t words[] = {0x90820000u, 0x24840001u, 0xA0A20000u, 0x1486FFFCu, 0x24A50001u};
+            for (uint32_t i = 0; i < 5u; ++i)
+            {
+                Instruction inst{};
+                inst.address = 0x2000u + 4u * i;
+                inst.raw = words[i];
+                inst.hasDelaySlot = i == 3u;
+                loop.push_back(inst);
+            }
+            const auto noLabels = [](uint32_t) { return false; };
+            t.Equals(eeBlockCostEighths(loop, 0u, noLabels), 57u, "the block runs to the branch delay slot");
+            t.Equals(eeBlockCostEighths(loop, 0u, [](uint32_t a) { return a == 0x2008u; }), 23u,
+                     "a label ends the block before it");
+            t.Equals(eeBlockCostEighths(loop, 4u, noLabels), 9u, "an instruction after the branch starts a new block");
+        });
         tc.Run("branch-likely places delay slot only in taken path", [](TestCase &t) {
             Function func;
             func.name = "branch_likely";
@@ -2090,33 +2190,45 @@ void register_code_generator_tests()
                      "jalr fallback should not dispatch directly to tail-jump delay slot");
         });
 
-        tc.Run("VU random helpers emit line comments on separate lines", [](TestCase &t) {
+        tc.Run("VU0 macro R instructions write the PS2 R register and their destination", [](TestCase &t) {
             CodeGenerator gen({}, {});
+            R5900Decoder decoder;
+            auto translate = [&](uint32_t word) { return gen.translateInstruction(decoder.decodeInstruction(0x359D00u, word, false)); };
 
-            Instruction inst{};
-            inst.rd = 7;
-            inst.vectorInfo.fsf = 2;
+            // Words from the game's random-vector routines at 0x359D08 and 0x359DE4.
+            const std::string rinit = translate(0x4A000C3Eu); // vrinit R, vf1x
+            t.IsTrue(rinit.find("ctx->vu0_r = ps2_vu_rinit(ctx->vu0_vf[1], 0);") != std::string::npos, "VRINIT seeds R from vf1.x");
+            const std::string rnext = translate(0x4A82043Cu); // vrnext.y vf2, R
+            t.IsTrue(rnext.find("ctx->vu0_r = ps2_vu_rnext(ctx->vu0_r);") != std::string::npos, "VRNEXT advances R");
+            t.IsTrue(rnext.find("ctx->vu0_vf[2] = _mm_blendv_ps(ctx->vu0_vf[2], ctx->vu0_r, _mm_castsi128_ps(_mm_set_epi32(0, 0, -1, 0)));") != std::string::npos,
+                     "VRNEXT.y writes the new R to vf2.y only");
+            const std::string rget = translate(0x4B03043Du); // vrget.x vf3, R
+            t.IsTrue(rget.find("ctx->vu0_vf[3] = _mm_blendv_ps(ctx->vu0_vf[3], ctx->vu0_r, _mm_castsi128_ps(_mm_set_epi32(0, 0, 0, -1)));") != std::string::npos,
+                     "VRGET.x copies R to vf3.x");
+            const std::string rxor = translate(0x4A201C3Fu); // vrxor R, vf3y
+            t.IsTrue(rxor.find("ctx->vu0_r = ps2_vu_rxor(ctx->vu0_r, ctx->vu0_vf[3], 1);") != std::string::npos, "VRXOR mixes vf3.y into R");
+            t.IsTrue(translate(0x4A20043Cu).find("ctx->vu0_vf[0]") == std::string::npos, "VRNEXT.w vf0 never writes VF0");
+        });
 
-            std::string vrnext = gen.translateVU_VRNEXT(inst);
-            printGeneratedCode("VU random helpers emit line comments on separate lines - VRNEXT", vrnext);
-            t.IsTrue(vrnext.find("// Simple LFSR-based random number generation (PS2-like behavior)\n"
-                                 "    uint32_t feedback") != std::string::npos,
-                     "VRNEXT should place the generated line comment on its own line");
+        tc.Run("VU0 macro VSQI and VLQI use VU0 data memory and the right operands", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+            R5900Decoder decoder;
+            auto translate = [&](uint32_t word) { return gen.translateInstruction(decoder.decodeInstruction(0x3BA3DCu, word, false)); };
 
-            std::string vrinit = gen.translateVU_VRINIT(inst);
-            printGeneratedCode("VU random helpers emit line comments on separate lines - VRINIT", vrinit);
-            t.IsTrue(vrinit.find("// PS2 uses a specific LFSR initialization pattern\n"
-                                 "    if (seed == 0) seed = 1;") != std::string::npos,
-                     "VRINIT should place the generated line comment on its own line");
-
-            std::string vrxor = gen.translateVU_VRXOR(inst);
-            printGeneratedCode("VU random helpers emit line comments on separate lines - VRXOR", vrxor);
-            t.IsTrue(vrxor.find("// XOR the current random value with the data from the VU vector register\n"
-                                "    __m128i xored") != std::string::npos,
-                     "VRXOR should keep the XOR comment on its own line");
-            t.IsTrue(vrxor.find("// Apply a simple mixing function similar to PS2's LFSR\n"
-                                "    __m128i mixed") != std::string::npos,
-                     "VRXOR should keep the LFSR comment on its own line");
+            // 0x3BA3DC saves vf16 with vsqi.xyzw vf16, (vi0++); 0x3BA4F0 restores it with vlqi.
+            const std::string sqi = translate(0x4BE0837Du);
+            t.IsTrue(sqi.find("(0x11004000u + ((uint32_t)(ctx->vi[0] & 0xFFu) << 4))") != std::string::npos, "VSQI addresses VU0 data memory through vi0");
+            t.IsTrue(sqi.find("ctx->vu0_vf[16]") != std::string::npos, "VSQI stores vf16");
+            t.IsTrue(sqi.find("ctx->vi[16]") == std::string::npos && sqi.find("ctx->vi[0] =") == std::string::npos,
+                     "VSQI must not touch vi16 (out of range) or write vi0");
+            const std::string lqi = translate(0x4BF0037Cu);
+            t.IsTrue(lqi.find("ctx->vu0_vf[16] = _mm_blendv_ps(ctx->vu0_vf[16], _mm_castsi128_ps(READ128(addr))") != std::string::npos,
+                     "VLQI loads vf16");
+            t.IsTrue(lqi.find("(0x11004000u + ((uint32_t)(ctx->vi[0] & 0xFFu) << 4))") != std::string::npos, "VLQI reads VU0 data memory");
+            t.IsTrue(lqi.find("ctx->vi[0] =") == std::string::npos, "VLQI must not write vi0");
+            const std::string sqd = translate(0x4BE2837Fu); // vsqd.xyzw vf16, (--vi2)
+            t.IsTrue(sqd.find("ctx->vi[2] = (uint16_t)(ctx->vi[2] - 1u);") != std::string::npos && sqd.find("ctx->vu0_vf[16]") != std::string::npos,
+                     "VSQD pre-decrements it (bits 16-20) and stores fs (bits 11-15)");
         });
 
         tc.Run("PROT3W generation uses the xyz-only rotation helper", [](TestCase &t) {
@@ -2136,6 +2248,18 @@ void register_code_generator_tests()
                      "_GetThreadId should resolve via GetThreadId syscall alias");
             t.Equals(PS2Recompiler::resolveStubTarget("_DefinitelyNotARealCall"), StubTarget::Unknown,
                      "unknown names must still stay unknown");
+        });
+
+        tc.Run("VCALLMSR reads CMSAR0 without indexing the VI data bank", [](TestCase &t) {
+            const std::vector<Section> sections;
+            CodeGenerator gen({}, sections);
+            Instruction inst{};
+            inst.rd = 27;
+            const auto code = gen.translateVU_VCALLMSR(inst);
+            t.IsTrue(code.find("ctx->vi[") == std::string::npos, "VI27 is a control register");
+            t.IsTrue(code.find("(ctx->vu0_cmsar0 & 0x1FFu) << 3") != std::string::npos,
+                     "wrap VU0 instruction index to 512 entries and convert to bytes");
+            t.IsTrue(code.find("vu0StartMicroProgram(rdram, ctx,") != std::string::npos, "start VU0");
         });
 
         tc.Run("Scalar MOVN and MOVZ preserve the destination upper 64 bits", [](TestCase &t) {

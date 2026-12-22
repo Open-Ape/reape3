@@ -32,6 +32,8 @@ namespace
     constexpr int KE_RELEASE_WAIT = -418;
     constexpr uint32_t K_SEMA_WAIT_READY_ADDR = 0x1900u;
 
+    constexpr int THS_RUN = 0x01;
+    constexpr int THS_READY = 0x02;
     constexpr int THS_WAIT = 0x04;
     constexpr int THS_SUSPEND = 0x08;
     constexpr int THS_WAITSUSPEND = 0x0C;
@@ -668,6 +670,40 @@ void register_ps2_runtime_kernel_tests()
                       "the scheduler must publish guest execution only around the active guest call");
         });
 
+        tc.Run("Exit and termination restore the creation priority before restart", [](TestCase &t)
+        {
+            TestEnv env;
+            EeScheduler &ee = env.runtime.eeScheduler();
+            ee.reset(env.rdram.data(), env.ctx);
+            const int id = ee.createThread(EeThreadCreateParams{0u, K_SCHED_HIGH, 0x24000u, 0x800u, 0u, 0x50, 0u});
+            t.Equals(ee.startThread(id, 0u, env.ctx, false), KE_OK, "the thread should start");
+            int oldPriority = 0;
+            t.Equals(ee.changePriority(id, 0x60, false, oldPriority), KE_OK, "the ready priority should change");
+            t.Equals(ee.thread(id)->currentPriority, 0x60, "the changed priority should apply while ready");
+
+            uint32_t stack = 0u;
+            t.Equals(ee.terminateThread(id, stack, false), KE_OK, "termination should succeed");
+            t.Equals(ee.thread(id)->currentPriority, 0x50, "termination should restore priority while dormant");
+            t.Equals(ee.startThread(id, 0u, env.ctx, false), KE_OK, "the terminated thread should restart");
+            t.Equals(ee.thread(id)->currentPriority, 0x50, "restart should use the creation priority");
+
+            // The main context has PC zero. Run the restarted child through an explicit exit.
+            const auto previous = env.runtime.hasFunction(K_SCHED_HIGH) ? env.runtime.lookupFunction(K_SCHED_HIGH) : nullptr;
+            env.runtime.registerFunction(K_SCHED_HIGH, [](uint8_t *ram, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                runtime->eeScheduler().requestStop();
+                ExitThread(ram, ctx, runtime);
+            });
+            t.Equals(ee.changePriority(id, 0x40, false, oldPriority), KE_OK, "change priority again before exit");
+            t.Equals(ee.thread(id)->currentPriority, 0x40, "the restarted thread should use the new priority");
+            ee.run();
+            env.runtime.registerFunction(K_SCHED_HIGH, previous);
+            t.IsTrue(ee.thread(id)->status == EeThreadStatus::Dormant, "ExitThread should leave a dormant record");
+            t.Equals(ee.thread(id)->currentPriority, 0x50, "exit should restore the creation priority");
+            t.Equals(ee.startThread(id, 0u, env.ctx, false), KE_OK, "the exited thread should restart");
+            t.Equals(ee.thread(id)->currentPriority, 0x50, "exit must not leak a changed priority into restart");
+        });
+
         tc.Run("thread lifecycle, nested suspend, WAIT-SUSPEND, and wakeup count are centralized", [](TestCase &t)
         {
             TestEnv env;
@@ -725,6 +761,46 @@ void register_ps2_runtime_kernel_tests()
                      "resuming the final suspend should make the completed waiter ready");
             t.IsTrue(ee.thread(EeScheduler::kMainThreadId)->status == EeThreadStatus::Ready,
                      "the resumed waiter should re-enter its priority queue once");
+        });
+
+        tc.Run("SleepThread returns the sleeper ID unless its wait is released", [](TestCase &t)
+        {
+            TestEnv env;
+            EeScheduler &ee = env.runtime.eeScheduler();
+            ee.bindMainContextForSyscall(env.ctx, env.rdram.data());
+            GuestThread &self = *ee.currentThread();
+            const int id = self.id;
+
+            self.wakeupCount = 2u;
+            SleepThread(env.rdram.data(), &env.ctx, &env.runtime);
+            t.Equals(getRegS32(env.ctx, 2), id, "a pending wake should return the caller ID");
+            t.Equals(self.wakeupCount, 1u, "sleep should consume only one pending wake");
+            setRegU32(self.context, 2, 0u);
+            SleepThread(env.rdram.data(), &self.context, &env.runtime);
+            t.Equals(getRegS32(self.context, 2), id, "the active guest context should receive the ID");
+            t.Equals(self.wakeupCount, 0u, "the second sleep should consume the last wake");
+
+            const auto block = [&]
+            {
+                setRegU32(self.context, 2, 0u);
+                try
+                {
+                    SleepThread(env.rdram.data(), &self.context, &env.runtime);
+                }
+                catch (const EeDispatcherTransfer &)
+                {
+                    return self.status == EeThreadStatus::Waiting && self.wait.reason == EeWaitReason::Sleep;
+                }
+                return false;
+            };
+            t.IsTrue(block(), "sleep without a pending wake should block");
+            t.Equals(ee.wakeupThread(id, false), KE_OK, "ordinary wake should complete the sleep");
+            t.Equals(getRegS32(self.context, 2), id, "the resumed sleeper should receive its own ID");
+
+            ee.bindMainContextForSyscall(env.ctx, env.rdram.data());
+            t.IsTrue(block(), "the next sleep should block again");
+            t.Equals(ee.releaseWait(id, false), KE_OK, "release should complete the sleep");
+            t.Equals(getRegS32(self.context, 2), KE_RELEASE_WAIT, "forced release must retain its error");
         });
 
         tc.Run("semaphore signal, delete, and release complete blocked contexts with exact results", [](TestCase &t)
@@ -1079,6 +1155,52 @@ void register_ps2_runtime_kernel_tests()
             t.Equals(setupSp & 0xFu, 0u, "SetupThread should always return a 16-byte aligned stack pointer");
         });
 
+        tc.Run("EE thread syscalls return target IDs and THS bits", [](TestCase &t)
+        {
+            TestEnv env;
+            const auto previous = env.runtime.hasFunction(K_SCHED_HIGH) ? env.runtime.lookupFunction(K_SCHED_HIGH) : nullptr;
+            env.runtime.registerFunction(K_SCHED_HIGH, schedulerHigh);
+            EeScheduler &ee = env.runtime.eeScheduler();
+            ee.bindMainContextForSyscall(env.ctx, env.rdram.data());
+            const int id = ee.createThread(EeThreadCreateParams{0u, K_SCHED_HIGH, 0x24000u, 0x800u, 0u, 0x50, 0u});
+            t.IsTrue(id >= EeScheduler::kFirstThreadId, "the target must differ from the caller");
+            const auto invoke = [&](PS2Runtime::RecompiledFunction syscall, uint32_t arg = 0u)
+            {
+                setRegU32(env.ctx, 4, static_cast<uint32_t>(id));
+                setRegU32(env.ctx, 5, arg);
+                setRegU32(env.ctx, 2, 0xDEADBEEFu);
+                syscall(env.rdram.data(), &env.ctx, &env.runtime);
+                return getRegS32(env.ctx, 2);
+            };
+
+            t.Equals(invoke(ReferThreadStatus, K_STATUS_ADDR), THS_DORMANT, "new threads are dormant");
+            EeThreadStatusAbi status{};
+            std::memcpy(&status, env.rdram.data() + K_STATUS_ADDR, sizeof(status));
+            t.Equals(status.status, THS_DORMANT, "the stored status should match the return value");
+            t.Equals(invoke(ReferThreadStatus, K_STATUS_ADDR + 1u), KE_ERROR, "invalid non-null output must fail");
+            t.Equals(invoke(WakeupThread), KE_DORMANT, "a failed wake should retain the scheduler error");
+
+            t.Equals(invoke(StartThread), id, "start should return the target ID");
+            t.Equals(invoke(WakeupThread), id, "wake should return the target ID");
+            t.Equals(invoke(iWakeupThread), id, "interrupt wake should return the target ID");
+            std::array<uint8_t, sizeof(status)> untouched{};
+            untouched.fill(0xA5);
+            std::memcpy(env.rdram.data(), untouched.data(), untouched.size());
+            setRegU32(env.ctx, 4, 0u);
+            setRegU32(env.ctx, 5, 0u);
+            ReferThreadStatus(env.rdram.data(), &env.ctx, &env.runtime);
+            t.Equals(getRegS32(env.ctx, 2), THS_RUN, "a null self-query should return THS_RUN");
+            t.Equals(invoke(ReferThreadStatus), THS_READY, "a null buffer should still return THS_READY");
+            t.Equals(invoke(iReferThreadStatus), THS_READY, "interrupt queries also accept a null buffer");
+            t.Equals(std::memcmp(env.rdram.data(), untouched.data(), untouched.size()), 0,
+                     "a null status buffer must leave guest RAM untouched");
+
+            t.Equals(invoke(TerminateThread), id, "termination should return the target ID");
+            t.Equals(invoke(DeleteThread), id, "deletion should return the target ID");
+            t.Equals(invoke(ReferThreadStatus), KE_UNKNOWN_THID, "a null buffer must not bypass ID validation");
+            env.runtime.registerFunction(K_SCHED_HIGH, previous);
+        });
+
         tc.Run("SetupThread exposes stable main stack metadata through ReferThreadStatus", [](TestCase &t)
         {
             TestEnv env;
@@ -1105,7 +1227,7 @@ void register_ps2_runtime_kernel_tests()
             setRegU32(env.ctx, 5, K_STATUS_ADDR);
             t.IsTrue(callSyscall(0x30u, env.rdram.data(), &env.ctx, &env.runtime),
                      "ReferThreadStatus syscall should dispatch");
-            t.Equals(getRegS32(env.ctx, 2), KE_OK, "ReferThreadStatus should accept the current-thread id alias");
+            t.Equals(getRegS32(env.ctx, 2), THS_RUN, "ReferThreadStatus should return THS_RUN for the current thread");
 
             EeThreadStatusAbi status{};
             std::memcpy(&status, env.rdram.data() + K_STATUS_ADDR, sizeof(status));
@@ -1417,9 +1539,10 @@ void register_ps2_runtime_kernel_tests()
                      "Override invocation should preserve the upper 64 bits of 128-bit GPRs when setting 32-bit args");
         });
 
-        tc.Run("an override that branches to an invalid PC completes without builtin fallback", [](TestCase &t)
+        tc.Run("ContinueToTarget completes a broken override without builtin fallback", [](TestCase &t)
         {
             TestEnv env;
+            env.runtime.setMissingFunctionPolicy(PS2Runtime::MissingFunctionPolicy::ContinueToTarget);
             constexpr uint32_t kHandler = 0x00200010u;
 
             env.runtime.registerFunction(kHandler, overrideBrokenHandler);

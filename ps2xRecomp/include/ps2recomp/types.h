@@ -172,6 +172,14 @@ namespace ps2recomp
         std::string calleeName;
     };
 
+    // Guest code that is not in the ELF, for example the code cave of a cheat patch.
+    // It is translated like ELF code and becomes one function that starts at 'address'.
+    struct CodeSegment
+    {
+        uint32_t address = 0;
+        std::vector<uint32_t> words;
+    };
+
     // Recompiler configuration
     struct RecompilerConfig
     {
@@ -186,6 +194,7 @@ namespace ps2recomp
         bool patchCache = true;
         std::vector<std::string> skipFunctions;
         std::unordered_map<uint32_t, std::string> patches;
+        std::vector<CodeSegment> codeSegments;
         std::vector<std::string> stubImplementations;
         std::vector<std::string> entryPointHints;
         std::unordered_map<uint32_t, uint32_t> mmioByInstructionAddress;

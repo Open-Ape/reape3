@@ -79,7 +79,9 @@ namespace ps2x::iop::detail
         void delayCurrentUntil(uint64_t wakeCycle, IopCpuState &cpu);
 
         [[nodiscard]] IopThread *beginNextReady(uint64_t currentCycle);
-        [[nodiscard]] uint64_t nextWakeCycle(uint64_t fallback) const;
+        // A failed ready scan proves that no thread can run before this cycle.
+        // Zero means unknown, including after any change to the thread set or state.
+        [[nodiscard]] uint64_t idleUntil() const noexcept { return m_idleUntil; }
         void endTimeslice(IopThread &thread, uint32_t returnSentinel);
         void cleanupDeadThreads();
         void terminateThreadsInRange(uint32_t base, uint32_t size);
@@ -110,7 +112,10 @@ namespace ps2x::iop::detail
         [[nodiscard]] static bool eventSatisfied(const EventFlag &event, uint32_t bits, uint32_t mode);
         void wakeEventWaiters(EventFlag &event);
 
+        void invalidateIdle() noexcept { m_idleUntil = 0u; }
+
         IopMemory &m_memory;
+        uint64_t m_idleUntil = 0u;
         std::map<int, IopThread> m_threads;
         std::map<int, Semaphore> m_semaphores;
         std::map<int, EventFlag> m_eventFlags;

@@ -1585,7 +1585,7 @@ namespace ps2_stubs
                                          const MpegStreamCallbackEvent &event,
                                          const MpegRegisteredCallback &callback)
         {
-            if (!rdram || !callerCtx || !runtime || callback.func == 0u || !runtime->hasFunction(callback.func))
+            if (!rdram || !callerCtx || !runtime || callback.func == 0u)
             {
                 return;
             }
@@ -1601,7 +1601,7 @@ namespace ps2_stubs
                 return;
             }
 
-            R5900Context callbackCtx = *callerCtx;
+            R5900Context callbackCtx = runtime->eeScheduler().captureInvocationContext(*callerCtx);
             SET_GPR_U32(&callbackCtx, 4, event.mpegAddr);
             SET_GPR_U32(&callbackCtx, 5, cbDataAddr);
             SET_GPR_U32(&callbackCtx, 6, callback.data);

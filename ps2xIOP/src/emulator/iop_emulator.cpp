@@ -11,6 +11,7 @@
 #include "imports/iop_loadcore.h"
 #include "core/iop_memory.h"
 #include "services/iop_module_loader.h"
+#include "services/card_resident_link.h"
 #include "services/iop_rpc.h"
 #include "imports/iop_stdio.h"
 #include "imports/iop_sysclib.h"
@@ -171,6 +172,7 @@ namespace ps2x::iop::detail
             secrMcCommandHandler = {};
             secrMcDevIdHandler = {};
             checkKelfPathCallback = {};
+            secrBootHandlers = {};
         }
 
         uint8_t read8(uint32_t address) const
@@ -209,7 +211,7 @@ namespace ps2x::iop::detail
         void schedulePendingDma()
         {
             if (const auto dma = memory.takeDmaStart())
-                pendingDmaInterrupts[dma->irq] = totalCycles + dma->delayCycles;
+                pendingDmaInterrupts.emplace(totalCycles + dma->delayCycles, *dma);
         }
 
         bool readRam(uint32_t address, void *destination, size_t size) const
@@ -372,6 +374,12 @@ namespace ps2x::iop::detail
                 return ImportDisposition::Handled;
             if (iequals(call.library, "secrman"))
             {
+                if (const auto target = imports.resolve(call.library, call.ordinal, call.version))
+                {
+                    cpu.pc = target;
+                    cpu.branchPending = false;
+                    return ImportDisposition::JumpToGuest;
+                }
                 switch (call.ordinal)
                 {
                 case 4: // SecrSetMcCommandHandler
@@ -385,6 +393,14 @@ namespace ps2x::iop::detail
                 default:
                     break;
                 }
+            }
+            if (iequals(call.library, "modload") && call.ordinal == 12u)
+            {
+                // SetSecrmanCallbacks registers three module-owned function pointers.
+                for (size_t i = 0; i < secrBootHandlers.size(); ++i)
+                    secrBootHandlers[i] = {cpu.gpr[4+i], cpu.gpr[28]};
+                setV0(0);
+                return ImportDisposition::Handled;
             }
             if (iequals(call.library, "modload") && call.ordinal == 13u)
             {
@@ -521,6 +537,11 @@ namespace ps2x::iop::detail
                 const ImportDisposition disposition = dispatchImport(*import, cpu);
                 ++totalInstructions;
                 ++totalCycles;
+                if (disposition == ImportDisposition::Missing)
+                {
+                    cpu.stopped = true;
+                    return false;
+                }
                 if (disposition == ImportDisposition::JumpToGuest)
                     return true;
                 cpu.pc = cpu.gpr[31];
@@ -532,6 +553,21 @@ namespace ps2x::iop::detail
             schedulePendingDma();
             ++totalInstructions;
             ++totalCycles;
+            if (cpu.exception && (cpu.cop0[13] & 0x7Cu) == (9u << 2))
+            {
+                // A guest BREAK at a registered unsupported entry must not
+                // fall through an empty exception vector into ordinary RAM.
+                const auto pc = cpu.cop0[14];
+                const auto ordinal = static_cast<uint16_t>(memory.read32(pc) >> 16);
+                const auto target = ordinal < 14 ? imports.resolve("secrman", ordinal, 0x0103)
+                    : ordinal < 17 ? secrBootHandlers[ordinal - 14].function : 0u;
+                if (target && pc == target)
+                {
+                    log(LogLevel::Error, "[IOP] unsupported secrman ordinal " + std::to_string(ordinal));
+                    cpu.stopped = true;
+                    return false;
+                }
+            }
             return running;
         }
 
@@ -544,7 +580,7 @@ namespace ps2x::iop::detail
             {
                 if (!step(cpu))
                     break;
-                if (!servicingDmaInterrupts && !pendingDmaInterrupts.empty())
+                if (!servicingDmaInterrupts && (!pendingDmaInterrupts.empty() || memory.interruptStatus()))
                     servicePendingDmaInterrupts();
                 if (!servicingGuestCallbacks && !pendingGuestCallbacks.empty())
                     servicePendingGuestCallbacks();
@@ -633,26 +669,27 @@ namespace ps2x::iop::detail
         // Not that good to use exception handling for control flow but will do for now
         void servicePendingDmaInterrupts()
         {
-            if (servicingDmaInterrupts || pendingDmaInterrupts.empty())
+            if (servicingDmaInterrupts)
                 return;
-
             servicingDmaInterrupts = true;
-
-            std::vector<int> completed;
-            for (auto it = pendingDmaInterrupts.begin(); it != pendingDmaInterrupts.end();)
-            {
-                if (it->second > totalCycles)
-                {
-                    ++it;
-                    continue;
-                }
-                completed.push_back(it->first);
-                it = pendingDmaInterrupts.erase(it);
-            }
             try
             {
-                for (const int irq : completed)
-                    (void)intrman.dispatchInterrupt(irq, *this);
+                while (!pendingDmaInterrupts.empty() && pendingDmaInterrupts.begin()->first <= totalCycles)
+                {
+                    const auto event = pendingDmaInterrupts.begin()->second;
+                    pendingDmaInterrupts.erase(pendingDmaInterrupts.begin());
+                    if (event.irq == IopSio2::kIrq)
+                        memory.completeSio2(event.generation);
+                    else
+                        (void)intrman.dispatchInterrupt(event.irq, *this);
+                }
+                for (const int irq : {3, IopSio2::kIrq})
+                {
+                    const auto mask = 1u << irq;
+                    if (memory.interruptControl() && (memory.interruptStatus() & memory.interruptMask() & mask) &&
+                        intrman.dispatchInterrupt(irq, *this))
+                        memory.setInterruptStatus(memory.interruptStatus() & ~mask);
+                }
             }
             catch (...)
             {
@@ -782,11 +819,45 @@ namespace ps2x::iop::detail
             }
         }
 
+        // Only the thread and timer minima are cached. Read queue heads and
+        // interrupt enables live, including after guest callbacks and EE transfers.
+        uint64_t nextIdleEvent() const noexcept
+        {
+            uint64_t next = timrman.nextEventCycle(kernel.idleUntil());
+            if (!pendingDmaInterrupts.empty())
+                next = std::min(next, pendingDmaInterrupts.begin()->first);
+            if (!pendingGuestCallbacks.empty())
+                next = std::min(next, pendingGuestCallbacks.begin()->first);
+            if (memory.interruptControl() != 0u)
+            {
+                if (!pendingSifDmaCompletions.empty())
+                    next = std::min(next, pendingSifDmaCompletions.begin()->first);
+                if (!pendingThreadAlarms.empty())
+                    next = std::min(next, pendingThreadAlarms.begin()->first);
+            }
+            return next;
+        }
+
         void runCycles(uint64_t cycles) noexcept
+        {
+            const uint64_t target = totalCycles + cycles;
+            // The loop services [totalCycles, target). An event exactly at
+            // target belongs to the next slice. Commands and latched IRQs
+            // have no queue deadline and must still enter the normal pump.
+            constexpr uint32_t irqMask = (1u << 3) | (1u << IopSio2::kIrq);
+            if (target > totalCycles && target <= nextIdleEvent() && !rpc.hasPendingCommands() &&
+                !(memory.interruptControl() && (memory.interruptStatus() & memory.interruptMask() & irqMask)))
+            {
+                totalCycles = target;
+                return;
+            }
+            runUntil(target);
+        }
+
+        void runUntil(uint64_t target) noexcept
         {
             try
             {
-                const uint64_t target = totalCycles + cycles;
                 while (totalCycles < target)
                 {
                     rpc.dispatchPendingCommands(*this);
@@ -798,16 +869,7 @@ namespace ps2x::iop::detail
                     IopThread *next = kernel.beginNextReady(totalCycles);
                     if (!next)
                     {
-                        uint64_t nextWake = kernel.nextWakeCycle(target);
-                        for (const auto &[irq, completionCycle] : pendingDmaInterrupts)
-                            nextWake = std::min(nextWake, completionCycle);
-                        if (!pendingGuestCallbacks.empty())
-                            nextWake = std::min(nextWake, pendingGuestCallbacks.begin()->first);
-                        if (memory.interruptControl() != 0u && !pendingSifDmaCompletions.empty())
-                            nextWake = std::min(nextWake, pendingSifDmaCompletions.begin()->first);
-                        if (memory.interruptControl() != 0u && !pendingThreadAlarms.empty())
-                            nextWake = std::min(nextWake, pendingThreadAlarms.begin()->first);
-                        nextWake = timrman.nextEventCycle(nextWake);
+                        const uint64_t nextWake = nextIdleEvent();
                         totalCycles = std::max(totalCycles + 1u, std::min(target, nextWake));
                         continue;
                     }
@@ -878,7 +940,13 @@ namespace ps2x::iop::detail
                 }
             } scope{kernel, loader, previousThread, activeCpu, activeCpu};
             const uint64_t firstInstruction = totalInstructions;
-            const uint64_t deadline = totalCycles + 2u * kIopClockHz;
+            constexpr uint64_t window = 2u * kIopClockHz;
+            uint64_t deadline = totalCycles + window;
+            uint64_t instructionLimit = firstInstruction + kMaxCallInstructions;
+            uint64_t completed = sio2.stats().completedPageOperations;
+            // A measured 8 MiB guest format takes 27 two-second windows at
+            // current bus timing. Leave headroom for retries and dirty media.
+            unsigned windowsRemaining = 64;
             for (;;)
             {
                 const IopThread *thread = kernel.findThread(loader);
@@ -893,9 +961,15 @@ namespace ps2x::iop::detail
                     }
                     break; // A fault/ExitThread is not a returned start value.
                 }
-                if (totalCycles >= deadline ||
-                    totalInstructions - firstInstruction >= kMaxCallInstructions)
-                    break;
+                if (totalCycles >= deadline || totalInstructions >= instructionLimit)
+                {
+                    // Probes, failed requests and pad polls cannot renew the budget.
+                    if (!rpcCall || completed == sio2.stats().completedPageOperations || --windowsRemaining == 0)
+                        break;
+                    completed = sio2.stats().completedPageOperations;
+                    deadline = totalCycles + window;
+                    instructionLimit = totalInstructions + kMaxCallInstructions;
+                }
                 runCycles(std::min<uint64_t>(kDefaultSlice, deadline - totalCycles));
             }
             std::ostringstream out;
@@ -931,7 +1005,10 @@ namespace ps2x::iop::detail
                 return result;
             }
             if (!loaded.relocationsComplete)
-                log(LogLevel::Warning, "[IOP] one or more IRX relocations were unsupported");
+            {
+                log(LogLevel::Error, "[IOP] rejected incomplete IRX relocation");
+                return result;
+            }
 
             Module module;
             module.id = nextModuleId++;
@@ -1001,12 +1078,17 @@ namespace ps2x::iop::detail
                 return false;
             // A removable IRX normally exposes a stop entry through module metadata. We do not guess it; terminate owned execution and release the image cleanly.
             kernel.terminateThreadsInRange(it->second.base, it->second.size);
+            CardResidentLink(memory, imports).unloading(it->second.base, it->second.size);
             rpc.removeServersInRange(it->second.base, it->second.size);
             imports.eraseRange(it->second.base, it->second.size);
             const auto ownsCallback = [&](uint32_t function) {
                 const uint32_t target = physicalAddress(function);
                 return target >= it->second.base && target - it->second.base < it->second.size;
             };
+            for (auto &handler : secrBootHandlers)
+                if (ownsCallback(handler.function)) handler = {};
+            for (auto *handler : {&secrMcCommandHandler, &secrMcDevIdHandler, &checkKelfPathCallback})
+                if (ownsCallback(handler->function)) *handler = {};
             for (auto alarm = pendingThreadAlarms.begin(); alarm != pendingThreadAlarms.end();)
                 if (ownsCallback(alarm->second.callback.function)) alarm = pendingThreadAlarms.erase(alarm);
                 else ++alarm;
@@ -1045,7 +1127,7 @@ namespace ps2x::iop::detail
         IopImportRegistry imports;
         IopLoadcore loadcore;
         std::map<int, Module> modules;
-        std::map<int, uint64_t> pendingDmaInterrupts;
+        std::multimap<uint64_t, IopMemory::DmaStart> pendingDmaInterrupts;
         std::multimap<uint64_t, ScheduledGuestCallback> pendingGuestCallbacks;
         std::multimap<uint64_t, ScheduledGuestCallback> pendingSifDmaCompletions;
         std::multimap<uint64_t, ThreadAlarm> pendingThreadAlarms;
@@ -1071,6 +1153,7 @@ namespace ps2x::iop::detail
         GuestCallback secrMcCommandHandler;
         GuestCallback secrMcDevIdHandler;
         GuestCallback checkKelfPathCallback;
+        std::array<GuestCallback, 3> secrBootHandlers{};
     };
 
     IopEmulator::IopEmulator(IopHost &host)
@@ -1079,6 +1162,12 @@ namespace ps2x::iop::detail
     }
 
     IopEmulator::~IopEmulator() = default;
+
+    void IopEmulator::mountCard(unsigned slot, CardStore *store) noexcept
+    {
+        CardResidentLink(m_impl->memory, m_impl->imports).mediaChanged(slot);
+        m_impl->sio2.mount(slot, store);
+    }
 
     void IopEmulator::reset()
     {

@@ -1,6 +1,7 @@
 #include "ps2x/iop/iop_subsystem.h"
 
 #include "iop_service.h"
+#include "ps2x/iop/legacy_card.h"
 #include "iop_module_manager.h"
 #include "emulator/iop_emulator.h"
 #include "module_factories.h"
@@ -22,9 +23,10 @@ namespace ps2x::iop
             : host(hostRef),
               emulator(hostRef)
         {
-            const char *hostCard = std::getenv("PS2X_HOST_MEMORY_CARD");
-            hostMemoryCard = !(hostCard && hostCard[0] == '0');
-            coreServices.emplace_back(detail::createMcservService(host));
+#ifdef REAPE3_DEV_LEGACY_MC
+            if (legacyCardEnabled())
+                coreServices.emplace_back(detail::createMcservService(host));
+#endif
             coreServices.emplace_back(detail::createDbcmanService(host));
             coreServices.emplace_back(detail::createLibSdService(host));
             refreshServiceModuleKeys();
@@ -69,17 +71,12 @@ namespace ps2x::iop
             }
         }
 
-        // Host-folder memory card. A disc-supplied MCSERV/MCMAN pair reaches the card through SIO2, and the
-        // SIO2 emulation models controllers only (no card device), so that pair can only ever report
-        // "no memory card". While such a physical server owns a memory-card SID, its RPCs are served by the
-        // MCSERV HLE service (host folders mc0/mc1) instead. It is looked up directly, not through `routes`:
-        // a module loaded from a memory buffer has no path, so the service is never "active" by module name.
-        // PS2X_HOST_MEMORY_CARD=0 restores the physical route.
+        // Only the explicit developer comparison build can register this service.
         detail::IopService *hostMemoryCardService(uint32_t sid) const
         {
             constexpr uint32_t kMcservSid = 0x80000400u;
             constexpr uint32_t kMcservDev9Sid = 0x80000480u;
-            if (!hostMemoryCard || (sid != kMcservSid && sid != kMcservDev9Sid) || !emulator.hasRpcServer(sid))
+            if (!legacyCardEnabled() || (sid != kMcservSid && sid != kMcservDev9Sid) || !emulator.hasRpcServer(sid))
                 return nullptr;
             for (const auto &service : coreServices)
             {
@@ -97,8 +94,7 @@ namespace ps2x::iop
                 return;
             hostMemoryCardLogged = true;
             host.log(LogLevel::Info,
-                     "[IOP:HLE] memory card: physical MCSERV owns the card SID but SIO2 has no card device; "
-                     "serving card RPCs from the host folder (PS2X_HOST_MEMORY_CARD=0 disables)");
+                     "[IOP:HLE] developer comparison using legacy host-folder memory card");
         }
 
         void recordLoadOutcome(std::string_view path, bool hle)
@@ -114,13 +110,28 @@ namespace ps2x::iop
             host.log(hle ? LogLevel::Info : LogLevel::Warning, message);
         }
 
+        std::vector<uint8_t> resident;
+
+        bool startResident()
+        {
+            if (resident.empty())
+                return true;
+            const auto size = static_cast<uint32_t>(resident.size());
+            const auto staging = emulator.allocateMemoryHigh(size, 16);
+            if (!staging)
+                return false;
+            const bool copied = emulator.writeMemory(staging, resident.data(), size);
+            const auto loaded = copied ? emulator.loadModuleIopBuffer(staging, nullptr, 0) : ModuleLoadResult{};
+            (void)emulator.freeMemory(staging);
+            return loaded.moduleId > 0 && loaded.startResult == 0;
+        }
+
         IopHost &host;
         detail::ServiceList coreServices;
         std::unordered_map<uint32_t, detail::IopService *> routes;
         std::vector<std::string> loadOutcomes;
         std::unordered_set<std::string> loggedLoadPaths;
         std::string lastError;
-        bool hostMemoryCard = true;
         bool hostMemoryCardLogged = false;
         detail::IopModuleManager moduleManager;
         detail::IopEmulator emulator;
@@ -134,6 +145,22 @@ namespace ps2x::iop
     IopSubsystem::~IopSubsystem() = default;
     IopSubsystem::IopSubsystem(IopSubsystem &&) noexcept = default;
     IopSubsystem &IopSubsystem::operator=(IopSubsystem &&) noexcept = default;
+
+    bool IopSubsystem::setResident(std::vector<uint8_t> image)
+    {
+        if (image.size() > 0x200000 || (!image.empty() && !m_impl->resident.empty()))
+            return false;
+        m_impl->resident = std::move(image);
+        if (m_impl->startResident())
+            return true;
+        m_impl->resident.clear();
+        return false;
+    }
+
+    void IopSubsystem::mountCard(unsigned slot, CardStore *store) noexcept
+    {
+        m_impl->emulator.mountCard(slot, store);
+    }
 
     void IopSubsystem::reset()
     {
@@ -149,6 +176,12 @@ namespace ps2x::iop
             }
         }
         m_impl->emulator.reset();
+        if (!m_impl->startResident())
+        {
+            m_impl->host.log(LogLevel::Error, "[IOP] resident failed to restart, ejecting media");
+            for (unsigned slot = 0; slot < 2; ++slot)
+                mountCard(slot, nullptr);
+        }
         m_impl->refreshServiceModuleKeys();
         m_impl->rebuildRoutes();
     }

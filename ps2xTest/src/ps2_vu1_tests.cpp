@@ -9,10 +9,12 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <vector>
 
 namespace
@@ -228,7 +230,7 @@ void register_ps2_vu1_tests()
             const char *path = std::getenv("PS2X_VU1_REPLAY");
             if (path == nullptr || *path == 0)
             {
-                std::printf("      (not run: PS2X_VU1_REPLAY is not set)\n");
+                t.Skip("PS2X_VU1_REPLAY is not set");
                 return;
             }
             Vu1Fixture fx;
@@ -246,6 +248,41 @@ void register_ps2_vu1_tests()
             t.IsTrue(result.runs != 0u, "the capture file holds at least one run");
             t.Equals(static_cast<uint32_t>(result.mismatches), 0u,
                      "every replayed run reproduces the recorded registers, cycle count, data memory and GS output");
+
+            // Mode 3 uses the local AOT kernels when available and the reference path otherwise.
+            const auto compiled = vu1ReplayCapture(path, fx.gs, 3u);
+            t.IsTrue(compiled.opened && compiled.runs == result.runs, "mode 3 replays the complete recording");
+            t.IsTrue(compiled.mismatches == 0u, "mode 3 reproduces register bits, timing, data and ordered kicks");
+            t.IsTrue(compiled.cycles == result.cycles && compiled.gsBytes == result.gsBytes,
+                     "mode 3 preserves total cycles and GS traffic");
+        });
+
+        tc.Run("A copied interpreter retains pending VF writes when the source resets", [](TestCase &t)
+        {
+            Vu1Fixture fx;
+            t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
+            writeVuInstructionPair(fx.code, 0, 0, makeVuUpper(0x28, 0xF, 3, 2, 6));
+            writeVuInstructionPair(fx.code, 8, 0, makeVuUpper(0x28, 0x3, 3, 2, 5));
+            for (uint32_t pc = 16; pc < 48; pc += 8)
+                writeVuInstructionPair(fx.code, pc, 0, kVuUpperNop);
+
+            auto source = std::make_unique<VU1Interpreter>();
+            auto resumed = std::make_unique<VU1Interpreter>();
+            source->state().vf[2][0] = 10.0f;
+            source->state().vf[3][3] = 12.0f;
+            source->execute(fx.code, PS2_VU1_CODE_SIZE, fx.data, PS2_VU1_DATA_SIZE,
+                            fx.gs, nullptr, 0, 0, 0, 2);
+            t.Equals(source->state().vf[6][0], 0.0f, "VF6 should still be pending");
+            *resumed = *source;
+            source->reset();
+            resumed->resume(fx.code, PS2_VU1_CODE_SIZE, fx.data, PS2_VU1_DATA_SIZE,
+                            fx.gs, nullptr, 0, 0, 2);
+            t.Equals(resumed->state().vf[6][0], 10.0f, "VF6 commits after four cycles");
+            t.Equals(resumed->state().vf[5][3], 0.0f, "VF5 waits another cycle");
+            resumed->resume(fx.code, PS2_VU1_CODE_SIZE, fx.data, PS2_VU1_DATA_SIZE,
+                            fx.gs, nullptr, 0, 0, 1);
+            t.Equals(resumed->state().vf[5][3], 12.0f, "VF5 commits its selected lane");
+            t.Equals(resumed->state().vf[5][0], 0.0f, "VF5 preserves its masked lane");
         });
 
         tc.Run("upper ADD applies the destination mask", [](TestCase &t)
@@ -506,6 +543,37 @@ void register_ps2_vu1_tests()
             t.Equals(vu1.state().vf[1][1], 220.0f, "upper ADD should write y after lower read");
             t.Equals(vu1.state().vf[1][2], 330.0f, "upper ADD should write z after lower read");
             t.Equals(vu1.state().vf[1][3], 440.0f, "upper ADD should write w after lower read");
+        });
+
+        tc.Run("lower side sees constant vf0 when upper uses vf0 as a discard destination", [](TestCase &t)
+        {
+            Vu1Fixture fx;
+            t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
+
+            writeVuInstructionPair(fx.code,
+                                   0u,
+                                   makeVuSq(0xFu, 0u, 1u, 0),                 // SQ.xyzw vf0, 0(vi1)
+                                   makeVuUpper(0x2Cu, 0xFu, 3u, 2u, 0u));     // SUB.xyzw vf0, vf2, vf3
+
+            VU1Interpreter vu1;
+            vu1.state().vi[1] = 6;
+            vu1.state().vf[2][0] = 5.0f;
+            vu1.state().vf[2][1] = 6.0f;
+            vu1.state().vf[2][2] = 7.0f;
+            vu1.state().vf[2][3] = 9.0f;
+            vu1.state().vf[3][0] = 1.0f;
+            vu1.state().vf[3][1] = 1.0f;
+            vu1.state().vf[3][2] = 1.0f;
+            vu1.state().vf[3][3] = 1.0f;
+
+            vu1.execute(fx.code, PS2_VU1_CODE_SIZE, fx.data, PS2_VU1_DATA_SIZE, fx.gs, &fx.mem, 0u, 0u, 0u, 2u);
+
+            float stored[4] = {};
+            readVuQword(fx.data, 6u, stored);
+            t.Equals(stored[0], 0.0f, "SQ should store the constant vf0.x");
+            t.Equals(stored[1], 0.0f, "SQ should store the constant vf0.y");
+            t.Equals(stored[2], 0.0f, "SQ should store the constant vf0.z");
+            t.Equals(stored[3], 1.0f, "SQ should store the constant vf0.w");
         });
 
         tc.Run("upper suppresses only the colliding lower VF write", [](TestCase &t)
@@ -840,9 +908,9 @@ void register_ps2_vu1_tests()
             };
             constexpr EfuCase cases[] = {
                 {0x70u, 11u}, {0x71u, 18u}, {0x72u, 18u}, {0x73u, 24u},
-                {0x74u, 54u}, {0x75u, 54u}, {0x76u, 12u}, {0x77u, 18u},
-                {0x78u, 12u}, {0x79u, 29u}, {0x7Au, 12u}, {0x7Cu, 54u},
-                {0x7Du, 44u}};
+                {0x74u, 54u}, {0x75u, 54u}, {0x76u, 12u}, {0x78u, 12u},
+                {0x79u, 18u}, {0x7Au, 12u}, {0x7Cu, 29u}, {0x7Du, 54u},
+                {0x7Eu, 44u}};
 
             for (const EfuCase &efu : cases)
             {
@@ -870,6 +938,8 @@ void register_ps2_vu1_tests()
                          "WAITP should count every EFU stall as an elapsed VU cycle");
                 t.IsTrue(std::isfinite(vu1.state().p),
                          "architected EFU opcode should commit a finite P result");
+                if (efu.opcode == 0x79u)
+                    t.Equals(vu1.state().p, 2.0f, "ERSQRT (0x79) of vf1x = 0.25 should give P = 2");
             }
         });
 
@@ -1165,6 +1235,38 @@ void register_ps2_vu1_tests()
             fx.mem.write64(PS2_VU1_CODE_BASE, packVuInstructionPair(makeVuIaddiu(1u, 0u, 2), kVuUpperNop));
             vu1.execute(fx.code, PS2_VU1_CODE_SIZE, fx.data, PS2_VU1_DATA_SIZE, fx.gs, &fx.mem, 0u, 0u, 0u, 1u);
             t.Equals(vu1.state().vi[1], 2, "second execution should rebuild decode after the direct write");
+        });
+
+        tc.Run("XGKICK exceptions preserve the host rounding mode", [](TestCase &t)
+        {
+            Vu1Fixture fx;
+            if (!fx.initialize())
+            {
+                t.IsTrue(false, "fixture initialization failed");
+                return;
+            }
+            struct SubmitFailure {};
+            fx.mem.setGifPacketCallback([](const uint8_t *, uint32_t) { throw SubmitFailure{}; });
+            const uint64_t tag = makeGifTag(1u, GIF_FMT_IMAGE, 0u);
+            std::memcpy(fx.data, &tag, sizeof(tag));
+            writeVuInstructionPair(fx.code, 0u, makeVuLowerSpecial(0x6Cu, 0u), kVuUpperNop);
+            VU1Interpreter vu;
+            const int original = std::fegetround();
+            t.Equals(std::fesetround(FE_TONEAREST), 0, "set host rounding");
+            bool caught = false;
+            try
+            {
+                vu.execute(fx.code, PS2_VU1_CODE_SIZE, fx.data, PS2_VU1_DATA_SIZE,
+                           fx.gs, &fx.mem, 0u, 0u, 0u, 3u);
+            }
+            catch (const SubmitFailure &)
+            {
+                caught = true;
+            }
+            const int observed = std::fegetround();
+            std::fesetround(original);
+            t.IsTrue(caught, "original PATH1 exception must escape");
+            t.Equals(observed, FE_TONEAREST, "restore host rounding on exceptional exit");
         });
 
         tc.Run("XGKICK sends a VU memory GIF packet through PATH1", [](TestCase &t)
@@ -1465,6 +1567,8 @@ void register_ps2_vu1_tests()
             const uint32_t mscalCmd = makeVifCmd(0x14u, 0u, 0u);
             mem.processVIF1Data(reinterpret_cast<const uint8_t *>(&mscalCmd), sizeof(mscalCmd));
 
+            // Drain the threaded GS before inspecting its raw swizzled bytes.
+            t.Equals(gs.ReadVram(GS_PSM_CT32, 0u, 1u, 0u, 0u), 0x93929190u, "uploaded PATH1 pixel");
             const uint8_t *vramOut = mem.getGSVRAM();
             bool imageOk = true;
             for (uint32_t x = 0; x < 4u && imageOk; ++x)

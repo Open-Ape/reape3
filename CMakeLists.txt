@@ -11,6 +11,16 @@ endif()
 
 project(PS2RetroX)
 
+option(REAPE3_STRICT_IOP "Build the isolated IOP feasibility targets" OFF)
+option(REAPE3_BUILD_IOP_REFERENCE "Also build the existing comparison graph" OFF)
+if(REAPE3_STRICT_IOP)
+    enable_testing()
+    add_subdirectory(ps2xIopRecomp)
+    if(NOT REAPE3_BUILD_IOP_REFERENCE)
+        return()
+    endif()
+endif()
+
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(PS2X_BUILD_RECOMP "Build ps2xRecomp" ON)

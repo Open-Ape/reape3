@@ -1,4 +1,5 @@
 #include "ps2_runtime.h"
+#include "runtime/ee_scheduler.h"
 #include "ps2_runtime_macros.h"
 
 #include <cstdint>
@@ -23,10 +24,49 @@ static void require(bool ok, const char *message)
         throw std::runtime_error(message);
 }
 
+static constexpr uint32_t kOwner = 0x100100u, kCallback = 0x100200u, kFinish = 0x100300u;
+static unsigned completed = 0;
+
+static void checkSequentialOwners()
+{
+    auto runtime = std::make_unique<PS2Runtime>();
+    require(runtime->memory().initialize(), "memory initialization failed");
+    auto &ee = runtime->eeScheduler();
+    R5900Context main{};
+    ee.reset(runtime->memory().getRDRAM(), main);
+    runtime->registerFunction(kOwner, [](uint8_t *, R5900Context *ctx, PS2Runtime *rt) {
+        ctx->pc = 0;
+        GuestInvocation callback{};
+        callback.context.pc = kCallback;
+        rt->eeScheduler().invokeCurrent(std::move(callback));
+    });
+    runtime->registerFunction(kCallback, [](uint8_t *, R5900Context *ctx, PS2Runtime *rt) {
+        const uint32_t sp = GPR_U32(ctx, 29);
+        const uint32_t nested = rt->eeScheduler().invocationStackTop();
+        require(sp != 0 && nested != 0 && nested != sp, "nested callback reused live stack");
+        ++completed;
+        rt->eeScheduler().exitCurrent(true);
+    });
+    runtime->registerFunction(kFinish, [](uint8_t *, R5900Context *, PS2Runtime *rt) { rt->requestStop(); });
+    for (int i = 0; i <= 25; ++i)
+    {
+        EeThreadCreateParams params{};
+        params.entry = i == 25 ? kFinish : kOwner;
+        params.stack = 0x120000;
+        params.stackSize = 0x4000;
+        params.priority = 8;
+        const int id = ee.createThread(params);
+        require(id > 0 && ee.startThread(id, 0, main, false) == 0, "owner thread setup failed");
+    }
+    ee.run();
+    require(completed == 25, "sequential callbacks did not finish");
+}
+
 int main()
 {
     try
     {
+        checkSequentialOwners();
         // Runtime objects are deliberately heap-allocated; the full test suite
         // has unrelated Windows host-stack pressure in its TestEnv fixtures.
         auto runtime = std::make_unique<PS2Runtime>();

@@ -78,13 +78,13 @@ namespace ps2_syscalls
             invocations.reserve(handlers.size());
             for (const PS2Runtime::EeExitHandlerRegistration &handler : handlers)
             {
-                if (handler.function == 0u || !runtime->hasFunction(handler.function))
+                if (handler.function == 0u)
                 {
                     continue;
                 }
                 GuestInvocation invocation{};
                 invocation.kind = GuestInvocationKind::ExitHandler;
-                invocation.context = *ctx;
+                invocation.context = ee.captureInvocationContext(*ctx);
                 invocation.context.pc = handler.function;
                 SET_GPR_U32(&invocation.context, 4, handler.argument);
                 SET_GPR_U32(&invocation.context, 29, ee.invocationStackTop());
@@ -133,8 +133,10 @@ namespace ps2_syscalls
                               bool interruptSafe)
         {
             EeScheduler &ee = scheduler(rdram, ctx, runtime);
-            const int result = ee.wakeupThread(static_cast<int>(getRegU32(ctx, 4)), interruptSafe);
-            setReturnS32(ctx, result);
+            const int id = static_cast<int>(getRegU32(ctx, 4));
+            // Keep scheduler error codes intact and report the target ID on success.
+            const int result = ee.wakeupThread(id, interruptSafe);
+            setReturnS32(ctx, result == KE_OK ? id : result);
             ee.transferIfRequested(interruptSafe);
         }
 
@@ -247,7 +249,7 @@ namespace ps2_syscalls
         {
             runtime->guestFree(ownedStack);
         }
-        setReturnS32(ctx, result);
+        setReturnS32(ctx, result == KE_OK ? id : result);
     }
 
     void StartThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -282,7 +284,7 @@ namespace ps2_syscalls
             target->ownsStack = true;
         }
         const int result = ee.startThread(id, arg, *ctx, false);
-        setReturnS32(ctx, result);
+        setReturnS32(ctx, result == KE_OK ? id : result);
         ee.transferIfRequested(false);
     }
 
@@ -301,13 +303,14 @@ namespace ps2_syscalls
     void TerminateThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         EeScheduler &ee = scheduler(rdram, ctx, runtime);
+        const int id = static_cast<int>(getRegU32(ctx, 4));
         uint32_t ownedStack = 0;
-        const int result = ee.terminateThread(static_cast<int>(getRegU32(ctx, 4)), ownedStack, false);
+        const int result = ee.terminateThread(id, ownedStack, false);
         if (ownedStack != 0u)
         {
             runtime->guestFree(ownedStack);
         }
-        setReturnS32(ctx, result);
+        setReturnS32(ctx, result == KE_OK ? id : result);
     }
 
     void SuspendThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -345,14 +348,22 @@ namespace ps2_syscalls
             setReturnS32(ctx, KE_UNKNOWN_THID);
             return;
         }
-        auto *status = getEeGuestStruct<ee_thread_status_t>(rdram, getRegU32(ctx, 5));
+        // Address zero is a status-only query even though it maps to guest RAM.
+        const int rawStatus = rawThreadStatus(thread->status);
+        const uint32_t statusAddress = getRegU32(ctx, 5);
+        if (statusAddress == 0u)
+        {
+            setReturnS32(ctx, rawStatus);
+            return;
+        }
+        auto *status = getEeGuestStruct<ee_thread_status_t>(rdram, statusAddress);
         if (!status)
         {
             setReturnS32(ctx, KE_ERROR);
             return;
         }
         *status = {};
-        status->status = rawThreadStatus(thread->status);
+        status->status = rawStatus;
         status->func = thread->entry;
         status->stack = thread->stack;
         status->stack_size = static_cast<int>(thread->stackSize);
@@ -364,7 +375,7 @@ namespace ps2_syscalls
         status->waitType = rawWaitType(thread->wait.reason);
         status->waitId = waitId(*thread);
         status->wakeupCount = thread->wakeupCount;
-        setReturnS32(ctx, KE_OK);
+        setReturnS32(ctx, rawStatus);
     }
 
     void iReferThreadStatus(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -376,7 +387,11 @@ namespace ps2_syscalls
     {
         EeScheduler &ee = scheduler(rdram, ctx, runtime);
         ee.sleepCurrent();
-        setReturnS32(ctx, KE_OK);
+        // Only a pending wake returns here. A blocked call resumes via makeReady.
+        if (ctx != ee.currentContext())
+        {
+            setReturnS32(ctx, ee.currentThreadId());
+        }
     }
 
     void WakeupThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

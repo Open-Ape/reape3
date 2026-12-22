@@ -1,3 +1,4 @@
+#include "runtime/ps2_health.h"
 #include "Common.h"
 #include "SIF.h"
 #include "../Syscalls/RPC.h"
@@ -89,16 +90,30 @@ namespace ps2_stubs
         uint32_t g_sifWireLogCount = 0u;
         struct RawRpcServer { uint32_t sid=0u, handle=0u, buffer=0u, size=0u; };
         std::unordered_map<uint32_t, RawRpcServer> g_sifRawRpcServers;
-        // EE source of the latest SIF DMA into each IOP destination. An RPC's argument block is DMA'd to
-        // the server's IOP buffer just before the call packet, so this is the caller's own packet.
-        struct RawRpcArgumentSource { uint32_t source=0u, size=0u; };
-        std::unordered_map<uint32_t, RawRpcArgumentSource> g_sifRawArgumentSources;
+        // FILEIO answers through two EE buffers that the client registers, used in turn.
+        std::array<uint32_t, 2> g_sifFileIoBuffers{};
+        uint32_t g_sifFileIoBufferIndex = 0u;
 
+        constexpr uint32_t kFileIoSid = 0x80000001u;
+        constexpr uint32_t kFileIoCapacity = 2048u;
         constexpr uint32_t kSifRegBootStatus = 0x4u;
         constexpr uint32_t kSifRegMainAddr = 0x80000000u;
         constexpr uint32_t kSifRegSubAddr = 0x80000001u;
         constexpr uint32_t kSifRegMsCom = 0x80000002u;
         constexpr uint32_t kSifBootReadyMask = 0x00020000u;
+
+        void resetRawTransportLocked()
+        {
+            g_sifInboundPackets.clear();
+            g_sifPacketStaged = false;
+            g_sifRawReceiveBuffer = 0u;
+            g_sifRawRpcInitAnswered = false;
+            g_sifRawOwner = nullptr;
+            g_sifWireLogCount = 0u;
+            g_sifRawRpcServers.clear();
+            g_sifFileIoBuffers = {};
+            g_sifFileIoBufferIndex = 0u;
+        }
 
         void seedDefaultSifRegsLocked()
         {
@@ -110,14 +125,7 @@ namespace ps2_stubs
             g_sifCmdInitialized = false;
             g_sifGetRegLogCount = 0u;
             g_sifSetRegLogCount = 0u;
-            g_sifInboundPackets.clear();
-            g_sifPacketStaged = false;
-            g_sifRawReceiveBuffer = 0u;
-            g_sifRawRpcInitAnswered = false;
-            g_sifRawOwner = nullptr;
-            g_sifWireLogCount = 0u;
-            g_sifRawRpcServers.clear();
-            g_sifRawArgumentSources.clear();
+            resetRawTransportLocked();
 
             g_sifRegs[kSifRegBootStatus] = kSifBootReadyMask;
             g_sifRegs[kSifRegMainAddr] = 0u;
@@ -185,6 +193,20 @@ namespace ps2_stubs
             return false;
         }
 
+        // Whole range in the low 32 MiB of KUSEG: isCopyableGuestAddress() is true for every byte and
+        // getMemPtr() is rdram + address. The byte loops below then equal one memcpy (buffers apart).
+        bool isPlainRamRange(uint32_t address, uint32_t sizeBytes)
+        {
+            static_assert(PS2_RAM_SIZE <= PS2_EE_UNCACHED_RAM_MIRROR_BASE && PS2_RAM_SIZE <= PS2_SCRATCHPAD_BASE);
+            return address < PS2_RAM_SIZE && sizeBytes <= PS2_RAM_SIZE - address;
+        }
+
+        bool hostBuffersApart(const uint8_t *a, const uint8_t *b, uint32_t sizeBytes)
+        {
+            const auto x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
+            return x + sizeBytes <= y || y + sizeBytes <= x;
+        }
+
         bool canAccessEeRange(const uint8_t *rdram, uint32_t address, uint32_t sizeBytes)
         {
             if (!rdram)
@@ -198,6 +220,10 @@ namespace ps2_stubs
             if (sizeBytes - 1u > std::numeric_limits<uint32_t>::max() - address)
             {
                 return false;
+            }
+            if (isPlainRamRange(address, sizeBytes))
+            {
+                return true; // every byte is copyable and maps to rdram + address
             }
             for (uint32_t i = 0u; i < sizeBytes; ++i)
             {
@@ -215,6 +241,11 @@ namespace ps2_stubs
             if ((!destination && sizeBytes != 0u) || !canAccessEeRange(rdram, address, sizeBytes))
                 return false;
             auto *bytes = static_cast<uint8_t *>(destination);
+            if (sizeBytes != 0u && isPlainRamRange(address, sizeBytes) && hostBuffersApart(bytes, rdram + address, sizeBytes))
+            {
+                std::memcpy(bytes, rdram + address, sizeBytes);
+                return true;
+            }
             for (uint32_t i = 0u; i < sizeBytes; ++i)
             {
                 const uint8_t *source = getConstMemPtr(rdram, address + i);
@@ -231,6 +262,11 @@ namespace ps2_stubs
                 return false;
             ps2TraceGuestRangeWrite(rdram, address, sizeBytes, "SIF IOP-to-EE DMA", nullptr);
             const auto *bytes = static_cast<const uint8_t *>(source);
+            if (sizeBytes != 0u && isPlainRamRange(address, sizeBytes) && hostBuffersApart(bytes, rdram + address, sizeBytes))
+            {
+                std::memcpy(rdram + address, bytes, sizeBytes);
+                return true;
+            }
             for (uint32_t i = 0u; i < sizeBytes; ++i)
             {
                 uint8_t *destination = getMemPtr(rdram, address + i);
@@ -267,9 +303,9 @@ namespace ps2_stubs
 
         RawRpcServer bindRawRpcServer(PS2Runtime *runtime, uint32_t sid)
         {
-            // ROM iopheap/loadfile have direct runtime APIs already. Other SIDs
+            // ROM iopheap/loadfile/fileio have direct runtime APIs already. Other SIDs
             // bind only after the real backend has registered a service.
-            if (sid != 0x80000003u && sid != 0x80000006u && !PS2IopTransport::canBindRpc(runtime,sid))
+            if (sid != kFileIoSid && sid != 0x80000003u && sid != 0x80000006u && !PS2IopTransport::canBindRpc(runtime,sid))
                 return {};
             {
                 std::lock_guard<std::mutex> lock(g_sifCmdStateMutex);
@@ -279,7 +315,7 @@ namespace ps2_stubs
             }
             // ROM requests are small fixed-layout messages. Reserving 64 KiB
             // each starves real modules of the contiguous IOP asset-ring block.
-            const uint32_t capacity = sid==0x80000003u ? 64u : sid==0x80000006u ? 512u : 0x4000u;
+            const uint32_t capacity = sid==0x80000003u ? 64u : sid==0x80000006u ? 512u : sid==kFileIoSid ? kFileIoCapacity : kRawRpcCapacity;
             const uint32_t allocation = runtime->allocateIopMemory(capacity + 64u, 64u);
             if (allocation == 0u) return {};
             RawRpcServer server{sid, allocation, allocation+64u, capacity};
@@ -298,6 +334,123 @@ namespace ps2_stubs
             (void)dispatchSifCommand(rdram,runtime,reply[2],reply.data(),sizeof(reply));
         }
 
+        // FILEIO: the RPC reply only says that the request was accepted. The result follows as command
+        // 0x80000011, whose handler copies it to the caller and signals the caller's semaphore.
+        // Layout: semaphore, function, result address, result size, result. A read adds the sizes and
+        // destinations of the unaligned head and tail, then their bytes. The aligned middle is sent directly.
+        void executeFileIo(uint8_t *rdram, PS2Runtime *runtime, const uint32_t *words, const RawRpcServer &server,
+                           const std::vector<uint8_t> &arguments)
+        {
+            const uint32_t function = words[8], receive = words[10], receiveSize = words[11];
+            const auto argument = [&](size_t index) {
+                uint32_t value = 0u;
+                if (index * 4u + 4u <= arguments.size()) std::memcpy(&value, arguments.data() + index * 4u, 4u);
+                return value;
+            };
+            std::array<uint32_t, 2> accepted{};
+            std::array<uint32_t, 41> response{};
+            uint32_t responseSize = 0u;
+            if (function == 0xFFu && (arguments.size() == 8u || arguments.size() == 4u))
+            {
+                std::lock_guard<std::mutex> lock(g_sifCmdStateMutex);
+                g_sifFileIoBuffers = {argument(0), argument(arguments.size() == 8u ? 1u : 0u)};
+                g_sifFileIoBufferIndex = 0u;
+                accepted = {0x30303033u, 2u}; // Version "3000" and the number of buffers.
+            }
+            else if (function <= 4u && function != 3u)
+            {
+                int32_t result = -9; // EBADF
+                const int32_t descriptor = static_cast<int32_t>(argument(3));
+                if (function == 0u && arguments.size() > 20u)
+                {
+                    const char *path = reinterpret_cast<const char *>(arguments.data() + 20u);
+                    const void *terminator = std::memchr(path, 0, std::min<size_t>(arguments.size() - 20u, 1024u));
+                    const auto device = terminator ? ps2x::iop::parsePs2Path(path).device : ps2x::iop::Ps2PathDevice::Invalid;
+                    const PS2Runtime::IoPaths &paths = PS2Runtime::getIoPaths();
+                    if (device != ps2x::iop::Ps2PathDevice::Rom0 && device != ps2x::iop::Ps2PathDevice::Cdrom)
+                        result = -19; // ENODEV
+                    else if ((argument(3) & 3u) != 1u)
+                        result = -13; // EACCES: both devices are read only.
+                    else
+                    {
+                        result = runtime->vfs().open(path, argument(3), {paths.hostRoot, paths.cdRoot, paths.mcRoot},
+                                                     runtime->romDevice());
+                        if (result < 0)
+                            result = -2; // ENOENT
+                    }
+                    std::cerr << "[SIF:fileio] open " << (terminator ? path : "?") << " -> " << result << '\n';
+                }
+                else if (function == 1u)
+                    result = runtime->vfs().close(descriptor) < 0 ? -9 : 0;
+                else if (function == 4u)
+                {
+                    const int64_t position = runtime->vfs().seek(descriptor, static_cast<int32_t>(argument(4)),
+                                                                 static_cast<int>(argument(5)));
+                    result = position < 0 ? -9 : static_cast<int32_t>(position);
+                }
+                else if (function == 2u)
+                {
+                    const uint32_t destination = argument(4), size = argument(5);
+                    if (size > PS2_RAM_SIZE || !canAccessEeRange(rdram, destination, size))
+                        result = -14; // EFAULT
+                    else
+                    {
+                        std::vector<uint8_t> data(size);
+                        const int64_t count = size ? runtime->vfs().read(descriptor, data.data(), size) : 0;
+                        if (count >= 0)
+                        {
+                            const uint32_t bytes = static_cast<uint32_t>(count);
+                            const uint32_t head = size < 64u ? bytes : std::min(bytes, (0u - destination) & 63u);
+                            const uint32_t tail = size < 64u ? 0u : (bytes - head) & 63u;
+                            response[5] = head;
+                            response[6] = tail;
+                            response[7] = destination;
+                            response[8] = destination + bytes - tail;
+                            if (head) std::memcpy(&response[9], data.data(), head);
+                            if (tail) std::memcpy(&response[25], data.data() + bytes - tail, tail);
+                            (void)writeEeRange(rdram, destination + head, data.data() + head, bytes - head - tail);
+                            result = static_cast<int32_t>(bytes);
+                        }
+                    }
+                }
+                if (result < 0)
+                    ps2x::health::hit("fileio.error", function);
+                response[0] = argument(0);
+                response[1] = function;
+                response[2] = argument(1);
+                response[3] = argument(2);
+                response[4] = static_cast<uint32_t>(result);
+                responseSize = function == 2u ? 164u : 32u;
+                accepted[0] = 1u;
+            }
+            else
+            {
+                ps2x::health::hit("fileio.unimplemented", function);
+                std::cerr << "[SIF:fileio] function 0x" << std::hex << function << std::dec << " is not implemented\n";
+            }
+
+            uint32_t buffer = 0u, index = 0u;
+            if (responseSize != 0u)
+            {
+                std::lock_guard<std::mutex> lock(g_sifCmdStateMutex);
+                index = g_sifFileIoBufferIndex;
+                buffer = g_sifFileIoBuffers[index];
+                g_sifFileIoBufferIndex ^= 1u;
+            }
+            if (responseSize != 0u && (buffer == 0u || !writeEeRange(rdram, buffer, response.data(), responseSize)))
+            {
+                ps2x::health::hit("fileio.reply_failed", function);
+                accepted[0] = responseSize = 0u;
+            }
+            (void)writeEeRange(rdram, receive, accepted.data(), std::min<uint32_t>(receiveSize, sizeof(accepted)));
+            replyRawRpc(rdram, runtime, words, 0x8000000Au, server);
+            if (responseSize != 0u)
+            {
+                const std::array<uint32_t, 4> command{16u, 0u, 0x80000011u, index};
+                (void)dispatchSifCommand(rdram, runtime, command[2], command.data(), sizeof(command));
+            }
+        }
+
         void executeRawRpc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, const uint32_t *words)
         {
             RawRpcServer server{};
@@ -309,9 +462,17 @@ namespace ps2_stubs
             const uint32_t function=words[8], sendSize=words[9], receive=words[10], receiveSize=words[11];
             if (server.handle==0u || sendSize>server.size || receiveSize>0x100000u ||
                 !canAccessEeRange(rdram,receive,receiveSize))
+            {
+                ps2x::health::hit("rpc.invalid", server.sid);
                 return;
+            }
             std::vector<uint8_t> arguments(sendSize);
             if (sendSize && !runtime->readIopMemory(server.buffer,arguments.data(),arguments.size())) return;
+            if (server.sid == kFileIoSid)
+            {
+                executeFileIo(rdram, runtime, words, server, arguments);
+                return;
+            }
             auto argumentWord=[&](size_t offset) {
                 uint32_t value=0u;
                 if (offset+4u<=arguments.size()) std::memcpy(&value,arguments.data()+offset,4u);
@@ -350,6 +511,8 @@ namespace ps2_stubs
                 {
                     const auto loaded=PS2IopTransport::loadIopBuffer(runtime,rdram,ctx,argumentWord(0u),
                         argumentSize ? arguments.data()+260u : nullptr,argumentSize);
+                    if (!loaded.handled || loaded.moduleId <= 0)
+                        ps2x::health::hit("iop.module_load");
                     result[0]=loaded.handled ? loaded.moduleId : -1;
                     result[1]=loaded.startResult;
                     handled=true;
@@ -373,69 +536,47 @@ namespace ps2_stubs
                 ps2x::iop::RpcRequest request{};
                 request.sid=server.sid; request.function=function; request.clientAddress=words[7];
                 request.send={0u,sendSize}; request.receive={receive,receiveSize};
-                handled=PS2IopTransport::handleRpcFromIopBuffer(runtime,rdram,ctx,request,server.buffer).handled;
+                const auto response = PS2IopTransport::handleRpcFromIopBuffer(runtime, rdram, ctx, request, server.buffer);
+                if (PS2IopTransport::aborted(response))
+                {
+                    ps2x::health::hit("rpc.aborted", server.sid);
+                    return;
+                }
+                handled = response.handled;
                 if (handled) { replyRawRpc(rdram,runtime,words,0x8000000Au,server); return; }
             }
             else if (server.sid!=0x80000003u && server.sid!=0x80000006u)
             {
-                // HLE services read their packet from EE memory. Hand them the caller's own argument block
-                // (the EE source of the DMA that filled this server's IOP buffer) whenever it still holds
-                // the bytes that were sent. Staging a copy in the host "guest heap" is only the fallback:
-                // that heap starts at the end of the ELF image, which is where the game's own allocator
-                // lives too. AE3's 0x414-byte memory-card directory packet staged there overwrote newlib's
-                // Bigint free list, and the next strtod() looped forever.
-                uint32_t inPlace=0u;
-                bool useInPlace=sendSize==0u;
-                if (!useInPlace)
+                // The DMA completed before CALL. The sender may already have reused
+                // its source. Stage only in the reserved window, never in the heap.
+                if (sendSize != 0u)
                 {
-                    RawRpcArgumentSource source{};
-                    {
-                        std::lock_guard<std::mutex> lock(g_sifCmdStateMutex);
-                        const auto found=g_sifRawArgumentSources.find(server.buffer);
-                        if (found!=g_sifRawArgumentSources.end()) source=found->second;
-                    }
-                    const uint32_t physical=source.source & 0x1FFFFFFFu;
-                    if (source.size>=sendSize && physical!=0u && canAccessEeRange(rdram,physical,sendSize))
-                    {
-                        std::vector<uint8_t> current(sendSize);
-                        if (readEeRange(rdram,physical,current.data(),sendSize) && current==arguments)
-                        {
-                            inPlace=physical;
-                            useInPlace=true;
-                        }
-                    }
+                    if (sendSize > kRawRpcCapacity ||
+                        (runtime->guestHeapBase() < kRawRpcScratch + sendSize && runtime->guestHeapLimit() > kRawRpcScratch) ||
+                        !writeEeRange(rdram, kRawRpcScratch, arguments.data(), sendSize))
+                        return;
                 }
-                if (useInPlace)
+                ps2x::iop::RpcRequest request{};
+                request.sid = server.sid;
+                request.function = function;
+                request.clientAddress = words[7];
+                request.send = {sendSize ? kRawRpcScratch : 0u, sendSize};
+                request.receive = {receive, receiveSize};
+                const auto response = PS2IopTransport::handleRpc(runtime, rdram, ctx, request);
+                if (PS2IopTransport::aborted(response))
                 {
-                    ps2x::iop::RpcRequest request{};
-                    request.sid=server.sid; request.function=function; request.clientAddress=words[7];
-                    request.send={inPlace,sendSize}; request.receive={receive,receiveSize};
-                    handled=PS2IopTransport::handleRpc(runtime,rdram,ctx,request).handled;
-                    if (handled) { replyRawRpc(rdram,runtime,words,0x8000000Au,server); return; }
+                    ps2x::health::hit("rpc.aborted", server.sid);
+                    return;
                 }
-                const uint32_t temporary=useInPlace ? 0u : runtime->guestMalloc(std::max(sendSize,16u),16u);
-                if (std::getenv("PS2X_DIAGNOSTIC_SECONDS"))
+                handled = response.handled;
+                if (handled)
                 {
-                    static unsigned diagnosticAllocations=0u;
-                    if (diagnosticAllocations++ < 24u)
-                        std::cerr << "[probe:rpc-allocation] sid=0x" << std::hex << server.sid
-                                  << " function=0x" << function << " temporary=0x" << temporary
-                                  << " bytes=0x" << sendSize << " receive=0x" << receive
-                                  << " receiveBytes=0x" << receiveSize << std::dec << '\n';
-                }
-                if (temporary!=0u)
-                {
-                    if (writeEeRange(rdram,temporary,arguments.data(),sendSize))
-                    {
-                        ps2x::iop::RpcRequest request{};
-                        request.sid=server.sid; request.function=function; request.clientAddress=words[7];
-                        request.send={temporary,sendSize}; request.receive={receive,receiveSize};
-                        handled=PS2IopTransport::handleRpc(runtime,rdram,ctx,request).handled;
-                    }
-                    runtime->guestFree(temporary);
-                    if (handled) { replyRawRpc(rdram,runtime,words,0x8000000Au,server); return; }
+                    replyRawRpc(rdram, runtime, words, 0x8000000Au, server);
+                    return;
                 }
             }
+            if (!handled)
+                ps2x::health::hit("rpc.unhandled", server.sid);
             if (receiveSize!=0u)
                 (void)writeEeRange(rdram,receive,result.data(),std::min<uint32_t>(receiveSize,sizeof(result)));
             if (g_sifWireLogCount++<64u)
@@ -459,6 +600,8 @@ namespace ps2_stubs
             if (words[2]==0x80000001u && packet.size()==24u)
             {
                 const bool accepted=PS2IopTransport::receiveCommand(runtime,packet.data(),packet.size());
+                if (!accepted)
+                    ps2x::health::hit("sif.rejected", words[2]);
                 if (g_sifWireLogCount++<64u)
                     std::cerr << "[SIF:wire:iop-sreg] index=" << words[4] << " value=0x" << std::hex
                               << words[5] << std::dec << " accepted=" << accepted << '\n';
@@ -468,6 +611,8 @@ namespace ps2_stubs
             {
                 if (!canAccessEeRange(rdram,words[7],40u)) return;
                 const auto server=bindRawRpcServer(runtime,words[8]);
+                if (!server.handle)
+                    ps2x::health::hit("rpc.bind_miss", words[8]);
                 if (g_sifWireLogCount++<64u)
                     std::cerr << "[SIF:wire:bind] sid=0x" << std::hex << words[8] << " handle=0x" << server.handle << std::dec << '\n';
                 replyRawRpc(rdram,runtime,words.data(),words[2],server);
@@ -495,6 +640,8 @@ namespace ps2_stubs
             if (words[2]!=0x80000002u)
             {
                 const bool accepted=PS2IopTransport::receiveCommand(runtime,packet.data(),packet.size());
+                if (!accepted)
+                    ps2x::health::hit("sif.rejected", words[2]);
                 if (g_sifWireLogCount++<64u)
                     std::cerr << "[SIF:wire:iop-command] cid=0x" << std::hex << words[2] << std::dec
                               << " bytes=" << packet.size() << " accepted=" << accepted << '\n';
@@ -536,6 +683,12 @@ namespace ps2_stubs
         }
     }
 
+    void resetRawSifTransport()
+    {
+        std::lock_guard<std::mutex> lock(g_sifCmdStateMutex);
+        resetRawTransportLocked();
+    }
+
     void resetSifState()
     {
         std::lock_guard<std::mutex> lock(g_sifCmdStateMutex);
@@ -561,7 +714,10 @@ namespace ps2_stubs
                 std::memcpy(header.data(), packet, sizeof(header));
                 if ((header[0] & 0xFFu) != packetSize || header[2] != commandId ||
                     retailReceiveBufferLocked(rdram) == 0u || g_sifInboundPackets.size() >= 64u)
+                {
+                    ps2x::health::hit("sif.rejected", commandId);
                     return false;
+                }
                 if (commandId==0x80000001u && packetSize==24u && g_sifWireLogCount++<64u)
                 {
                     std::array<uint32_t,6> reply{};
@@ -583,7 +739,10 @@ namespace ps2_stubs
         }
 
         if (!runtime->hasFunction(registered.function))
+        {
+            ps2x::health::hit("ee.missing_callback", registered.function);
             return false;
+        }
 
         const uint32_t packetAddress = runtime->guestMalloc(static_cast<uint32_t>(packetSize), 16u);
         if (packetAddress == 0u)
@@ -605,7 +764,7 @@ namespace ps2_stubs
             GuestInvocation invocation{};
             invocation.kind = GuestInvocationKind::SifCommand;
             invocation.tag = commandId;
-            invocation.context = runtime->cpu();
+            invocation.context = runtime->eeScheduler().captureInvocationContext(runtime->cpu());
             invocation.context.pc = registered.function;
             SET_GPR_U32(&invocation.context, 4, packetAddress);
             SET_GPR_U32(&invocation.context, 5, registered.argument);
@@ -1099,12 +1258,6 @@ namespace ps2_stubs
                 {
                     ok = false;
                     break;
-                }
-                {
-                    std::lock_guard<std::mutex> lock(g_sifCmdStateMutex);
-                    if (g_sifRawArgumentSources.size() >= 64u && !g_sifRawArgumentSources.contains(xfer.dest))
-                        g_sifRawArgumentSources.clear();
-                    g_sifRawArgumentSources[xfer.dest] = {xfer.src, sizeBytes};
                 }
                 observeRawSifControl(rdram, ctx, runtime, payload, static_cast<uint32_t>(xfer.attr));
                 if (runtime)

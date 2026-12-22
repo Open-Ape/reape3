@@ -76,7 +76,7 @@ namespace ps2_stubs
             scheduler.bindMainContextForSyscall(*ctx, rdram);
             GuestInvocation invocation{};
             invocation.kind = GuestInvocationKind::HleCall;
-            invocation.context = *ctx;
+            invocation.context = scheduler.captureInvocationContext(*ctx);
             invocation.context.pc = SETD4_CHCR_ENTRY;
             SET_GPR_U32(&invocation.context, 4, 1u);
             SET_GPR_U32(&invocation.context, 29, 0u);

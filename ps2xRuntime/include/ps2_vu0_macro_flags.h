@@ -3,14 +3,10 @@
 
 // MAC / status flag update for VU0 macro-mode (COP2) FMAC instructions.
 //
-// The recompiler emits only the arithmetic of ADD/SUB/MUL/MADD/MSUB (and their ACC,
-// broadcast, I, Q and outer-product forms) and never the flags; it also stores results whose
-// destination is vf0. This helper is not emitted by the recompiler yet: it was appended to
-// generated code by a post-processing step that is not part of this repository. Games read those flags with
+// The recompiler used to emit only the arithmetic of ADD/SUB/MUL/MADD/MSUB (and their ACC,
+// broadcast, I, Q and outer-product forms) and never the flags. Games read those flags with
 // CFC2 from vi16 (status) / vi17 (MAC), typically after a flag-only instruction whose destination
-// is vf0 - e.g. AE3's collision library subtracts two vectors into vf0 and then reads the status
-// register to ask whether any component was negative. vf0 is hard-wired to (0,0,0,1): such
-// an instruction must not store its result, only set the flags.
+// is vf0. That register is hard-wired to (0,0,0,1), so only the flags may change.
 //
 // Layout (same as the VU1 interpreter): MAC bits 0-3 = Z for w,z,y,x; 4-7 = S; 8-11 = U;
 // 12-15 = O. Status bits 0-3 = Z,S,U,O (any written lane), bits 6-9 = their sticky copies.

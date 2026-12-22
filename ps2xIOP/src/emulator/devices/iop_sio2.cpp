@@ -1,5 +1,5 @@
 // Adapted from TaylorNAlbarnaz/PS2Recomp ac9efa070638ad3b3accd284de6f898d5ab271d1.
-// GPL-3.0; see the repository LICENSE. AE3 candidate: controller-only, no card images.
+// GPL-3.0; see the repository LICENSE.
 #include "iop_sio2.h"
 
 #include "../core/iop_memory.h"
@@ -49,6 +49,7 @@ namespace ps2x::iop::detail
 
     void IopSio2::reset()
     {
+        m_busy = false;
         m_send3.fill(0u);
         m_portControl.fill(0u);
         m_control = 0u;
@@ -58,10 +59,11 @@ namespace ps2x::iop::detail
         m_reg278 = 0u;
         m_reg27C = 0u;
         m_interruptStatus = 0u;
-        m_fifoIn.clear();
-        m_fifoOut.clear();
+        m_inSize = m_outSize = m_outIndex = 0;
         m_dmaIn = {};
         m_dmaOut = {};
+        for (auto &card : m_cards)
+            card.reset();
         for (VirtualDualShock2 &pad : m_pads)
             pad.reset();
         m_smallMotor.fill(0u);
@@ -84,11 +86,7 @@ namespace ps2x::iop::detail
         {
         case kDataOut:
         {
-            if (m_fifoOut.empty())
-                return 0u;
-            const uint8_t value = m_fifoOut.front();
-            m_fifoOut.pop_front();
-            return value;
+            return m_outIndex < m_outSize ? m_fifoOut[m_outIndex++] : 0;
         }
         case kControl:
             return m_control;
@@ -111,6 +109,8 @@ namespace ps2x::iop::detail
 
     void IopSio2::write32(uint32_t address, uint32_t value)
     {
+        if (m_busy && address != kControl && address != kInterruptStatus)
+            return;
         if (address >= kSend3 && address < kPortControl)
         {
             m_send3[(address - kSend3) / 4u] = value;
@@ -124,16 +124,24 @@ namespace ps2x::iop::detail
         switch (address)
         {
         case kDataIn:
-            m_fifoIn.push_back(static_cast<uint8_t>(value));
+            if (m_inSize < capacity)
+                m_fifoIn[m_inSize++] = static_cast<uint8_t>(value);
+            else
+                m_inSize = capacity + 1;
             return;
         case kControl:
             if ((value & kControlReset) != 0u)
             {
-                m_fifoIn.clear();
-                m_fifoOut.clear();
+                m_inSize = m_outSize = m_outIndex = 0;
+                if (m_busy)
+                {
+                    m_busy = false;
+                    m_completion.reset();
+                    m_dmaIn = m_dmaOut = {};
+                }
             }
             m_control = value & ~(kControlReset | kControlStart);
-            if ((value & kControlStart) != 0u)
+            if (!m_busy && (value & kControlStart) != 0u)
                 startTransfer();
             return;
         case kReg278:
@@ -152,9 +160,15 @@ namespace ps2x::iop::detail
 
     bool IopSio2::dmaRequest(uint32_t channel, uint32_t address, uint32_t blockWords, uint32_t blockCount, uint32_t direction)
     {
-        if (channel != kDmaIn && channel != kDmaOut)
+        if (m_busy || (channel != kDmaIn && channel != kDmaOut))
             return false;
         DmaRequest &request = channel == kDmaIn ? m_dmaIn : m_dmaOut;
+        request = {};
+        request.invalid = true;
+        const auto segment = address >> 29;
+        if ((address & 3) || (segment != 0 && segment != 4 && segment != 5) ||
+            direction > 1 || blockWords > 65536 || blockCount > 65535)
+            return false;
         if ((direction == kDmaToDevice) != (channel == kDmaIn))
             return false;
         if (blockWords == 0u || blockWords > IopMemory::RamSize / 4u || blockCount == 0u ||
@@ -167,17 +181,75 @@ namespace ps2x::iop::detail
         request.address = IopMemory::physicalAddress(address);
         request.bytes = static_cast<uint32_t>(bytes);
         request.blockBytes = blockWords * 4u;
-        request.armed = false;
+        request.invalid = false;
+        request.bcr = (blockCount << 16) | (blockWords & 0xFFFF);
+        request.chcr = channel == kDmaIn ? 0x201 : 0x40000200;
         return true;
     }
 
     bool IopSio2::dmaTransfer(uint32_t channel)
     {
-        if (channel != kDmaIn && channel != kDmaOut)
+        if (m_busy || (channel != kDmaIn && channel != kDmaOut))
             return false;
         DmaRequest &request = channel == kDmaIn ? m_dmaIn : m_dmaOut;
-        request.armed = request.bytes != 0u;
-        return true;
+        request.armed = request.bytes != 0u && !request.invalid;
+        if (request.armed)
+            request.chcr |= 1u << 24;
+        return request.armed;
+    }
+
+    uint32_t IopSio2::readChannel(uint32_t address) const noexcept
+    {
+        const auto &request = (address & 16) ? m_dmaOut : m_dmaIn;
+        switch (address & 15)
+        {
+        case 0: return request.address;
+        case 4: return request.bcr;
+        default: return request.chcr;
+        }
+    }
+
+    void IopSio2::writeChannel(uint32_t address, uint32_t value)
+    {
+        if (m_busy)
+            return;
+        const auto channel = (address & 16) ? kDmaOut : kDmaIn;
+        auto &request = channel == kDmaIn ? m_dmaIn : m_dmaOut;
+        if ((address & 15) != 8)
+        {
+            if (!request.armed)
+                ((address & 15) ? request.bcr : request.address) = (address & 15) ? value : value & 0xFFFFFF;
+            return;
+        }
+        request.chcr = value;
+        request.armed = false;
+        request.bytes = 0;
+        if (!(value & (1u << 24)))
+            return;
+        const auto words = request.bcr & 0xFFFF;
+        const auto enable = channel == kDmaIn ? 19 : 23;
+        if ((value & 0x602) != 0x200 || !(m_memory.read32(0x1F801570) & (1u << enable)) ||
+            !(m_memory.read32(0x1F801578) & 1) ||
+            !dmaRequest(channel, request.address, words ? words : 65536, request.bcr >> 16, value & 1))
+        {
+            request.invalid = true;
+            request.chcr = value & ~(1u << 24);
+            return;
+        }
+        request.chcr = value;
+        dmaTransfer(channel);
+    }
+
+    void IopSio2::DmaRequest::retire(bool completed) noexcept
+    {
+        if (armed && completed)
+        {
+            address += bytes;
+            bcr &= 0xFFFF;
+        }
+        bytes = 0;
+        armed = invalid = false;
+        chcr &= ~(1u << 24);
     }
 
     std::optional<IopSio2::Completion> IopSio2::takeCompletion() noexcept
@@ -189,93 +261,128 @@ namespace ps2x::iop::detail
 
     void IopSio2::startTransfer()
     {
-        std::deque<uint8_t> input;
-        input.swap(m_fifoIn);
-        std::vector<uint8_t> inputBlocks;
-        const bool blockInput = m_dmaIn.armed && m_dmaIn.blockBytes != 0u && m_dmaIn.blockBytes < m_dmaIn.bytes;
-        if (m_dmaIn.armed)
+        m_busy = true;
+        m_cancelled = false;
+        uint64_t delay = kCompletionBaseCycles;
+        for (const auto d : m_send3)
         {
-            std::vector<uint8_t> bytes(m_dmaIn.bytes);
-            if (m_memory.readRam(m_dmaIn.address, bytes.data(), bytes.size()))
-            {
-                if (blockInput)
-                    inputBlocks = std::move(bytes);
-                else
-                    input.insert(input.end(), bytes.begin(), bytes.end());
-            }
-            m_dmaIn.armed = false;
+            if (!d)
+                break;
+            delay += std::max((d >> kSend3TxShift) & kSend3LengthMask,
+                              (d >> kSend3RxShift) & kSend3LengthMask) * kCyclesPerByte;
         }
+        m_completion = Completion{++m_generation, delay};
+    }
 
-        std::vector<uint8_t> output;
-        std::vector<std::pair<size_t, size_t>> commandOutputs;
-        uint32_t recv1 = kRecv1Connected;
-        uint64_t cycles = kCompletionBaseCycles;
-        for (size_t index = 0; index < m_send3.size() && m_send3[index] != 0u; ++index)
+    uint32_t IopSio2::complete(uint64_t generation)
+    {
+        if (!m_busy || generation != m_generation)
+            return 0;
+        m_busy = false;
+        const auto count = static_cast<size_t>(std::find(m_send3.begin(), m_send3.end(), 0u) - m_send3.begin());
+        const auto fits = [count](const DmaRequest &request) {
+            return !request.invalid && (!request.armed || (request.blockBytes && request.bytes / request.blockBytes == count));
+        };
+        // Reject mixed FIFO + DMA input until its descriptor routing is known.
+        bool valid = !m_cancelled && count && fits(m_dmaIn) && fits(m_dmaOut) && (!m_dmaIn.armed || !m_inSize);
+        size_t required = 0;
+        struct Frame { uint32_t port, tx, rx; };
+        std::array<Frame, 16> frames{};
+        for (size_t i = 0; i < count; ++i)
         {
-            if (blockInput)
-            {
-                const size_t begin = std::min(index * m_dmaIn.blockBytes, inputBlocks.size());
-                const size_t end = std::min(begin + m_dmaIn.blockBytes, inputBlocks.size());
-                input.assign(inputBlocks.begin() + static_cast<std::ptrdiff_t>(begin), inputBlocks.begin() + static_cast<std::ptrdiff_t>(end));
-            }
-            const size_t before = output.size();
-            runCommand(m_send3[index], input, output, recv1, cycles);
-            commandOutputs.emplace_back(before, output.size() - before);
+            const auto d = m_send3[i];
+            const auto &f = frames[i] = {d & kSend3Port, (d >> kSend3TxShift) & kSend3LengthMask,
+                                        (d >> kSend3RxShift) & kSend3LengthMask};
+            valid &= (!m_dmaIn.armed || f.tx <= m_dmaIn.blockBytes) &&
+                     (!m_dmaOut.armed || f.rx <= m_dmaOut.blockBytes);
+            required += f.tx;
         }
-
-        size_t delivered = 0u;
-        if (m_dmaOut.armed)
+        valid &= m_dmaIn.armed || required == m_inSize;
+        m_outSize = m_outIndex = 0;
+        m_recv1 = kRecv1Connected;
+        if (!valid)
         {
-            std::vector<uint8_t> bytes(m_dmaOut.bytes, uint8_t{0xFFu});
-            const size_t block = m_dmaOut.blockBytes;
-            if (block != 0u && block < bytes.size() && commandOutputs.size() > 1u)
+            m_recv1 = kRecv1NoResponse;
+            for (size_t i = 0; i < count; ++i)
+                if (frames[i].port >= kPadPorts)
+                    m_cards[frames[i].port - kPadPorts].cancel();
+        }
+        size_t offset = 0;
+        if (valid && m_dmaIn.armed)
+        {
+            for (size_t i = 0; i < count; ++i)
             {
-                for (size_t index = 0; index < commandOutputs.size(); ++index)
-                {
-                    const size_t begin = index * block;
-                    if (begin >= bytes.size())
-                        break;
-                    const size_t count = std::min({commandOutputs[index].second, block, bytes.size() - begin});
-                    std::copy_n(output.begin() + static_cast<std::ptrdiff_t>(commandOutputs[index].first), count,
-                                bytes.begin() + static_cast<std::ptrdiff_t>(begin));
-                }
-                delivered = output.size();
+                (void)m_memory.readRam(m_dmaIn.address + static_cast<uint32_t>(i) * m_dmaIn.blockBytes,
+                                       m_fifoIn.data() + offset, frames[i].tx);
+                offset += frames[i].tx;
+            }
+        }
+        offset = 0;
+        for (size_t i = 0; valid && i < count; ++i)
+        {
+            const auto &f = frames[i];
+            auto reply = std::span(m_fifoOut).subspan(m_outSize, f.rx);
+            if (!runCommand(f.port, std::span(m_fifoIn).subspan(offset, f.tx), reply))
+            {
+                m_recv1 = kRecv1NoResponse;
+                ++m_stats.unansweredCommands;
+            }
+            offset += f.tx;
+            if (m_dmaOut.armed)
+            {
+                const auto dest = m_dmaOut.address + static_cast<uint32_t>(i) * m_dmaOut.blockBytes;
+                (void)m_memory.writeRam(dest, reply.data(), reply.size());
+                std::array<uint8_t, 512> padding;
+                padding.fill(0xFF);
+                for (uint32_t n = f.rx; n < m_dmaOut.blockBytes; n += padding.size())
+                    (void)m_memory.writeRam(dest + n, padding.data(), std::min<size_t>(padding.size(), m_dmaOut.blockBytes - n));
             }
             else
-            {
-                delivered = std::min(output.size(), bytes.size());
-                std::copy_n(output.begin(), delivered, bytes.begin());
-            }
-            (void)m_memory.writeRam(m_dmaOut.address, bytes.data(), bytes.size());
-            m_dmaOut.armed = false;
+                m_outSize += f.rx;
         }
-        m_fifoOut.insert(m_fifoOut.end(), output.begin() + static_cast<std::ptrdiff_t>(delivered), output.end());
-
-        m_recv1 = recv1;
+        m_inSize = 0;
+        const uint32_t flags = valid ? ((m_dmaIn.armed ? 1u << 28 : 0) | (m_dmaOut.armed ? 1u << 29 : 0)) : 0;
+        m_dmaIn.retire(valid);
+        m_dmaOut.retire(valid);
         m_recv2 = kRecv2Default;
         m_recv3 = 0u;
         m_interruptStatus |= kInterruptTransferDone;
         ++m_stats.transfers;
-        m_completion = Completion{cycles};
+        return flags | kInterruptTransferDone;
     }
 
-    void IopSio2::runCommand(uint32_t send3, std::deque<uint8_t> &input, std::vector<uint8_t> &output, uint32_t &recv1, uint64_t &cycles)
+    bool IopSio2::runCommand(uint32_t port, std::span<const uint8_t> input, std::span<uint8_t> output)
     {
-        const uint32_t port = send3 & kSend3Port;
-        const size_t tx = (send3 >> kSend3TxShift) & kSend3LengthMask;
-        const size_t rx = (send3 >> kSend3RxShift) & kSend3LengthMask;
-        const size_t length = std::max(tx, rx);
-
-        std::vector<uint8_t> command(length, uint8_t{0u});
-        for (size_t i = 0; i < tx && !input.empty(); ++i)
+        std::ranges::fill(output, 0xFF);
+        if (port >= kPadPorts)
         {
-            command[i] = input.front();
-            input.pop_front();
+            const auto result = m_cards[port - kPadPorts].exchange(input, output);
+            if (result.status == Ps2Card::Status::Fault || result.status == Ps2Card::Status::AuthUnavailable)
+                m_host.log(LogLevel::Error, result.status == Ps2Card::Status::Fault ?
+                           "[SIO2] memory card storage fault" : "[SIO2] card authentication unavailable");
+            if (std::getenv("PS2X_CARD_TRACE") && m_stats.cardCommands < 128)
+            {
+                std::ostringstream message;
+                message << "[SIO2] card slot " << port - kPadPorts << " op=" << std::hex
+                        << (input.size() > 1 ? unsigned(input[1]) : 0) << " clocks=" << std::dec
+                        << input.size() << " status=" << static_cast<unsigned>(result.status);
+                m_host.log(LogLevel::Debug, message.str());
+            }
+            ++m_stats.cardCommands;
+            if (result.status == Ps2Card::Status::Answered && (input[1] == 0x81 || input[1] == 0x82))
+                ++m_stats.completedPageOperations;
+            return result.status == Ps2Card::Status::Answered;
         }
-        std::vector<uint8_t> response(length, uint8_t{0xFFu});
-
+        if (input.empty() || input[0] != 0x01)
+            return false;
+        const auto tx = input.size();
+        const auto rx = output.size();
+        std::array<uint8_t, 511> buffer{}, reply;
+        reply.fill(0xFF);
+        auto command = std::span(buffer).first(std::max(tx, rx));
+        auto response = std::span(reply).first(command.size());
+        std::ranges::copy(input, command.begin());
         size_t acknowledged = 0u;
-        if (port < kPadPorts)
         {
             PadInputState state;
             const bool connected = m_host.readPad(port, state) && state.connected;
@@ -306,7 +413,6 @@ namespace ps2x::iop::detail
                 m_reportedMode[port] = 0u;
             }
         }
-        cycles += rx * kCyclesPerByte;
         static const bool trace = [] {
             const char *value = std::getenv("PS2X_INPUT_TRACE");
             return value && *value == '1';
@@ -319,9 +425,10 @@ namespace ps2x::iop::detail
             (uint64_t{acknowledged} << 18u) | (byteAt(command, 1u) << 27u) |
             (byteAt(response, 1u) << 35u) | (byteAt(response, 3u) << 43u) |
             (byteAt(response, 4u) << 51u);
-        const bool changed = trace && m_traceSignatures[port] != signature;
-        if (trace) m_traceSignatures[port] = signature;
-        const bool initialTrace = trace && m_traceLines < 128u;
+        const bool padTrace = trace;
+        const bool changed = padTrace && m_traceSignatures[port] != signature;
+        if (padTrace) m_traceSignatures[port] = signature;
+        const bool initialTrace = padTrace && m_traceLines < 128u;
         if (initialTrace) ++m_traceLines;
         const bool changeTrace = trace && !initialTrace && changed && m_traceChanges < 128u;
         if (changeTrace) ++m_traceChanges;
@@ -338,11 +445,7 @@ namespace ps2x::iop::detail
                 message << ' ' << static_cast<uint32_t>(response[i]);
             m_host.log(LogLevel::Debug,message.str());
         }
-        if (acknowledged == 0u)
-        {
-            recv1 = kRecv1NoResponse;
-            ++m_stats.unansweredCommands;
-        }
-        output.insert(output.end(), response.begin(), response.begin() + static_cast<std::ptrdiff_t>(rx));
+        std::copy_n(response.begin(), rx, output.begin());
+        return acknowledged != 0;
     }
 }

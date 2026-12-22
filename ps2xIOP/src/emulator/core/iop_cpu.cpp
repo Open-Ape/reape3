@@ -398,28 +398,17 @@ namespace ps2x::iop::detail
             break;
         }
         case 0x2A:
+        case 0x2E:
         {
             const uint32_t address = cpu.gpr[rs] + static_cast<uint32_t>(simm);
-            const uint32_t aligned = address & ~3u;
-            const uint32_t old = m_memory.read32(aligned);
-            const uint32_t value = cpu.gpr[rt];
-            uint32_t result = old;
-            switch (address & 3u)
-            {
-            case 0u:
-                result = (old & 0xFFFFFF00u) | (value >> 24u);
-                break;
-            case 1u:
-                result = (old & 0xFFFF0000u) | (value >> 16u);
-                break;
-            case 2u:
-                result = (old & 0xFF000000u) | (value >> 8u);
-                break;
-            case 3u:
-                result = value;
-                break;
-            }
-            m_memory.write32(aligned, result);
+            const auto lane = address & 3u;
+            const auto value = cpu.gpr[rt];
+            static constexpr uint32_t leftMasks[] = {0xffu, 0xffffu, 0xffffffu, ~0u};
+            static constexpr uint32_t rightMasks[] = {~0u, 0xffffff00u, 0xffff0000u, 0xff000000u};
+            if (opcode == 0x2A)
+                m_memory.writeMasked(address & ~3u, value >> (24u - 8u * lane), leftMasks[lane]);
+            else
+                m_memory.writeMasked(address & ~3u, value << (8u * lane), rightMasks[lane]);
             break;
         }
         case 0x2B:
@@ -431,31 +420,6 @@ namespace ps2x::iop::detail
                 break;
             }
             m_memory.write32(address, cpu.gpr[rt]);
-            break;
-        }
-        case 0x2E:
-        {
-            const uint32_t address = cpu.gpr[rs] + static_cast<uint32_t>(simm);
-            const uint32_t aligned = address & ~3u;
-            const uint32_t old = m_memory.read32(aligned);
-            const uint32_t value = cpu.gpr[rt];
-            uint32_t result = old;
-            switch (address & 3u)
-            {
-            case 0u:
-                result = value;
-                break;
-            case 1u:
-                result = (old & 0x000000FFu) | (value << 8u);
-                break;
-            case 2u:
-                result = (old & 0x0000FFFFu) | (value << 16u);
-                break;
-            case 3u:
-                result = (old & 0x00FFFFFFu) | (value << 24u);
-                break;
-            }
-            m_memory.write32(aligned, result);
             break;
         }
         default:

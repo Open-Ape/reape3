@@ -1,3 +1,4 @@
+#include "runtime/ps2_health.h"
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -7,10 +8,14 @@
 #endif
 #include <windows.h> // LoadLibraryExW / GetProcAddress for the optional GPU backend DLL (PS2X_GS_BACKEND=gpu)
 #endif
+#include "runtime/gs/gs_gpu_abi.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/gs_display_aspect.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "ps2_log.h"
+#include "runtime/ps2_reference.h"
 #include "runtime/ps2_memory.h"
+#include "runtime/ps2_slow_log.h"
 #include <atomic>
 #include <algorithm>
 #include <cmath>
@@ -23,6 +28,27 @@
 namespace
 {
     static constexpr uint32_t kHostFrameWidth = 640u;
+
+    void checkDrawFormats(const GSDrawState &state)
+    {
+        const auto &ctx = state.context;
+        const auto color = [](uint32_t psm) {
+            return psm == GS_PSM_CT32 || psm == GS_PSM_CT24 || psm == GS_PSM_CT16 || psm == GS_PSM_CT16S;
+        };
+        const auto depth = [](uint32_t psm) {
+            return psm == GS_PSM_Z32 || psm == GS_PSM_Z24 || psm == GS_PSM_Z16 || psm == GS_PSM_Z16S;
+        };
+        const auto tex = ctx.tex0.psm;
+        const bool indexed = tex == GS_PSM_T8 || tex == GS_PSM_T8H || tex == GS_PSM_T4 ||
+                             tex == GS_PSM_T4HL || tex == GS_PSM_T4HH;
+        if (!color(ctx.frame.psm) || !depth(ctx.zbuf.psm) ||
+            (state.prim.tme && !indexed && !color(tex) && !depth(tex)))
+        {
+            const uint32_t formats = (static_cast<uint32_t>(state.prim.type) << 24) |
+                                     (ctx.frame.psm << 16) | (ctx.zbuf.psm << 8) | tex;
+            ps2x::health::hit("gs.draw_format", formats);
+        }
+    }
 
     GSPrimReg decodePrimRegister(uint64_t value)
     {
@@ -130,6 +156,7 @@ namespace
 // ---------------------------------------------------------------------------------------------------------------
 #if !defined(PLATFORM_VITA)
 #define PS2X_HAS_GS_RENDER_THREAD 1
+#include <chrono>
 #include <condition_variable>
 #include <exception>
 #include <thread>
@@ -289,6 +316,7 @@ namespace
         static_assert(std::is_trivially_copyable_v<GSTransferCommand>);
         static_assert(std::is_trivially_copyable_v<ClearArgs>);
         static constexpr size_t kAlign = 16u;
+        static constexpr size_t kBatchBytes = 32u * 1024u;
         static constexpr size_t kMaxPendingBytes = 64u * 1024u * 1024u; // backpressure: producer waits above this
 
         static size_t alignUp(size_t v) { return (v + kAlign - 1u) & ~(kAlign - 1u); }
@@ -304,44 +332,71 @@ namespace
                 execute(op, static_cast<const uint8_t *>(payload), size, flags);
                 return;
             }
-            m_spaceCv.wait(lock, [&] { return m_pendingBytes < kMaxPendingBytes || m_stop || m_error; });
+            if (m_pending.size() >= kMaxPendingBytes)
+            {
+                const ps2x::slowlog::ScopedWait wait(ps2x::slowlog::Wait::Gs);
+                m_spaceCv.wait(lock, [&] { return m_pending.size() < kMaxPendingBytes || m_stop || m_error; });
+            }
             rethrowIfFailedLocked();
             const size_t at = m_pending.size();
             const size_t bytes = sizeof(RecordHeader) + alignUp(size);
-            m_pending.resize(at + bytes);
             const RecordHeader header{op, size, flags, 0u};
-            std::memcpy(m_pending.data() + at, &header, sizeof(header));
-            if (size != 0u)
-                std::memcpy(m_pending.data() + at + sizeof(RecordHeader), payload, size);
-            m_pendingBytes += bytes;
-            ++m_submitted;
-            lock.unlock();
-            m_workCv.notify_one();
-        }
-
-        // Wait until everything queued before this call has run. Rethrows a worker failure (emulation-thread callers).
-        void drain() const
-        {
-            std::unique_lock<std::mutex> lock(m_mutex);
-            if (!m_worker.joinable())
+            if (op == Op::UploadImage && size >= 4096u)
             {
-                rethrowIfFailedLocked();
-                return;
+                // Own the payload before the producer returns, without zero-filling
+                // a large intermediate area that would immediately be overwritten.
+                const auto *src = static_cast<const uint8_t *>(payload);
+                // Keep the queue intact if growing the buffer throws.
+                if (at + bytes > m_pending.capacity())
+                    m_pending.reserve(std::max(at + bytes, m_pending.capacity() * 2u));
+                m_pending.resize(at + sizeof(header));
+                m_pending.insert(m_pending.end(), src, src + size);
+                m_pending.resize(at + bytes);
             }
-            const uint64_t target = m_submitted;
-            m_doneCv.wait(lock, [&] { return m_completed >= target || m_error; });
-            rethrowIfFailedLocked();
+            else
+            {
+                m_pending.resize(at + bytes);
+                if (size != 0u)
+                    std::memcpy(m_pending.data() + at + sizeof(RecordHeader), payload, size);
+            }
+            std::memcpy(m_pending.data() + at, &header, sizeof(header));
+            ++m_submitted;
+            // Wake once to start the bounded collection interval and again
+            // when the batch is ready. Never defer a flush or sync behind it.
+            const bool ready = m_pending.size() >= kBatchBytes || op == Op::Flush || op == Op::Sync;
+            const bool notify = at == 0 || (ready && !m_ready);
+            m_ready |= ready;
+            lock.unlock();
+            if (notify)
+                m_workCv.notify_one();
         }
 
+        // Capture the fence under the queue lock. A reader may be the only
+        // caller after a short tail, so release it immediately, even without Flush.
         bool drainNoThrow() const
         {
             std::unique_lock<std::mutex> lock(m_mutex);
             if (m_worker.joinable())
             {
                 const uint64_t target = m_submitted;
+                if (!m_pending.empty() && !m_ready)
+                {
+                    m_ready = true;
+                    m_workCv.notify_one();
+                }
+                const ps2x::slowlog::ScopedWait wait(ps2x::slowlog::Wait::Gs);
                 m_doneCv.wait(lock, [&] { return m_completed >= target || m_error; });
             }
             return !m_error;
+        }
+
+        void drain() const
+        {
+            if (!drainNoThrow())
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                rethrowIfFailedLocked();
+            }
         }
 
         void rethrowIfFailedLocked() const
@@ -411,6 +466,7 @@ namespace
         void workerLoop()
         {
             std::vector<uint8_t> batch;
+            ps2x::slowlog::enterThread(ps2x::slowlog::Thread::Gs);
             for (;;)
             {
                 uint64_t count = 0u;
@@ -419,13 +475,18 @@ namespace
                     m_workCv.wait(lock, [&] { return m_stop || !m_pending.empty(); });
                     if (m_pending.empty())
                         return; // stop requested and nothing left
+                    // Small bursts still run when the producer goes idle. The
+                    // deadline starts once, not on every incoming command.
+                    if (!m_ready && !m_stop)
+                        m_workCv.wait_for(lock, std::chrono::microseconds(250), [&] { return m_ready || m_stop; });
+                    m_ready = false;
                     batch.swap(m_pending);
                     count = m_submitted - m_completed;
-                    m_pendingBytes = 0u;
                 }
                 m_spaceCv.notify_all();
                 if (!m_failed)
                 {
+                    const ps2x::slowlog::ScopedWork work(ps2x::slowlog::Thread::Gs);
                     try
                     {
                         size_t at = 0u;
@@ -461,10 +522,10 @@ namespace
         mutable std::condition_variable m_doneCv;
         mutable std::condition_variable m_spaceCv;
         std::vector<uint8_t> m_pending;
-        size_t m_pendingBytes = 0u;
         uint64_t m_submitted = 0u;
         uint64_t m_completed = 0u;
         bool m_stop = false;
+        mutable bool m_ready = false;
         bool m_failed = false; // worker-only copy of "m_error is set"
         std::exception_ptr m_error;
         std::thread m_worker;
@@ -479,20 +540,10 @@ namespace
     // (ps2xRuntime/gs_gpu/CMakeLists.txt) and loaded from the exe's folder. It receives a factory for GSCpuBackend
     // helpers, which run Present / local->host / VRAM peeks on the host copy of local memory. Any failure (no DLL,
     // ABI mismatch, no Vulkan) falls back to the CPU backend. The DLL is never unloaded.
-    struct PS2xGsGpuAbi
-    {
-        uint32_t version;
-        uint32_t sizeofPrimitiveBatch;
-        uint32_t sizeofPresentationRequest;
-        uint32_t sizeofPresentationFrame;
-        uint32_t sizeofTransferCommand;
-        uint32_t sizeofTransferSnapshot;
-    };
-    using PS2xGsGpuCreateFn = GSRasterBackend *(*)(const PS2xGsGpuAbi *, GSRasterBackend *(*)(), char *, size_t);
 
     GSRasterBackend *makeCpuHelperBackend()
     {
-        return new GSCpuBackend();
+        return std::make_unique<GSCpuBackend>(GSCpuBackend::Presentation::Direct).release();
     }
 
     std::unique_ptr<GSRasterBackend> tryMakeGpuBackend()
@@ -633,12 +684,7 @@ void GS::reset()
     {
         std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
         m_hostPresentationFrame.clear();
-        m_hostPresentationWidth = 0u;
-        m_hostPresentationHeight = 0u;
-        m_hostPresentationDisplayFbp = 0u;
-        m_hostPresentationSourceFbp = 0u;
-        m_hostPresentationUsedPreferred = false;
-        m_hasHostPresentationFrame = false;
+        m_hostFrameInfo = {};
     }
 
     m_debugHistoryWrite = 0;
@@ -717,12 +763,12 @@ GSDebugSnapshot GS::getDebugSnapshot() const
     snapshot.hasPreferredDisplaySource = m_hasPreferredDisplaySource;
     {
         std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
-        snapshot.hostPresentationWidth = m_hostPresentationWidth;
-        snapshot.hostPresentationHeight = m_hostPresentationHeight;
-        snapshot.hostPresentationDisplayFbp = m_hostPresentationDisplayFbp;
-        snapshot.hostPresentationSourceFbp = m_hostPresentationSourceFbp;
-        snapshot.hostPresentationUsedPreferred = m_hostPresentationUsedPreferred;
-        snapshot.hasHostPresentationFrame = m_hasHostPresentationFrame;
+        snapshot.hostPresentationWidth = m_hostFrameInfo.width;
+        snapshot.hostPresentationHeight = m_hostFrameInfo.height;
+        snapshot.hostPresentationDisplayFbp = m_hostFrameInfo.displayFbp;
+        snapshot.hostPresentationSourceFbp = m_hostFrameInfo.sourceFbp;
+        snapshot.hostPresentationUsedPreferred = m_hostFrameInfo.usedPreferred;
+        snapshot.hasHostPresentationFrame = m_hostFrameInfo.valid;
     }
     snapshot.localToHostPendingBytes = transfer.localToHostPendingBytes;
     return snapshot;
@@ -792,7 +838,8 @@ void GS::recordDebugEventUnlocked(GSDebugHistoryEntry entry)
         return;
     }
 
-    const uint64_t tick = m_privRegs ? m_privRegs->vsyncTick.load(std::memory_order_acquire) : 0u;
+    const uint64_t tick = entry.kind == GSDebugEventKind::Present ? entry.vsyncTick :
+                          (m_privRegs ? m_privRegs->vsyncTick.load(std::memory_order_acquire) : 0u);
     if (m_debugLastVsyncTick == UINT64_MAX)
     {
         m_debugLastVsyncTick = tick;
@@ -922,7 +969,8 @@ void GS::recordTransferDebugEventUnlocked()
     recordDebugEventUnlocked(entry);
 }
 
-void GS::recordPresentDebugEventUnlocked(uint32_t displayFbp, uint32_t sourceFbp, uint32_t width, uint32_t height, bool usedPreferred)
+void GS::recordPresentDebugEventUnlocked(uint64_t tick, uint32_t displayFbp, uint32_t sourceFbp,
+                                         uint32_t width, uint32_t height, bool usedPreferred)
 {
     if (m_debugHistoryPaused)
     {
@@ -930,6 +978,7 @@ void GS::recordPresentDebugEventUnlocked(uint32_t displayFbp, uint32_t sourceFbp
     }
 
     GSDebugHistoryEntry entry = makeDebugEventUnlocked(GSDebugEventKind::Present);
+    entry.vsyncTick = tick;
     entry.displayFbp = displayFbp;
     entry.sourceFbp = sourceFbp;
     entry.width = width;
@@ -989,7 +1038,7 @@ GSPresentationRequest GS::buildPresentationRequestUnlocked() const
     return request;
 }
 
-void GS::latchHostPresentationFrame()
+void GS::latchHostPresentationFrame(uint64_t tick)
 {
     GSPresentationRequest request{};
     {
@@ -998,11 +1047,13 @@ void GS::latchHostPresentationFrame()
         {
             std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
             m_hostPresentationFrame.clear();
-            m_hasHostPresentationFrame = false;
-            m_hostPresentationWidth = m_hostPresentationHeight = 0u;
+            m_hostFrameInfo = {};
             return;
         }
         request = buildPresentationRequestUnlocked();
+        // The scheduler can capture the incoming field before publishing its tick.
+        if (tick != UINT64_MAX)
+            request.vsyncTick = tick;
     }
 
     PresentationFrame frame{};
@@ -1016,6 +1067,9 @@ void GS::latchHostPresentationFrame()
         }
     }
 
+    if (auto *session = ps2x::ReferenceSession::session)
+        session->field(request.vsyncTick, frame, kHostFrameWidth);
+
     const bool hasFrame = static_cast<bool>(frame);
     const uint32_t displayFbp = frame.displayFbp;
     const uint32_t sourceFbp = frame.sourceFbp;
@@ -1025,19 +1079,30 @@ void GS::latchHostPresentationFrame()
     {
         std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
         m_hostPresentationFrame = std::move(frame.pixels);
-        m_hostPresentationWidth = width;
-        m_hostPresentationHeight = height;
-        m_hostPresentationDisplayFbp = displayFbp;
-        m_hostPresentationSourceFbp = sourceFbp;
-        m_hostPresentationUsedPreferred = usedPreferred;
-        m_hasHostPresentationFrame = hasFrame;
+        const auto display = ps2ActiveDisplayRegister(request.pmode, request.display1, request.dispfb1, request.display2);
+        m_hostFrameInfo = {request.vsyncTick, width, height,
+                           static_cast<uint16_t>(ps2DisplayLogicalWidth(display, width)),
+                           static_cast<uint16_t>(displayFbp), static_cast<uint16_t>(sourceFbp), usedPreferred, hasFrame};
     }
 
     if (hasFrame)
     {
         std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
-        recordPresentDebugEventUnlocked(displayFbp, sourceFbp, width, height, usedPreferred);
+        recordPresentDebugEventUnlocked(request.vsyncTick, displayFbp, sourceFbp, width, height, usedPreferred);
     }
+}
+
+bool GS::copyLatchedHostTexture(std::span<uint8_t> texture, GSHostFrameInfo &info) const
+{
+    std::lock_guard<std::mutex> lock(m_presentationMutex);
+    if (!m_hostFrameInfo.valid || texture.empty() || texture.size() != m_hostPresentationFrame.size())
+    {
+        info = {};
+        return false;
+    }
+    std::memcpy(texture.data(), m_hostPresentationFrame.data(), texture.size());
+    info = m_hostFrameInfo;
+    return true;
 }
 
 bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
@@ -1047,30 +1112,31 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t *outSourceFbp,
                                           bool *outUsedPreferred) const
 {
+    GSHostFrameInfo info{};
+    const bool ok = copyLatchedHostPresentationFrame(outPixels, info);
+    outWidth = info.width;
+    outHeight = info.height;
+    if (outDisplayFbp)
+        *outDisplayFbp = info.displayFbp;
+    if (outSourceFbp)
+        *outSourceFbp = info.sourceFbp;
+    if (outUsedPreferred)
+        *outUsedPreferred = info.usedPreferred;
+    return ok;
+}
+
+bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels, GSHostFrameInfo &info) const
+{
     std::lock_guard<std::mutex> lock(m_presentationMutex);
-    if (!m_hasHostPresentationFrame || m_hostPresentationFrame.empty())
+    if (!m_hostFrameInfo.valid || m_hostPresentationFrame.empty())
     {
         outPixels.clear();
-        outWidth = 0u;
-        outHeight = 0u;
-        if (outDisplayFbp)
-            *outDisplayFbp = 0u;
-        if (outSourceFbp)
-            *outSourceFbp = 0u;
-        if (outUsedPreferred)
-            *outUsedPreferred = false;
+        info = {};
         return false;
     }
-
-    outWidth = m_hostPresentationWidth;
-    outHeight = m_hostPresentationHeight;
-    if (outDisplayFbp)
-        *outDisplayFbp = m_hostPresentationDisplayFbp;
-    if (outSourceFbp)
-        *outSourceFbp = m_hostPresentationSourceFbp;
-    if (outUsedPreferred)
-        *outUsedPreferred = m_hostPresentationUsedPreferred;
-
+    info = m_hostFrameInfo;
+    const uint32_t outWidth = info.width;
+    const uint32_t outHeight = info.height;
     const size_t packedRowBytes = static_cast<size_t>(outWidth) * 4u;
     outPixels.resize(packedRowBytes * static_cast<size_t>(outHeight));
     if (outWidth != 0u && outHeight != 0u)
@@ -1084,14 +1150,7 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                 dstOffset + packedRowBytes > outPixels.size())
             {
                 outPixels.clear();
-                outWidth = 0u;
-                outHeight = 0u;
-                if (outDisplayFbp)
-                    *outDisplayFbp = 0u;
-                if (outSourceFbp)
-                    *outSourceFbp = 0u;
-                if (outUsedPreferred)
-                    *outUsedPreferred = false;
+                info = {};
                 return false;
             }
 
@@ -1109,6 +1168,8 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     if (!data || sizeBytes < 16 || !m_backend)
         return;
 
+    if (auto *trace = ps2x::ReferenceSession::trace)
+        trace->gs(1, data, sizeBytes);
     if (tryProcessNativeImageUploadPacket(data, sizeBytes))
         return;
 
@@ -1238,6 +1299,8 @@ bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     if (!processed)
         return false;
 
+    if (auto *trace = ps2x::ReferenceSession::trace)
+        trace->gs(1, data, sizeBytes);
     ++m_nativePackedGIFPacketCount;
     return true;
 }
@@ -1250,6 +1313,12 @@ void GS::uploadImageNative(uint64_t bitbltbuf,
                            uint32_t sizeBytes)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    if (auto *trace = ps2x::ReferenceSession::trace; trace && data && sizeBytes)
+    {
+        const uint64_t registers[] = {bitbltbuf, trxpos, trxreg, trxdir};
+        trace->gs(2, registers, sizeof(registers));
+        trace->gs(3, data, sizeBytes);
+    }
     uploadImageNativeUnlocked(bitbltbuf, trxpos, trxreg, trxdir, data, sizeBytes);
 }
 
@@ -1528,6 +1597,8 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
 void GS::writeRegister(uint8_t regAddr, uint64_t value)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    if (auto *trace = ps2x::ReferenceSession::trace)
+        trace->gs(0x100u + regAddr, &value, sizeof(value));
     writeRegisterUnlocked(regAddr, value);
 }
 
@@ -2021,6 +2092,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
             m_privRegs->bgcolor = value;
         break;
     default:
+        if (regAddr != 0x7Fu) // GIF A+D NOP
+            ps2x::health::hit("gs.unknown_register", regAddr);
         break;
     }
 
@@ -2069,6 +2142,7 @@ void GS::vertexKick(bool drawing)
         needed = 2;
         break;
     default:
+        ps2x::health::hit("gs.unsupported_prim", static_cast<uint32_t>(m_prim.type));
         return;
     }
 
@@ -2078,6 +2152,8 @@ void GS::vertexKick(bool drawing)
     if (drawing && m_backend)
     {
         GSPrimitiveBatch batch = buildDrawBatch(needed);
+        if (ps2x::health::enabled())
+            checkDrawFormats(batch.state);
         updatePreferredDisplaySourceForDraw(batch);
         m_backend->Submit(batch);
         recordDrawDebugEventUnlocked(needed);

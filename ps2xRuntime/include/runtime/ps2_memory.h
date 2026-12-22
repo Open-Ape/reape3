@@ -306,16 +306,26 @@ public:
     // Hardware register interface
     bool writeIORegister(uint32_t address, uint32_t value);
     uint32_t readIORegister(uint32_t address);
+    // Apply only the parser effects. Replay must not issue another guest bus write.
+    void applyVif1RegisterWrite(uint32_t address, uint32_t value);
 
     // EE timers advance from the scheduler's emulated EE-cycle clock. The
     // returned mask uses bits 0..3 for newly raised TIM0..TIM3 interrupts.
     uint32_t advanceEeTimers(uint64_t eeCycles) noexcept;
-    [[nodiscard]] uint64_t cyclesUntilNextEeTimerInterrupt() const noexcept;
+    [[nodiscard]] uint64_t cyclesUntilNextEeTimerInterrupt() noexcept;
     void resetEeTimers() noexcept;
+    // One PS2Memory (the EE scheduler's) may batch advanceEeTimers(): cycles that cannot raise a timer
+    // interrupt are only counted, and applied before any timer register access or event. The guest sees
+    // the same counts, flags and interrupt cycles. Returns false if another instance already batches.
+    bool batchEeTimers() noexcept;
+    void stopBatchingEeTimers() noexcept;
 
     using GifPacketCallback = std::function<void(const uint8_t *, uint32_t)>;
     void setGifPacketCallback(GifPacketCallback cb) { m_gifPacketCallback = std::move(cb); }
     void setGifArbiter(GifArbiter *arbiter) { m_gifArbiter = arbiter; }
+    // Takes the next bytes of a GS local-to-host transfer. Returns how many were copied.
+    using GsReadbackCallback = std::function<uint32_t(uint8_t *, uint32_t)>;
+    void setGsReadbackCallback(GsReadbackCallback cb) { m_gsReadbackCallback = std::move(cb); }
 
     using Vu1MscalCallback = std::function<void(uint32_t startPC, uint32_t top, uint32_t itop)>;
     void setVu1MscalCallback(Vu1MscalCallback cb) { m_vu1MscalCallback = std::move(cb); }
@@ -399,6 +409,7 @@ public:
 
     GifPacketCallback m_gifPacketCallback;
     GifArbiter *m_gifArbiter = nullptr;
+    GsReadbackCallback m_gsReadbackCallback;
     Vu1MscalCallback m_vu1MscalCallback;
     Vu1MscntCallback m_vu1MscntCallback;
 
@@ -409,6 +420,26 @@ public:
     bool m_path3Masked = false;
     uint32_t m_vif1PendingPath2ImageQwc = 0u;
     bool m_vif1PendingPath2DirectHl = false;
+    bool m_vif1DirectRemainingHl = false;
+    uint32_t m_vif1DirectRemainingQw = 0u;
+    // Only the EE owns the unread input. The effects pass stops at the
+    // same word but never enqueues a second copy or completes a DMA.
+    std::vector<uint8_t> m_vif1Held;
+    bool m_vif1DmaStalled = false;
+    static constexpr uint32_t kVifVis = 1u << 10;
+    static constexpr uint32_t kVifInt = 1u << 11;
+    void resumeVif1();
+    void finishVif1Dma();
+    // GS to EE direction: VIF1_STAT.FDR and BUSDIR turn the 16-quadword VIF1 FIFO around.
+    static constexpr uint32_t kVifFdr = 1u << 23;
+    static constexpr uint32_t kVif1FifoQwc = 16u;
+    std::array<uint8_t, kVif1FifoQwc * 16u> m_vif1ReadFifo{};
+    uint32_t m_vif1ReadFifoQwc = 0u;
+    bool m_vif1ReadDma = false;
+    bool vif1Reversed();
+    void fillVif1ReadFifo();
+    void popVif1ReadFifo(uint8_t *quadword);
+    void runVif1ReadDma();
     std::vector<std::vector<uint8_t>> m_path3MaskedFifo;
 
     struct PendingTransfer
@@ -449,6 +480,9 @@ public:
     };
 
     std::array<EeTimer, 4> m_eeTimers{};
+    uint32_t applyEeTimerCycles(uint64_t eeCycles) noexcept;
+    void applyBatchedEeTimerCycles() noexcept;
+    [[nodiscard]] uint64_t eeTimerInterruptDistance() const noexcept;
     bool tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr);
     void completeDmacChannel(uint32_t channelBase, uint32_t cause);
     void queueCompletedDmacCause(uint32_t cause);

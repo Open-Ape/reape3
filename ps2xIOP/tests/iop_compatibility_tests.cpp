@@ -102,6 +102,49 @@ namespace
         require(host.word(0x800u) == 0x0310u, "wrong HLE version after physical stop");
     }
 
+    void unresolvedImportAbortsStart()
+    {
+        Host host;
+        IopSubsystem iop(host);
+        auto image = rpcServer(mcSid, 0xABCD);
+        image.words(0x6C, {0x7373696D, 0x676E69}); // "missing" instead of "sifcmd"
+        image.install(host);
+        require(iop.loadModuleBuffer(0x1000).moduleId < 0, "unresolved import returned normal module ID");
+    }
+
+    void missingCardModules()
+    {
+        Host host;
+        IopSubsystem iop(host);
+        for (const auto name : {"mcserv", "xmcserv", "mcman", "xmcman", "sio2man", "xsio2man",
+                                "sio2d", "padman", "xpadman", "secrman"})
+        {
+            const auto result = iop.loadModule(std::string("host0:") + name + ".irx");
+            require(result.moduleId < 0 && !iop.canBindRpc(mcSid), "missing peripheral module fabricated");
+        }
+    }
+
+    void guestCardServers()
+    {
+        for (const auto sid : {mcSid, 0x80000480u})
+        {
+            Host host;
+            IopSubsystem iop(host);
+            require(!iop.canBindRpc(sid), "no registration before guest start");
+            rpcServer(sid, 0x5555ABCD).install(host);
+            const auto module = iop.loadModuleBuffer(0x1000);
+            require(module.moduleId > 0 && iop.hasEmulatedRpcServer(sid), "guest card registration hidden");
+            auto call = request(sid, 0xFE, 4);
+            require(iop.handleRpc(call).handled && host.word(0x800) == 0x5555ABCD, "EE route missed guest");
+            host.fill(0x800, 4);
+            require(iop.handleRpcFromIopBuffer(call, 0x2000).handled && host.word(0x800) == 0x5555ABCD,
+                    "IOP route missed guest");
+            require(host.cardCalls.empty() && iop.stopModule(module.moduleId) && !iop.canBindRpc(sid),
+                    "host service or stale binding");
+        }
+    }
+
+#ifdef REAPE3_DEV_LEGACY_MC
     void mcNewInit()
     {
         Host host;
@@ -235,6 +278,8 @@ namespace
         require(iop.stopModule(module.moduleId) && !iop.canBindRpc(mcSid), "stopped alias remained active");
     }
 
+#endif
+
     void unknownModulesStayUnknown()
     {
         Host host;
@@ -291,6 +336,13 @@ namespace
 
 int main()
 {
+#ifdef REAPE3_DEV_LEGACY_MC
+#ifdef _WIN32
+    _putenv_s("PS2X_HOST_MEMORY_CARD","1");
+#else
+    setenv("PS2X_HOST_MEMORY_CARD","1",1);
+#endif
+#endif
     const Test tests[] = {
         {"DBCMAN default and dormant route", dbcDefault},
         {"DBCMAN reboot and reconfiguration", dbcResetAndReconfigure},
@@ -298,6 +350,12 @@ int main()
         {"DBCMAN rejects wrapping reply addresses", dbcNoAddressWrap},
         {"DBCMAN does not infer version from arbitrary RPC payload", dbcNoRequestGuessing},
         {"Physical DBCMAN server wins over configured HLE", dbcPhysicalServerWins},
+#ifndef REAPE3_DEV_LEGACY_MC
+        {"missing import fails module start", unresolvedImportAbortsStart},
+        {"missing peripheral modules cannot activate HLE", missingCardModules},
+        {"card RPC routes follow guest registration", guestCardServers},
+#endif
+#ifdef REAPE3_DEV_LEGACY_MC
         {"XMCSERV init status and two version fields", mcNewInit},
         {"Old MCSERV init is status only", mcOldInit},
         {"MCSERV propagates initialization failure", mcInitFailure},
@@ -306,6 +364,7 @@ int main()
         {"MCSERV accepts complete name packets in both dialects", mcFullNamePacket},
         {"MCSERV status replies preserve bounds and cannot wrap", mcStatusBounds},
         {"Extended module aliases and activation", moduleAliases},
+#endif
         {"Unsupported debug and game IRX stay unsupported", unknownModulesStayUnknown},
         {"HLE repeated loads and alias lifetime", moduleLifetime},
         {"Loader outcomes are bounded and resettable", loaderDiagnostics},

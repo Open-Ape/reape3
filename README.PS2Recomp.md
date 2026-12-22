@@ -34,6 +34,12 @@ The translated code is very literal, with each MIPS instruction mapping to a C++
 
 ### Current Behavior
 
+The Windows development runner supports [image-backed memory cards](ps2xRuntime/tools/card/README.md)
+for Ape Escape 3 NTSC-U without a console BIOS. Provision a private image and
+set `PS2X_CARD_PROFILE` to its directory. With no profile the sockets are empty.
+The [built-in guest resident](ps2xIOP/guest/README.md) is specific to this
+development path. Strict boot and disc-update boot are separate.
+
 * `stubs` entries generate wrappers that call known runtime syscall/stub handlers by name.
 * `stubs` also supports address bindings with `handler@0xADDRESS` for stripped games (for example `sceCdRead@0x00123456`).
 * Address bindings also support generic return handlers for triage: `ret0`, `ret1`, `reta0`.
@@ -195,8 +201,21 @@ Other fields (Wikidata item, target platforms, maintainers, links, what help is 
 
 ###  Acknowledgments
 
+* The EE cycle charge uses the per-instruction cycle rates of the **PCSX2 team**'s EE core ([R5900OpcodeTables.cpp](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/R5900OpcodeTables.cpp)), summed per basic block at recompile time and paid at loop back-edges. See [how it was adapted](AE3_NOTES_2026-12.md#ee-cycle-charge-per-basic-block-from-per-instruction-costs).
+* Ten device, kernel and recompiler fixes come from upstream [PS2Recomp](https://github.com/ran-j/PS2Recomp) contributors **Peter J De Sousa**, **M-Rocchinotti**, **Gustavo Cruz**, **Tzeentchnet**, **Yan Moura** and **Dean K Pearce**, checked against **unknownbrackets**' [ps2autotests](https://github.com/unknownbrackets/ps2autotests) hardware captures. See [upstream fixes](AE3_NOTES_2026-12.md#upstream-ps2recomp-fixes-ported-and-checked).
+* The private debug build applies the "Debug mode & Debug menu" patch by **Meos**, made known by a YouTube video that thanks **BmaN** and **MGMoaks**. The patch is not included. The recompiler applies its words at translation time. See [how it was adapted](AE3_NOTES_2026-12.md#debug-variant-from-a-translation-time-patch).
+
+* The [retail IOP boot tests](ps2xIopRecomp/README.md#reset-profile-and-credits) draw on **Martin "nocash" Korth** and the [PSX-SPX maintainers](https://psx-spx.consoledev.net/) for R3000A exceptions and timers, **Marcus R. Brown** and **PS2DEV** for the guest thread and loader interfaces, and **psi-rockin** for the boot and CDVD protocols. The **PCSX2 team**, **Wisi**, **uyjulian** and **PS2 Dev Wiki contributors** informed the reset, counter and expansion profiles. See [sources and adaptations](AE3_NOTES_2026-12.md#retail-iop-boot-and-kernel-checkpoint-22).
+
+* The [private IOP feasibility test](ps2xIopRecomp/README.md) uses the IRX and SIFMAN interfaces documented by **Marcus R. Brown** in 2003. **PS2DEV**'s [PS2SDK](https://github.com/ps2dev/ps2sdk) and **psi-rockin**'s [PS2tek](https://psi-rockin.github.io/ps2tek/) informed the test guest's boot arguments and relocation checks. The **PCSX2 team**'s [IOP memory model](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/IopMem.cpp) informed SIF register probes. See the [implementation credits](AE3_NOTES_2026-12.md#private-iop-feasibility-test).
+* The [strict ROM1 input](ps2xIopRecomp/README.md#selecting-rom1-at-run-time) uses **SP193 and the PS2Ident contributors**' whole-chip convention, the **PS2 Developer Wiki** model table, **No-Intro**'s DVD ROM catalog and the **PCSX2 team**'s address map to check and map a user-selected dump.
+* The [EE kernel register test](ps2xIopRecomp/README.md#ee-checkpoints) uses **psi-rockin** and **NamasteJasutin**'s KERNEL layout and **PS2SDK contributors**' register and syscall numbers to run the user’s firmware handlers on the shared SIF bus.
+* The [EE kernel DMA test](ps2xIopRecomp/README.md#ee-kernel-dma) follows **psi-rockin**'s channel and suspend rules and adapts **Marcus R. Brown** and **PS2SDK contributors**' SIF command setup to test firmware-built chains.
+* The [EE syscall test](ps2xIopRecomp/README.md#ee-syscall-vector) adapts **PS2SDK contributors**' calling convention and **psi-rockin**'s exception model to enter the user's kernel and check each return.
 * Inspired by N64Recomp
 * Uses ELFIO for ELF parsing
 * Uses toml11 for TOML parsing
 * Uses fmt for string formatting
-* Reference for runtime PCSX2
+* The [PCSX2 team](https://github.com/PCSX2/pcsx2) and **psi-rockin**'s [DobieStation](https://github.com/PSI-Rockin/DobieStation) provided reference behavior for the CDVD and SIO2 devices.
+* For memory card authentication, the earliest guest interface credit we found is **jimmikaelkael**'s [2009 SECRMAN interface](https://github.com/ps2dev/ps2sdk/blob/master/iop/security/secrman/include/secrman.h). [PS2SDK](https://github.com/ps2dev/ps2sdk/tree/master/iop/security/secrman) credits FMCB Installer v0.987. **GovanifY** documented the challenge exchange at [FOSDEM 2021](https://archive.fosdem.org/2021/schedule/event/pcsx2/).
+* We implemented the guest-visible sequence with independent virtual devices and synthetic values. **DiscoStarslayer**'s [PCSX2 Reliquary](https://github.com/DiscoStarslayer/pcsx2-reliquary) and the [sd2psXtd contributors](https://github.com/sd2psXtd/firmware), building on **xyzz**'s SD2PSX, informed block ordering and F1/F2 buffering. See [hardware credits and limitations](AE3_NOTES_2026-12.md#hardware-references-and-component-credits).

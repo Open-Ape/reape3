@@ -1237,7 +1237,8 @@ namespace
         const auto payload = sifDmaCompletionPayload();
         const uint32_t descriptors[] = {
             payloadAddress, sifDmaCompletionEeDestination, sizeof(payload), 0u,
-            scenario == SifDmaCompletionCase::InvalidSource ? 0x00080000u : payloadAddress,
+            // Start the 128-byte transfer in the last 64 bytes of the 2 MiB IOP RAM.
+            scenario == SifDmaCompletionCase::InvalidSource ? 0x001FFFC0u : payloadAddress,
             scenario == SifDmaCompletionCase::InvalidDestination
                 ? static_cast<uint32_t>(host.guest.size()) - 64u : sifDmaCompletionEeDestination + 0x100u,
             sizeof(payload), 0u,

@@ -21,6 +21,7 @@
 #include <limits>
 #include <functional>
 #include <thread>
+#include <iomanip>
 
 namespace fs = std::filesystem;
 
@@ -915,6 +916,36 @@ namespace ps2recomp
             }
 
             m_functions = m_elfParser->extractFunctions();
+            for (const auto &segment : m_config.codeSegments)
+            {
+                if (!m_elfParser->addCodeSegment(segment.address, segment.words))
+                {
+                    std::ostringstream msg;
+                    msg << "Code segment at 0x" << std::hex << segment.address
+                        << " is empty, not word aligned or overlaps the ELF";
+                    m_reporter.error("config", msg.str());
+                    return false;
+                }
+
+                Function function{};
+                std::ostringstream name;
+                name << "patch_code_" << std::hex << std::setw(8) << std::setfill('0') << segment.address;
+                function.name = name.str();
+                function.start = segment.address;
+                function.end = segment.address + static_cast<uint32_t>(segment.words.size() * sizeof(uint32_t));
+                const auto byStart = [](const Function &a, const Function &b)
+                { return a.start < b.start; };
+                const auto position = std::is_sorted(m_functions.begin(), m_functions.end(), byStart)
+                                          ? std::upper_bound(m_functions.begin(), m_functions.end(), function, byStart)
+                                          : m_functions.end();
+                m_functions.insert(position, std::move(function));
+                {
+                    std::ostringstream msg;
+                    msg << "Added code segment 0x" << std::hex << segment.address << " - 0x"
+                        << (segment.address + segment.words.size() * sizeof(uint32_t));
+                    m_reporter.info("patch", msg.str());
+                }
+            }
             m_symbols = m_elfParser->extractSymbols();
             m_sections = m_elfParser->getSections();
             m_relocations = m_elfParser->getRelocations();

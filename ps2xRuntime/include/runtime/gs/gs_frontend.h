@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <vector>
 
 #include "runtime/gs/gs_backend.h"
@@ -96,6 +97,20 @@ struct GSDebugHistoryEntry
     bool usedPreferred = false;
 };
 
+// Published with the pixels under the presentation mutex. Display and source
+// are 9-bit GS page numbers. No live privileged register is needed by the UI.
+struct GSHostFrameInfo
+{
+    uint64_t tick = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint16_t logicalWidth = 0;
+    uint16_t displayFbp = 0;
+    uint16_t sourceFbp = 0;
+    bool usedPreferred = false;
+    bool valid = false;
+};
+
 class GS
 {
 public:
@@ -129,7 +144,11 @@ public:
     bool isDebugHistoryPaused() const;
     void setDebugHistoryPaused(bool paused);
     bool getPreferredDisplaySource(GSFrameReg &outSource, uint32_t &outDestFbp) const;
-    void latchHostPresentationFrame();
+    void latchHostPresentationFrame(uint64_t tick = UINT64_MAX);
+    // Window texture, including the transparent padding. Diagnostics can
+    // continue to request tightly packed rows via copyLatchedHostPresentationFrame.
+    bool copyLatchedHostTexture(std::span<uint8_t> texture, GSHostFrameInfo &info) const;
+    bool copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels, GSHostFrameInfo &info) const;
     bool copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t &outWidth,
                                           uint32_t &outHeight,
@@ -166,7 +185,8 @@ private:
     void recordRegisterDebugEventUnlocked(uint8_t regAddr, uint64_t value);
     void recordDrawDebugEventUnlocked(int vertexCount);
     void recordTransferDebugEventUnlocked();
-    void recordPresentDebugEventUnlocked(uint32_t displayFbp, uint32_t sourceFbp, uint32_t width, uint32_t height, bool usedPreferred);
+    void recordPresentDebugEventUnlocked(uint64_t tick, uint32_t displayFbp, uint32_t sourceFbp,
+                                         uint32_t width, uint32_t height, bool usedPreferred);
 
     void processImageData(const uint8_t *data, uint32_t sizeBytes);
     bool tryProcessNativeImageUploadPacket(const uint8_t *data, uint32_t sizeBytes);
@@ -223,12 +243,7 @@ private:
     uint32_t m_preferredDisplayDestFbp = 0;
     bool m_hasPreferredDisplaySource = false;
     std::vector<uint8_t> m_hostPresentationFrame;
-    uint32_t m_hostPresentationWidth = 0;
-    uint32_t m_hostPresentationHeight = 0;
-    uint32_t m_hostPresentationDisplayFbp = 0;
-    uint32_t m_hostPresentationSourceFbp = 0;
-    bool m_hostPresentationUsedPreferred = false;
-    bool m_hasHostPresentationFrame = false;
+    GSHostFrameInfo m_hostFrameInfo{};
     uint64_t m_nativeImageUploadCount = 0;
     uint64_t m_nativePackedGIFPacketCount = 0;
 

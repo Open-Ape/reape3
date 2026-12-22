@@ -15,12 +15,16 @@
 //  * Host->local: BITBLTBUF/TRXPOS/TRXREG/TRXDIR, then the data as GIF IMAGE packets (HWREG for 8-byte tails).
 //    Local->local goes to the GPU. Local->host: download local memory, then the CPU helper runs the transfer.
 //  * The runtime's 4 MiB local-memory buffer is a mirror of the GPU copy. It is refreshed (map_vram_read) only
-//    when someone reads it: Present, local->host, ReadVram, SnapshotVram.
+//    when someone reads it. Presentation refreshes just the display sources.
+//    Local->host, ReadVram, SnapshotVram and verification require a full mirror.
 //
 // Optional: PS2X_GS_GPU_VERIFY=1 also runs a second CPU backend on its own copy of local memory. At every Present
 // it compares that copy with the GPU result, logs the bytes that differ, then re-syncs the CPU copy from the GPU.
 
-#include "runtime/gs/gs_backend.h"
+#include "runtime/gs/gs_gpu_abi.h"
+#include "runtime/gs/gs_display_layout.h"
+#include "runtime/gs/ps2_gs_psmct16.h"
+#include "runtime/gs/ps2_gs_psmct32.h"
 
 #include "context.hpp"
 #include "device.hpp"
@@ -29,6 +33,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -43,6 +48,73 @@
 namespace
 {
     using ParallelGS::RegisterAddr;
+
+    constexpr uint32_t kPageBytes = 8192;
+    constexpr uint32_t kVramBytes = 4u * 1024u * 1024u;
+    using DisplayPages = std::bitset<kVramBytes / kPageBytes>;
+
+    // DISPFB and FRAME use page bases. The preferred texture uses a block base
+    // and can straddle pages even within a single 64-pixel-wide tile.
+    bool addSourcePages(DisplayPages &pages, const GSFrameReg &frame, uint32_t width, uint32_t height,
+                        GSDisplay::GSDisplayReadOrigin origin, bool blockBase)
+    {
+        const bool narrow = frame.psm == GS_PSM_CT16 || frame.psm == GS_PSM_CT16S;
+        if (!narrow && frame.psm != GS_PSM_CT32 && frame.psm != GS_PSM_CT24)
+            return false;
+        const uint32_t stride = GSDisplay::displayStride(frame);
+        if (blockBase && (frame.fbp & 31u))
+        {
+            // Preferred sources always start at (0,0). One address per 256-byte
+            // block suffices, including the last partial block in each direction.
+            const auto addr = frame.psm == GS_PSM_CT16S ? GSPSMCT16::addrPSMCT16S :
+                              narrow ? GSPSMCT16::addrPSMCT16 : GSPSMCT32::addrPSMCT32;
+            for (uint32_t y = 0; y < height; y += 8u)
+                for (uint32_t x = 0; x < width; x += narrow ? 16u : 8u)
+                    pages.set((addr(frame.fbp, stride, x, y) / kPageBytes) % pages.size());
+            return true;
+        }
+        const uint32_t base = blockBase ? frame.fbp / 32u : frame.fbp;
+        const uint32_t rows = narrow ? 64u : 32u;
+        for (uint32_t y = origin.y / rows; y <= (origin.y + height - 1u) / rows; ++y)
+            for (uint32_t x = origin.x / 64u; x <= (origin.x + width - 1u) / 64u; ++x)
+                pages.set((base + y * stride + x) % pages.size());
+        return true;
+    }
+
+    DisplayPages displayPages(const GSPresentationRequest &request)
+    {
+        using namespace GSDisplay;
+        DisplayPages pages;
+        const auto pmode = decodePmode(request.pmode);
+        const auto first = decodeDisplayFrame(request.dispfb1);
+        const auto second = decodeDisplayFrame(request.dispfb2);
+        const bool one = pmode.enableCrt1 && hasDisplaySetup(request.display1, first);
+        const bool two = pmode.enableCrt2 && hasDisplaySetup(request.display2, second);
+        auto addCircuit = [&](const GSFrameReg &frame, uint64_t dispfb, uint64_t display, bool preferred) {
+            uint32_t width, height;
+            decodeDisplaySize(display, width, height);
+            if (preferred && canUsePreferred(request, frame) &&
+                addSourcePages(pages, request.preferredSource, width, height, {}, true))
+                return true;
+            if (!addSourcePages(pages, frame, width, height, decodeDisplayReadOrigin(dispfb), false))
+                return false;
+            // The CPU can inspect context frames if page zero scans out black.
+            if (frame.fbp == 0u)
+                for (const auto &candidate : request.contextFrames)
+                    if (!sameSource(candidate, frame))
+                        addSourcePages(pages, candidate, width, height, {}, false);
+            return true;
+        };
+        // Match the compositor's dual-circuit attempt and its single-source retry.
+        if (one && two && addCircuit(first, request.dispfb1, request.display1, false) &&
+            addCircuit(second, request.dispfb2, request.display2, false))
+            return pages;
+        if (one)
+            addCircuit(first, request.dispfb1, request.display1, true);
+        else if (two)
+            addCircuit(second, request.dispfb2, request.display2, true);
+        return pages;
+    }
 
     constexpr uint32_t kNumRegs = 0x64;
     constexpr uint64_t kInvalid = ~0ull; // Never a value written by the encoder (all fields would be out of range).
@@ -172,9 +244,9 @@ namespace
 
         void Initialize(uint8_t *vram, uint32_t vramSize) override
         {
-            std::lock_guard<std::mutex> lock(m_mutex);
+            std::scoped_lock lock(m_mutex, m_mirrorMutex);
             m_vram = vram;
-            m_vramSize = std::min<uint32_t>(vramSize, 4u * 1024u * 1024u);
+            m_vramSize = std::min<uint32_t>(vramSize, kVramBytes);
             m_cpu->Initialize(vram, vramSize);
             if (m_verify)
             {
@@ -185,12 +257,12 @@ namespace
             uploadAll();
             gs().reset_context_state();
             invalidateCache();
-            m_mirrorValid = true;
+            m_mirror = Mirror::Full;
         }
 
         void Reset() override
         {
-            std::lock_guard<std::mutex> lock(m_mutex);
+            std::scoped_lock lock(m_mutex, m_mirrorMutex);
             gs().reset_context_state();
             invalidateCache();
             m_carryLen = 0;
@@ -209,7 +281,7 @@ namespace
             const uint32_t listType = listTypeFor(batch.state.prim.type);
             if (listType == 7u)
                 return;
-            m_mirrorValid = false;
+            m_mirror = Mirror::Stale;
             ++m_stats.prims;
 
             const GSDrawState &s = batch.state;
@@ -356,6 +428,7 @@ namespace
             if (m_transferDir == 1u)
             {
                 // Local->host: the CPU helper reads the downloaded mirror (covers every PSM, PSMT4 included).
+                std::lock_guard mirror(m_mirrorMutex);
                 downloadMirror();
                 m_cpu->BeginTransfer(command);
                 ++m_stats.readbacks;
@@ -368,7 +441,7 @@ namespace
             write(uint32_t(RegisterAddr::TRXREG), packTrxreg(command.trxreg));
             write(uint32_t(RegisterAddr::TRXDIR), m_transferDir);
             if (m_transferDir != 3u)
-                m_mirrorValid = false;
+                m_mirror = Mirror::Stale;
             if (m_transferDir == 2u)
             {
                 m_snapshot.copiedPixels = m_snapshot.totalPixels;
@@ -383,7 +456,7 @@ namespace
                 m_ref->UploadImage(data, sizeBytes);
             if (!data || sizeBytes == 0u || m_transferDir != 0u)
                 return;
-            m_mirrorValid = false;
+            m_mirror = Mirror::Stale;
             m_stats.uploadBytes += sizeBytes;
 
             // Complete a partial 64-bit word from the previous call.
@@ -404,8 +477,8 @@ namespace
             while (qwords != 0u)
             {
                 const uint32_t n = std::min<uint32_t>(qwords, 0x7FFFu);
-                m_image.resize(16u + size_t(n) * 16u);
                 const uint64_t tag0 = uint64_t(n) | (uint64_t(2u) << 58); // NLOOP=n, FLG=IMAGE
+                m_image.resize(16u + size_t(n) * 16u);
                 std::memcpy(m_image.data(), &tag0, 8);
                 std::memset(m_image.data() + 8, 0, 8);
                 std::memcpy(m_image.data() + 16, data, size_t(n) * 16u);
@@ -448,15 +521,22 @@ namespace
 
         PresentationFrame Present(const GSPresentationRequest &request) override
         {
-            std::lock_guard<std::mutex> lock(m_mutex);
+            std::unique_lock gpu(m_mutex);
+            std::lock_guard mirror(m_mirrorMutex);
             const auto t0 = std::chrono::steady_clock::now();
-            downloadMirror();
+            if (!m_verify && m_vramSize == kVramBytes)
+                downloadDisplay(request);
+            else
+                downloadMirror();
             const auto t1 = std::chrono::steady_clock::now();
             m_stats.downloadNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
             ++m_stats.presents;
             if (m_verify)
                 verifyFrame();
             maybeReportStats();
+            // Draws and uploads can now invalidate the mirror, but its bytes
+            // stay pinned until the CPU finishes converting this field.
+            gpu.unlock();
             return m_cpu->Present(request);
         }
 
@@ -470,7 +550,7 @@ namespace
             if (!m_vram || context.frame.fbw == 0u ||
                 !(psm == GS_PSM_CT32 || psm == GS_PSM_CT24 || psm == GS_PSM_CT16 || psm == GS_PSM_CT16S))
                 return false;
-            m_mirrorValid = false;
+            m_mirror = Mirror::Stale;
 
             // The CPU version fills the scissor rectangle (window coordinates, FBMSK and FBA honoured, no Z write).
             // Draw the same as one untextured sprite through context 1, then forget the touched register cache.
@@ -508,14 +588,14 @@ namespace
 
         uint32_t ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const override
         {
-            std::lock_guard<std::mutex> lock(m_mutex);
+            std::scoped_lock lock(m_mutex, m_mirrorMutex);
             const_cast<GSGpuBackend *>(this)->downloadMirror();
             return m_cpu->ReadVram(psm, base, bw, x, y);
         }
 
         void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) override
         {
-            std::lock_guard<std::mutex> lock(m_mutex);
+            std::scoped_lock lock(m_mutex, m_mirrorMutex);
             if (m_verify)
                 m_ref->WriteVram(psm, base, bw, x, y, value);
             // Rare (debug pokes): patch the up-to-date mirror, then hand all of it back to the GPU.
@@ -526,7 +606,7 @@ namespace
 
         void SnapshotVram(std::vector<uint8_t> &out) const override
         {
-            std::lock_guard<std::mutex> lock(m_mutex);
+            std::scoped_lock lock(m_mutex, m_mirrorMutex);
             const_cast<GSGpuBackend *>(this)->downloadMirror();
             out.assign(m_vram, m_vram + m_vramSize);
         }
@@ -574,14 +654,51 @@ namespace
             m_carryLen = 0;
         }
 
+        bool downloadRange(uint32_t offset, uint32_t bytes)
+        {
+            const void *src = gs().map_vram_read(offset, bytes);
+            if (!src)
+                return false;
+            std::memcpy(m_vram + offset, src, bytes);
+            m_stats.mirrorBytes += bytes;
+            return true;
+        }
+
+        void downloadDisplay(const GSPresentationRequest &request)
+        {
+            if (m_mirror == Mirror::Full || !m_vram)
+                return;
+            if (m_mirror == Mirror::Stale)
+                m_currentPages.reset();
+            const auto missing = displayPages(request) & ~m_currentPages;
+            if (missing.none())
+                return;
+            // Map consecutive pages together. A wrapped surface has two runs.
+            for (uint32_t i = 0; i < missing.size();)
+            {
+                if (!missing[i])
+                {
+                    ++i;
+                    continue;
+                }
+                const uint32_t first = i++;
+                while (i < missing.size() && missing[i])
+                    ++i;
+                if (!downloadRange(first * kPageBytes, (i - first) * kPageBytes))
+                    return downloadMirror();
+            }
+            m_currentPages |= missing;
+            m_mirror = Mirror::Partial;
+            ++m_stats.downloads;
+        }
+
         void downloadMirror()
         {
-            if (m_mirrorValid || !m_vram)
+            if (m_mirror == Mirror::Full || !m_vram || !m_vramSize)
                 return;
-            const void *src = gs().map_vram_read(0, m_vramSize);
-            if (src)
-                std::memcpy(m_vram, src, m_vramSize);
-            m_mirrorValid = true;
+            if (!downloadRange(0, m_vramSize))
+                return;
+            m_mirror = Mirror::Full;
             ++m_stats.downloads;
         }
 
@@ -719,6 +836,7 @@ namespace
                       << " localCopies=" << m_stats.localCopies << " readbacks=" << m_stats.readbacks
                       << " clears=" << m_stats.clears << " downloads=" << m_stats.downloads
                       << " avgPresentWaitUs=" << (m_stats.downloadNs / 1000u / std::max<uint64_t>(1u, m_stats.presents))
+                      << " mirrorBytes=" << m_stats.mirrorBytes
                       << std::endl;
             std::cerr << "[gs-gpu:clut] loads with a paletted format=" << m_clutLoadsByKind[0]
                       << " with a non-paletted format=" << m_clutLoadsByKind[1] << std::endl;
@@ -731,18 +849,21 @@ namespace
         struct Stats
         {
             uint64_t presents = 0, prims = 0, clutLoads = 0, uploadBytes = 0, localCopies = 0, readbacks = 0,
-                     clears = 0, downloads = 0, downloadNs = 0;
+                     clears = 0, downloads = 0, downloadNs = 0, mirrorBytes = 0;
         };
 
-        // Every call is serialized, like GSCpuBackend: the runtime calls Present (and VRAM peeks) from the window
-        // thread while the GS worker keeps submitting, and parallel-gs / Granite are single-threaded here.
+        // Serialize parallel-gs / Granite, the validity map and statistics.
         mutable std::mutex m_mutex;
         std::unique_ptr<VulkanGS> m_vk;
         CpuHelperFactory m_makeCpu;
         std::unique_ptr<GSRasterBackend> m_cpu;
         uint8_t *m_vram = nullptr;
         uint32_t m_vramSize = 0;
-        bool m_mirrorValid = true;
+        // Mutating GS commands invalidate all pages in constant time. Explicit
+        // reads, snapshots, verification and debug writes require a full mirror.
+        enum class Mirror { Stale, Partial, Full };
+        Mirror m_mirror = Mirror::Full;
+        DisplayPages m_currentPages;
         std::array<uint64_t, kNumRegs> m_cache{};
         uint8_t m_carry[8]{};
         uint32_t m_carryLen = 0;
@@ -750,6 +871,9 @@ namespace
         GSTransferSnapshot m_snapshot{};
         std::vector<uint8_t> m_image;
         Stats m_stats;
+        // Take both locks to replace or modify host VRAM. CPU scanout retains
+        // only this lock and never re-enters the GPU while holding it.
+        mutable std::mutex m_mirrorMutex;
 
         bool m_verify = false;
         uint64_t m_clutLoadsByKind[2] = {0, 0}; // [0] paletted texture format, [1] not paletted
@@ -784,17 +908,6 @@ namespace
         }
     }
 }
-
-// ABI handshake: the runtime passes the sizes of the structs that cross the boundary as it compiled them.
-struct PS2xGsGpuAbi
-{
-    uint32_t version;
-    uint32_t sizeofPrimitiveBatch;
-    uint32_t sizeofPresentationRequest;
-    uint32_t sizeofPresentationFrame;
-    uint32_t sizeofTransferCommand;
-    uint32_t sizeofTransferSnapshot;
-};
 
 extern "C" __declspec(dllexport) GSRasterBackend *ps2x_gs_gpu_create(const PS2xGsGpuAbi *abi,
                                                                      CpuHelperFactory makeCpuHelper,

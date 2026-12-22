@@ -1,3 +1,5 @@
+#include "runtime/ps2_health.h"
+#include "ps2x/iop/legacy_card.h"
 #include "runtime/ps2_vfs.h"
 
 #include "runtime/ps2_memory.h"
@@ -154,34 +156,45 @@ namespace
 
 PS2Vfs::~PS2Vfs() = default;
 
+namespace
+{
+    template <typename T>
+    T fileResult(const char *kind, T result)
+    {
+        if (result < 0)
+            ps2x::health::hit(kind);
+        return result;
+    }
+}
+
 int32_t PS2Vfs::open(std::string_view path, uint32_t flags, const PS2VfsMounts &mounts, const PS2RomDevice &rom)
 {
     const ps2x::iop::ParsedPs2Path parsed = ps2x::iop::parsePs2Path(path);
     if (!parsed)
-        return -1;
+        return fileResult("vfs.open", -1);
 
     std::unique_ptr<IPS2OpenFile> file;
     if (parsed.device == ps2x::iop::Ps2PathDevice::Rom0)
     {
         const uint32_t access = flags & PS2_FIO_O_RDWR;
         if (access != PS2_FIO_O_RDONLY || (flags & (PS2_FIO_O_CREAT | PS2_FIO_O_TRUNC)) != 0u)
-            return -1;
+            return fileResult("vfs.open", -1);
         std::vector<uint8_t> bytes;
         if (!rom.readFile(parsed.path, bytes))
-            return -1;
+            return fileResult("vfs.open", -1);
         file = std::make_unique<MemoryOpenFile>(std::move(bytes));
     }
     else
     {
         std::filesystem::path hostPath;
         if (!resolveHostPath(path, mounts, hostPath))
-            return -1;
+            return fileResult("vfs.open", -1);
 
         std::error_code existsError;
         const bool exists = std::filesystem::exists(hostPath, existsError);
         if (existsError || (exists && (flags & (PS2_FIO_O_CREAT | PS2_FIO_O_EXCL)) == (PS2_FIO_O_CREAT | PS2_FIO_O_EXCL)))
         {
-            return -1;
+            return fileResult("vfs.open", -1);
         }
 
         FILE *stream = std::fopen(hostPath.string().c_str(), hostMode(flags));
@@ -193,7 +206,7 @@ int32_t PS2Vfs::open(std::string_view path, uint32_t flags, const PS2VfsMounts &
             stream = std::fopen(hostPath.string().c_str(), "w+b");
         }
         if (!stream)
-            return -1;
+            return fileResult("vfs.open", -1);
         file = std::make_unique<HostOpenFile>(stream);
     }
 
@@ -208,28 +221,28 @@ int32_t PS2Vfs::open(std::string_view path, uint32_t flags, const PS2VfsMounts &
 int32_t PS2Vfs::close(int32_t descriptor)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    return m_descriptors.erase(descriptor) == 1u ? 0 : -1;
+    return fileResult("vfs.close", m_descriptors.erase(descriptor) == 1u ? 0 : -1);
 }
 
 int64_t PS2Vfs::read(int32_t descriptor, void *destination, size_t size)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     const auto found = m_descriptors.find(descriptor);
-    return found == m_descriptors.end() ? -1 : found->second.file->read(destination, size);
+    return fileResult("vfs.read", found == m_descriptors.end() ? -1 : found->second.file->read(destination, size));
 }
 
 int64_t PS2Vfs::write(int32_t descriptor, const void *source, size_t size)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     const auto found = m_descriptors.find(descriptor);
-    return found == m_descriptors.end() ? -1 : found->second.file->write(source, size);
+    return fileResult("vfs.write", found == m_descriptors.end() ? -1 : found->second.file->write(source, size));
 }
 
 int64_t PS2Vfs::seek(int32_t descriptor, int64_t offset, int whence)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     const auto found = m_descriptors.find(descriptor);
-    return found == m_descriptors.end() ? -1 : found->second.file->seek(offset, whence);
+    return fileResult("vfs.seek", found == m_descriptors.end() ? -1 : found->second.file->seek(offset, whence));
 }
 
 bool PS2Vfs::stat(std::string_view path, const PS2VfsMounts &mounts, const PS2RomDevice &rom, PS2VfsStat &result) const
@@ -289,6 +302,8 @@ bool PS2Vfs::resolveHostPath(std::string_view path, const PS2VfsMounts &mounts, 
         base = mounts.cdRoot;
         break;
     case ps2x::iop::Ps2PathDevice::MemoryCard0:
+        if (!ps2x::iop::legacyCardEnabled())
+            return {};
         base = mounts.memoryCard0Root;
         break;
     default:

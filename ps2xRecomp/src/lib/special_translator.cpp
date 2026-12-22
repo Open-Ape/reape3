@@ -125,9 +125,10 @@ namespace ps2recomp
         case SPECIAL_MOVN:
             return fmt::format("if (GPR_U64(ctx, {}) != 0) SET_GPR_U64(ctx, {}, GPR_U64(ctx, {}));", inst.rt, inst.rd, inst.rs);
         case SPECIAL_MFSA:
-            return fmt::format("SET_GPR_U32(ctx, {}, ctx->sa);", inst.rd);
+            // QFSRV, MTSAB and MTSAH use a bit count internally. MFSA/MTSA expose bytes.
+            return fmt::format("SET_GPR_U32(ctx, {}, (ctx->sa >> 3) & 15u);", inst.rd);
         case SPECIAL_MTSA:
-            return fmt::format("ctx->sa = GPR_U32(ctx, {}) & 0x7F;", inst.rs);
+            return fmt::format("ctx->sa = (GPR_U32(ctx, {}) & 15u) << 3;", inst.rs);
         case SPECIAL_DADD:
             return fmt::format(
                 "{{ int64_t a = (int64_t)GPR_S64(ctx, {}); "

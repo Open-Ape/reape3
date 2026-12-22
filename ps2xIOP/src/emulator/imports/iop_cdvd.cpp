@@ -204,6 +204,25 @@ namespace ps2x::iop::detail
             imageHandle = 0u;
         }
 
+        bool applySCmd(uint32_t op, uint32_t input, uint32_t count, uint32_t output)
+        {
+            // Development CDVDMAN transport. The same ports serve guest MMIO.
+            const unsigned maxReply = replyCapacity(op);
+            if (count > MechaCon::capacity || (count && (!input || !IopMemory::isRamRange(input, count))) ||
+                !output || !IopMemory::isRamRange(output, maxReply) ||
+                !(memory.read8(MechaCon::status) & MechaCon::empty))
+                return false;
+
+            for (uint32_t i = 0; i < count; ++i)
+                memory.write8(MechaCon::status, memory.read8(input + i));
+            memory.write8(MechaCon::command, static_cast<uint8_t>(op));
+            std::array<uint8_t, MechaCon::capacity> reply{};
+            size_t size = 0;
+            while (size < reply.size() && !(memory.read8(MechaCon::status) & MechaCon::empty))
+                reply[size++] = memory.read8(MechaCon::result);
+            return validReply(op, reply[0], size) && memory.writeRam(output, reply.data(), size);
+        }
+
         bool dispatchImport(uint16_t ordinal, IopCpuState &cpu)
         {
             const uint32_t a0 = cpu.gpr[4];
@@ -280,8 +299,18 @@ namespace ps2x::iop::detail
                 cpu.gpr[2] = kCdvdReadyComplete;
                 return true;
 
+            case 24: // sceCdReadClock
+                cpu.gpr[2] = applySCmd(8, 0, 0, a0) && memory.read8(a0) == 0;
+                return true;
+
             case 28: // sceCdStatus
                 cpu.gpr[2] = kCdvdStatusPause;
+                return true;
+
+            case 29: // sceCdApplySCmd
+                if (a0 != 8 && (a0 < 0x80 || a0 > 0x8F))
+                    return false;
+                cpu.gpr[2] = applySCmd(a0, a1, a2, cpu.gpr[7]);
                 return true;
 
             case 37: // sceCdCallback

@@ -29,6 +29,28 @@ behaves:
 
 ## After the baseline
 
+### 2026-12-22
+
+Three weeks of work, published as one update. [AE3_NOTES_2026-12.md](AE3_NOTES_2026-12.md) has the details,
+the measurements and the credits for each item.
+
+- **Speed.** VU1 and VU0 programs can be translated ahead of time (`tools/vu_aot.py`), VIF1 work overlaps the game's
+  own code, and the GS worker does far less copying. My build went from about a quarter of full speed to 60 fields
+  per second in most scenes. The generated VU code comes from the game and is not included.
+- **Correct EE timing.** A loop used to cost a flat 32 cycles per pass. Each basic block now adds its own cost at the
+  PCSX2 team's per-instruction rates. This shortens loads and removes the sudden bursts of speed after them.
+- **Instruction fixes**, most of them found by a differential checker: float compares in PS2 order (the monkey cars
+  now drive), MIN.S/MAX.S, CVT.S.W, LQ/SQ alignment, PINTEH, PHMADH, MTSA/MFSA, VCLIPw (swimming), VCALLMSR and the
+  VU0 random number instructions (effects in the right place).
+- **Memory cards** are real devices on the SIO2 port. The game's own card modules run unchanged and need no
+  console BIOS. The card authentication uses made-up keys; no Sony keys are included.
+- **Fixes in the game:** Monkepedia no longer breaks the 3D graphics, Fortune Telling loads and shows the right date.
+- **480p / 480i lock** (`PS2X_VIDEO_OUTPUT`), switched during play with F8.
+- **Ten fixes from upstream PS2Recomp**, each credited to its author.
+- **Tools:** controller recording and replay, a slowdown log, a session health log and a reference trace.
+- **Opt-in tests** that run the retail IOP boot from your own BIOS and disc files (`ps2xIopRecomp`). No firmware is
+  included, and the normal build does not use them.
+
 ### 2026-12-03
 
 - **reape3 is now a research tool.** The PC version of Ape Escape 3 will be a native port built from the

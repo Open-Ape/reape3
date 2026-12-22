@@ -1,6 +1,7 @@
 # Ape Escape 3 (SCUS-97501) on PS2Recomp: my original build
 
-This document is the record of the build reape3 (Open-Ape) started from. The project page is [README.md](README.md).
+This document is the record of the build reape3 (Open-Ape) started from on 2026-11-29. Its speed, sound and card
+sections describe that build, not the current one. The project page is [README.md](README.md).
 
 This repository holds my own work on a static recompilation of **Ape Escape 3** (NTSC-U, `SCUS_975.01`), built on
 [PS2Recomp](https://github.com/ran-j/PS2Recomp) by ran-j and contributors (base commit `eb8688b`).

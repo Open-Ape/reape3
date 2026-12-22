@@ -1,3 +1,5 @@
+#include "ps2x/iop/legacy_card.h"
+#include "../../ps2xRuntime/src/lib/Kernel/Stubs/SIF.h"
 #include "MiniTest.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -18,6 +20,7 @@ using namespace ps2_syscalls;
 namespace ps2_stubs
 {
     void resetSifState();
+    void pumpRawSifCommands(uint8_t *rdram, PS2Runtime *runtime);
 }
 
 namespace
@@ -193,6 +196,59 @@ namespace
     constexpr uint32_t kAbortRpcArgument = 0x5A5A4170u;
     constexpr uint32_t kNativeReply = 0x00410041u, kPartialReply = 0xBAD04100u, kFallbackReply = 0xFA11BAC0u;
 
+    // Use the wire DMA entry point and the retail receive buffer, so a false
+    // RPC_END cannot hide behind a typed host return value.
+    struct RawRpcWire
+    {
+        TestEnv &env;
+        uint32_t command = 0u, handle = 0u, buffer = 0u;
+        static constexpr uint32_t kReply = 0x39000u;
+        static constexpr uint32_t kCommand = 0x39100u;
+
+        explicit RawRpcWire(TestEnv &test) : env(test)
+        {
+            env.runtime.eeScheduler().bindMainContextForSyscall(env.ctx, env.rdram.data());
+            const std::array<uint32_t, 8> data{kReply, 0, 0, 1, 1, 0, 0, 1};
+            writeGuestStruct(env.rdram.data(), 0x39200u, data);
+            setRegU32(env.ctx, 4, 0x80000001u);
+            setRegU32(env.ctx, 5, 0x39200u);
+            ps2_stubs::sceSifSetReg(env.rdram.data(), &env.ctx, &env.runtime);
+        }
+
+        bool dma(uint32_t source, uint32_t dest, uint32_t size, uint32_t attr = 0u)
+        {
+            const std::array<uint32_t, 4> transfer{source, dest, size, attr};
+            writeGuestStruct(env.rdram.data(), 0x39300u, transfer);
+            setRegU32(env.ctx, 4, 0x39300u);
+            setRegU32(env.ctx, 5, 1);
+            ps2_stubs::sceSifSetDma(env.rdram.data(), &env.ctx, &env.runtime);
+            return getRegU32Result(env.ctx, 2) != 0u;
+        }
+
+        uint32_t submit(uint32_t kind, uint32_t function, uint32_t size)
+        {
+            const std::array<uint32_t, 16> packet{64, 0, kind, 0, 0, 1, 2, kAbortRpcClient,
+                                                function, size, kAbortRpcReceive, 4, 0, handle};
+            auto *ram = env.rdram.data();
+            writeGuestStruct(ram, kCommand, packet);
+            std::memset(ram + kReply, 0, 112);
+            if (!command || !dma(kCommand, command, sizeof(packet), 0x40u))
+                return UINT32_MAX;
+            ps2_stubs::pumpRawSifCommands(ram, &env.runtime);
+            return readGuestStruct<uint32_t>(ram, kReply + 8u);
+        }
+
+        bool bind(uint32_t sid)
+        {
+            command = env.runtime.allocateIopMemory(64u, 64u);
+            if (submit(0x80000009u, sid, 0u) != 0x80000008u)
+                return false;
+            handle = readGuestStruct<uint32_t>(env.rdram.data(), kReply + 36u);
+            buffer = readGuestStruct<uint32_t>(env.rdram.data(), kReply + 40u);
+            return handle != 0 && buffer != 0;
+        }
+    };
+
     struct AbortRpcRun
     {
         uint32_t function = 0u, mode = 0u;
@@ -259,7 +315,7 @@ namespace
         runtime->requestStop();
     }
 
-    ps2x::iop::ModuleLoadResult loadAbortRpcIrx(TestEnv &env, bool abortHandler)
+    ps2x::iop::ModuleLoadResult loadAbortRpcIrx(TestEnv &env, bool abortHandler, uint32_t sid = kAbortRpcSid)
     {
         // Same flat ELF/import-registration pattern as the IOP smoke fixture. No files or cards.
         const std::array<uint32_t, 13> elf{
@@ -269,7 +325,7 @@ namespace
         const uint32_t entry[] = {
             0x27BDFFE0u, 0xAFBF001Cu, // stack frame, saved ra
             0x3C040001u, 0x34840200u, // server data
-            0x3C050000u | (kAbortRpcSid >> 16u), 0x34A50000u | (kAbortRpcSid & 0xFFFFu),
+            0x3C050000u | (sid >> 16u), 0x34A50000u | (sid & 0xFFFFu),
             0x3C060001u, 0x34C60300u, 0x3C070001u, 0x34E70400u,
             0xAFA00010u, 0xAFA00014u, 0xAFA00018u,
             0x0C004045u, 0u, // jal 0x10114 (sceSifRegisterRpc)
@@ -296,6 +352,8 @@ namespace
         std::memcpy(image.data() + 0x200u, sifcmd, sizeof(sifcmd));
         std::memcpy(image.data() + 0x280u, thbase, sizeof(thbase));
         std::memcpy(image.data() + 0x400u, handler, sizeof(handler));
+        if (!env.runtime.memory().initialize())
+            return {};
         std::memcpy(env.runtime.memory().getRDRAM() + 0x70000u, image.data(), image.size());
         return env.runtime.loadIopModuleBuffer(0x70000u);
     }
@@ -377,7 +435,7 @@ namespace
         t.IsTrue(g_abortRpcRun.semaphore > 0, "completion semaphore must be valid, not an invalid-ID false negative");
         const unsigned signals = variant == 1u ? ((mode & K_SIF_RPC_MODE_NOWAIT) != 0u ? 2u : 1u) : 0u;
         for (unsigned i = 0; i < g_abortRpcRun.polls.size(); ++i)
-            t.Equals(g_abortRpcRun.polls[i], i < signals ? KE_OK : KE_SEMA_ZERO,
+            t.Equals(g_abortRpcRun.polls[i], i < signals ? g_abortRpcRun.semaphore : KE_SEMA_ZERO,
                      "abort/no-signal near match must not signal completion; native success keeps existing signaling");
         if (variant < 2u)
         {
@@ -392,6 +450,185 @@ void register_ps2_sif_rpc_tests()
 {
     MiniTest::Case("PS2SifRpc", [](TestCase &tc)
     {
+        if (!ps2x::iop::legacyCardEnabled())
+        tc.Run("both card SIDs use the registered guest over raw SIF", [](TestCase &t)
+        {
+            for (auto sid : {IOP_SID_MCSERV, 0x80000480u})
+            {
+                TestEnv env;
+                t.IsTrue(loadAbortRpcIrx(env, false, sid).moduleId > 0, "native module");
+                RawRpcWire wire(env);
+                t.IsTrue(wire.bind(sid), "raw card bind");
+                t.Equals(wire.submit(0x8000000Au, 0u, 0u), 0x80000008u, "CALL reply");
+                t.Equals(readGuestStruct<uint32_t>(env.rdram.data(), kAbortRpcReceive), kNativeReply,
+                         "guest card reply");
+                uint32_t executions = 0;
+                t.IsTrue(env.runtime.readIopMemory(0x10480u, &executions, sizeof(executions)) && executions == 1,
+                         "guest card handler must run once");
+            }
+        });
+
+        tc.Run("raw RPC preserves transferred arguments after EE source reuse without touching the guest heap", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(env.runtime.loadIopModule("rom0:LIBSD").moduleId > 0, "load service");
+            RawRpcWire wire(env);
+            t.IsTrue(wire.bind(IOP_SID_LIBSD), "raw bind");
+            const std::array<uint32_t, 5> arg{3, 0, 0x1000, 0x120000, 0};
+            auto *ram = env.rdram.data();
+            writeGuestStruct(ram, kAbortRpcSend, arg);
+            t.IsTrue(wire.dma(kAbortRpcSend, wire.buffer, sizeof(arg)), "send descriptor");
+            std::memset(ram + kAbortRpcSend, 0, sizeof(arg));
+            const auto base = env.runtime.guestHeapBase();
+            std::array<uint8_t, 128> canary;
+            canary.fill(0xA5);
+            writeGuestStruct(ram, base, canary);
+            t.Equals(wire.submit(0x8000000Au, 0x8010, sizeof(arg)), 0x80000008u, "CALL reply");
+            t.IsTrue(std::memcmp(ram + ps2_stubs::kRawRpcScratch, arg.data(), sizeof(arg)) == 0,
+                     "service must see transferred descriptor");
+            t.IsTrue(std::memcmp(ram + base, canary.data(), canary.size()) == 0, "guest allocator bytes changed");
+        });
+
+        tc.Run("FILEIO opens and reads a ROM file over the wire", [](TestCase &t)
+        {
+            PS2RomProfile profile;
+            profile.id = "fileio-wire";
+            profile.matcher.elfName = "fileio_wire_test.elf";
+            std::vector<uint8_t> contents(300);
+            for (size_t i = 0; i < contents.size(); ++i)
+                contents[i] = static_cast<uint8_t>(i * 7u + 1u);
+            profile.files["WIRE"] = contents;
+            PS2RomDevice::registerProfile(std::move(profile));
+
+            TestEnv env;
+            std::string error;
+            t.IsTrue(env.runtime.romDevice().configure({"fileio_wire_test.elf", 0u, 0u}, &error), "ROM profile");
+            RawRpcWire wire(env);
+            auto *ram = env.rdram.data();
+            constexpr uint32_t kBuffers[] = {0x3A000u, 0x3A440u}, kResult = 0x3B000u, kData = 0x3C000u;
+            uint32_t turn = 0u;
+            const auto send = [&](uint32_t function, const void *data, uint32_t size)
+            {
+                std::memcpy(ram + kAbortRpcSend, data, size);
+                writeGuestU32(ram, kAbortRpcReceive, 0xCCCCCCCCu);
+                return wire.dma(kAbortRpcSend, wire.buffer, size) &&
+                       wire.submit(0x8000000Au, function, size) == 0x80000008u;
+            };
+            // Returns the result word after checking the command that announces it.
+            const auto result = [&](uint32_t function, uint32_t semaphore)
+            {
+                t.Equals(readGuestStruct<uint32_t>(ram, kAbortRpcReceive), 1u, "request accepted");
+                std::memset(ram + RawRpcWire::kReply, 0, 112);
+                ps2_stubs::pumpRawSifCommands(ram, &env.runtime);
+                const auto command = readGuestStruct<std::array<uint32_t, 4>>(ram, RawRpcWire::kReply);
+                t.Equals(command[2], 0x80000011u, "result command");
+                t.Equals(command[3], turn, "buffer in use");
+                const auto words = readGuestStruct<std::array<uint32_t, 5>>(ram, kBuffers[turn]);
+                turn ^= 1u;
+                t.Equals(words[0], semaphore, "semaphore");
+                t.Equals(words[1], function, "function");
+                t.Equals(words[2], kResult, "result address");
+                t.Equals(words[3], 4u, "result size");
+                return static_cast<int32_t>(words[4]);
+            };
+            t.IsTrue(wire.bind(0x80000001u), "FILEIO binds");
+            t.IsTrue(send(0xFFu, kBuffers, sizeof(kBuffers)), "initialize");
+            t.Equals(readGuestStruct<uint32_t>(ram, kAbortRpcReceive), 0x30303033u, "retail version 3000");
+
+            struct Open
+            {
+                uint32_t semaphore, result, size, flags, mode;
+                char name[0x400];
+                uint32_t index;
+            };
+            const auto open = [&](const char *name, uint32_t flags)
+            {
+                Open request{5u, kResult, 4u, flags, 0u, {}, 0u};
+                std::strncpy(request.name, name, sizeof(request.name) - 1u);
+                t.IsTrue(send(0u, &request, sizeof(request)), "open call");
+                return result(0u, 5u);
+            };
+            t.Equals(open("rom0:NOTHERE", 1u), -2, "missing file");
+            t.Equals(open("rom0:WIRE", 2u), -13, "ROM is read only");
+            t.Equals(open("mc0:WIRE", 1u), -19, "no such device here");
+            const int32_t fd = open("rom0:WIRE", 1u);
+            t.IsTrue(fd > 0, "open");
+
+            const auto read = [&](uint32_t destination, uint32_t size)
+            {
+                const std::array<uint32_t, 8> request{6u, kResult, 4u, static_cast<uint32_t>(fd), destination, size, 0u, 0u};
+                t.IsTrue(send(2u, request.data(), sizeof(request)), "read call");
+                const uint32_t used = kBuffers[turn];
+                const int32_t count = result(2u, 6u);
+                // What the retail handler does with the unaligned ends.
+                const auto ends = readGuestStruct<std::array<uint32_t, 4>>(ram, used + 20u);
+                std::memcpy(ram + ends[2], ram + used + 36u, ends[0]);
+                std::memcpy(ram + ends[3], ram + used + 100u, ends[1]);
+                return count;
+            };
+            std::memset(ram + kData, 0xEE, 0x200);
+            t.Equals(read(kData, 14u), 14, "short read");
+            t.IsTrue(std::memcmp(ram + kData, contents.data(), 14) == 0 && ram[kData + 14] == 0xEE, "short read bytes");
+            const std::array<uint32_t, 7> seek{7u, kResult, 4u, static_cast<uint32_t>(fd), 3u, 0u, 0u};
+            t.IsTrue(send(4u, seek.data(), sizeof(seek)), "seek call");
+            t.Equals(result(4u, 7u), 3, "seek");
+            std::memset(ram + kData, 0xEE, 0x200);
+            t.Equals(read(kData + 5u, 230u), 230, "unaligned read");
+            t.IsTrue(std::memcmp(ram + kData + 5, contents.data() + 3, 230) == 0 && ram[kData + 4] == 0xEE &&
+                         ram[kData + 235] == 0xEE, "unaligned read bytes");
+            t.Equals(read(kData, 200u), 67, "read at the end of the file");
+            t.IsTrue(std::memcmp(ram + kData, contents.data() + 233, 67) == 0, "last bytes");
+            t.Equals(read(kData, 200u), 0, "end of file");
+
+            const std::array<uint32_t, 5> close{8u, kResult, 4u, static_cast<uint32_t>(fd), 0u};
+            t.IsTrue(send(1u, close.data(), sizeof(close)), "close call");
+            t.Equals(result(1u, 8u), 0, "close");
+            t.IsTrue(send(1u, close.data(), sizeof(close)), "second close call");
+            t.Equals(result(1u, 8u), -9, "a closed descriptor is refused");
+            t.IsTrue(send(6u, close.data(), sizeof(close)), "call without an implementation");
+            t.Equals(readGuestStruct<uint32_t>(ram, kAbortRpcReceive), 0u, "it is refused, not faked");
+        });
+
+        tc.Run("IOP reset invalidates raw server buffers before rebind", [](TestCase &t)
+        {
+            TestEnv env;
+            RawRpcWire wire(env);
+            t.IsTrue(wire.bind(0x80000003u), "bind before reset");
+            const uint32_t oldBuffer = wire.buffer;
+            PS2IopTransport::reset(&env.runtime);
+            const uint32_t reserved = env.runtime.allocateIopMemory(1024u, 64u);
+            const uint32_t canary = 0xDADACAFEu;
+            t.IsTrue(oldBuffer >= reserved && oldBuffer + 4u <= reserved + 1024u &&
+                     env.runtime.writeIopMemory(oldBuffer, &canary, sizeof(canary)), "new allocation must cover old buffer");
+            t.IsTrue(wire.bind(0x80000003u), "bind after reset without reinitializing SIF");
+            writeGuestU32(env.rdram.data(), kAbortRpcSend, 128u);
+            t.IsTrue(wire.dma(kAbortRpcSend, wire.buffer, 4u), "transfer to rebound server");
+            uint32_t actual = 0;
+            t.IsTrue(env.runtime.readIopMemory(oldBuffer, &actual, sizeof(actual)) && actual == canary,
+                     "server DMA overwrote the new owner of the old buffer");
+        });
+
+        tc.Run("raw RPC_END requires normal native handler return", [](TestCase &t)
+        {
+            for (bool abort : {true, false})
+            {
+                TestEnv env;
+                t.IsTrue(loadAbortRpcIrx(env, abort).moduleId > 0, "native module");
+                RawRpcWire wire(env);
+                t.IsTrue(wire.bind(kAbortRpcSid), "raw physical bind");
+                auto *ram = env.rdram.data();
+                writeGuestU32(ram, kAbortRpcReceive, 0xCCCCCCCCu);
+                t.Equals(wire.submit(0x8000000Au, 0u, 0u), abort ? 0u : 0x80000008u, "wrong RPC_END");
+                t.Equals(readGuestStruct<uint32_t>(ram, kAbortRpcReceive), abort ? 0xCCCCCCCCu : kNativeReply,
+                         "wrong physical receive bytes");
+                uint32_t executions = 0;
+                t.IsTrue(env.runtime.readIopMemory(0x10480u, &executions, sizeof(executions)) && executions == 1,
+                         "physical handler must run once");
+                t.IsFalse(env.runtime.eeScheduler().hasInvocation(GuestInvocationKind::SifCommand, 0x80000008u),
+                          "no EE end callback may be queued");
+            }
+        });
+
         tc.Run("native RPC abort returns an error without publishing completion", [](TestCase &t)
         {
             for (const uint32_t mode : {0u, K_SIF_RPC_MODE_NOWAIT})
@@ -575,6 +812,8 @@ void register_ps2_sif_rpc_tests()
             t.Equals(getRegS32(env.ctx, 2), 0, "SifCheckStatRpc should report not busy after synchronous completion");
         });
 
+#ifdef REAPE3_DEV_LEGACY_MC
+        if (ps2x::iop::legacyCardEnabled())
         tc.Run("MCSERV RPC init and get info report a formatted PS2 card", [](TestCase &t)
         {
             TestEnv env;
@@ -635,6 +874,7 @@ void register_ps2_sif_rpc_tests()
                      "get info should report formatted card");
         });
 
+#endif
         tc.Run("DBCMAN version RPC returns the 3.10 compatibility response", [](TestCase &t)
         {
             TestEnv env;

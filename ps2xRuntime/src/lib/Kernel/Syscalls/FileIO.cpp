@@ -375,6 +375,9 @@ namespace ps2_syscalls
         encodePs2Time(status.created, guest.ctime);
         encodePs2Time(status.accessed, guest.atime);
         encodePs2Time(status.modified, guest.mtime);
+        ps2x::GuestClock::sample("ctime", guest.ctime);
+        ps2x::GuestClock::sample("atime", guest.atime);
+        ps2x::GuestClock::sample("mtime", guest.mtime);
         std::memcpy(ps2StatBuf, &guest, sizeof(guest));
         ps2TraceGuestRangeWrite(rdram, statBufAddr, sizeof(guest), "fioGetstat", ctx);
         setReturnS32(ctx, 0);

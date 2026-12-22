@@ -7,10 +7,21 @@
 #include <mutex>
 #include <vector>
 
+// Host presentation lock, PS2X_VIDEO_OUTPUT=auto|480p|480i. It changes only how a presented field is turned into
+// the host picture; guest registers (SMODE2, DISPLAY, ...) and timing are never touched.
+//   Auto: bob the current field when SMODE2 selects interlaced FIELD mode, otherwise the whole display rectangle.
+//   Progressive (480p): the whole display rectangle every vsync, both fields woven, no bob.
+//   Interlaced (480i): only the current field's lines whenever the rectangle holds both fields (more than 256
+//   lines); a half-height FRAME-mode picture is already one field and is shown as it is.
+enum class GSVideoOutput : uint8_t { Auto, Progressive, Interlaced };
+GSVideoOutput gsParseVideoOutput(const char *value) noexcept;
+GSVideoOutput gsVideoOutput() noexcept;              // the first call reads PS2X_VIDEO_OUTPUT
+void gsSetVideoOutput(GSVideoOutput mode) noexcept;  // host settings and tests
 class GSCpuBackend final : public GSRasterBackend
 {
 public:
-    GSCpuBackend();
+    enum class Presentation { Default, Direct };
+    explicit GSCpuBackend(Presentation presentation = Presentation::Default);
 
     void Initialize(uint8_t *vram, uint32_t vramSize) override;
     void Reset() override;
@@ -56,7 +67,6 @@ private:
                              uint32_t height,
                              std::vector<uint8_t> &outPixels,
                              bool preserveAlpha,
-                             bool useLocalMemoryLayout,
                              bool frameBaseIsPages,
                              uint32_t sourceOriginX,
                              uint32_t sourceOriginY) const;
@@ -68,6 +78,7 @@ private:
     mutable std::mutex m_mutex;
     uint8_t *m_vram = nullptr;
     uint32_t m_vramSize = 0;
+    bool m_directPresent = false;
     std::array<ReadVramFunc, kPsmHandlerCount> m_readVramFuncs{};
     std::array<WriteVramFunc, kPsmHandlerCount> m_writeVramFuncs{};
     std::array<uint16_t, 512> m_clut{};

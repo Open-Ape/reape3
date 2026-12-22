@@ -1,6 +1,7 @@
 #include "ps2recomp/Emitters/control_flow_emitter.h"
 
 #include "ps2recomp/control_flow_utils.h"
+#include "ps2recomp/ee_cycle_costs.h"
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/r5900_decoder.h"
 #include "ps2_runtime_calls.h"
@@ -177,9 +178,12 @@ namespace ps2recomp
         m_ss << fmt::format("{}ctx->pc = 0x{:X}u;\n", indent, target);
         if (target <= sourcePc && !isCallLikeEdge())
         {
-            m_ss << fmt::format("{}if (runtime->eeCheckpointDue()) {{\n", indent);
+            // Pay the EE cycles of the blocks executed since the last payment (eeCost8 counts eighths of a cycle,
+            // see ee_cycle_costs.h) and keep the fraction, instead of a flat amount per back-edge.
+            m_ss << fmt::format("{}if (runtime->eeCheckpointDue(eeCost8 >> 3)) {{\n", indent);
             m_ss << fmt::format("{}    return;\n", indent);
             m_ss << fmt::format("{}}}\n", indent);
+            m_ss << fmt::format("{}eeCost8 &= 7u;\n", indent);
         }
         m_ss << fmt::format("{}goto label_{:x};\n", indent, target);
     }

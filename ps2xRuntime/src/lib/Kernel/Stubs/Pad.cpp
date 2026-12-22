@@ -299,7 +299,8 @@ namespace ps2_stubs
             if (!useOverride)
             {
                 uint8_t backendData[32]{};
-                if (runtime && runtime->padBackend().readState(port, slot, backendData, sizeof(backendData)))
+                if (runtime && runtime->padBackend().readState(port, slot, backendData, sizeof(backendData),
+                                                              runtime->memory().gs().vsyncTick.load()))
                 {
                     state.buttons = static_cast<uint16_t>(backendData[2] | (backendData[3] << 8));
                     state.rx = backendData[4];

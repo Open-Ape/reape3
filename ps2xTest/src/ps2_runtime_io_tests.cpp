@@ -1,4 +1,7 @@
+#include "ps2x/iop/legacy_card.h"
+#include "../../ps2xRuntime/src/lib/Kernel/Stubs/MemoryCard.h"
 #include "MiniTest.h"
+#include "runtime/ps2_slow_log.h"
 #include "ps2_runtime.h"
 #include "ps2_syscalls.h"
 #include "ps2_stubs.h"
@@ -15,6 +18,7 @@
 #include <vector>
 #include <cstring>
 #include <chrono>
+#include <ctime>
 #include <memory>
 
 using namespace ps2_syscalls;
@@ -110,6 +114,7 @@ namespace
         std::memset(&ctx, 0, sizeof(ctx));
     }
 
+#ifdef REAPE3_DEV_LEGACY_MC
     int32_t syncMc(std::vector<uint8_t> &rdram, int32_t *cmdOut = nullptr)
     {
         R5900Context syncCtx{};
@@ -125,6 +130,7 @@ namespace
         return readGuestS32(rdram.data(), GUEST_MC_SYNC_RESULT_ADDR);
     }
 
+#endif
     struct TempPaths
     {
         std::filesystem::path base;
@@ -280,6 +286,9 @@ void register_ps2_runtime_io_tests()
             fioClose(owner.rdram.data(), &owner.ctx, &owner.runtime);
         });
 
+#ifdef REAPE3_DEV_LEGACY_MC
+        if (ps2x::iop::legacyCardEnabled())
+        {
         tc.Run("mc0 directory creation", [](TestCase &t)
         {
             TestContext test;
@@ -665,6 +674,8 @@ void register_ps2_runtime_io_tests()
                      "sceMcSync after sceMcEnd should report that no command is active");
         });
 
+        }
+#endif
         tc.Run("sceIoctl cmd1 updates wait flag state", [](TestCase &t)
         {
             TestContext test;
@@ -711,6 +722,47 @@ void register_ps2_runtime_io_tests()
                      "sceCdSearchFile should report the host file size");
             t.IsTrue(readGuestU32(test.rdram.data(), fileAddr + 0) >= 0x00100000u,
                      "sceCdSearchFile should assign a pseudo LSN for the resolved host file");
+        });
+
+        tc.Run("sceCdReadClock reports Japan Standard Time", [](TestCase &t)
+        {
+            TestContext test;
+            constexpr uint32_t kClockAddr = GUEST_BUFFER_AREA_START;
+            setRegU32(test.ctx, 4, kClockAddr);
+            const std::time_t before = std::time(nullptr);
+            ps2_stubs::sceCdReadClock(test.rdram.data(), &test.ctx, &test.runtime);
+            const std::time_t after = std::time(nullptr);
+            t.Equals(getRegS32(&test.ctx, 2), 1, "the clock should be readable");
+            const auto matches = [&](std::time_t host)
+            {
+                // Days since 1970 and the time of day give the expected fields without any host time zone.
+                const std::time_t japan = host + 9 * 60 * 60;
+                const std::chrono::year_month_day date{std::chrono::sys_days{std::chrono::days{japan / 86400}}};
+                const auto bcd = [](unsigned n) { return static_cast<uint8_t>(n / 10u * 16u + n % 10u); };
+                const unsigned second = static_cast<unsigned>(japan % 86400);
+                const uint8_t expected[8] = {0, bcd(second % 60u), bcd(second / 60u % 60u), bcd(second / 3600u), 0,
+                                             bcd(static_cast<unsigned>(date.day())), bcd(static_cast<unsigned>(date.month())),
+                                             bcd(static_cast<unsigned>(static_cast<int>(date.year()) % 100))};
+                return std::memcmp(test.rdram.data() + kClockAddr, expected, sizeof(expected)) == 0;
+            };
+            t.IsTrue(matches(before) || matches(after), "the console clock does not follow the host time zone");
+        });
+
+        tc.Run("The slowdown log names the thread that holds the others up", [](TestCase &t)
+        {
+            const auto cause = [](auto... fields) { return std::string(ps2x::slowlog::classify({fields...})); };
+            // wall, fields | EE: pace, idle, VIF1, GS | VIF1 wait for GS, VIF1 busy, GS busy | EE, VIF1, GS processor time
+            t.Equals(cause(1000., 60., 300., 0., 100., 0., 0., 500., 300., 590., 490., 290.), std::string(), "full speed");
+            t.Equals(cause(1000., 40., 0., 0., 100., 0., 0., 500., 300., 890., 490., 290.),
+                     std::string("game code (EE)"), "EE");
+            t.Equals(cause(1000., 40., 0., 0., 600., 0., 50., 950., 300., 390., 890., 290.),
+                     std::string("3D geometry (VU1)"), "VU1");
+            t.Equals(cause(1000., 40., 0., 0., 600., 0., 700., 950., 950., 390., 240., 940.),
+                     std::string("graphics commands (GS)"), "GS through VIF1");
+            t.Equals(cause(1000., 40., 0., 0., 0., 700., 0., 300., 950., 290., 290., 200.),
+                     std::string("the graphics card"), "GS without processor time");
+            t.Equals(cause(1000., 40., 0., 0., 100., 0., 0., 500., 300., 400., 490., 290.),
+                     std::string("other programs are using the CPU"), "EE without processor time");
         });
 
         tc.Run("sceCdRead reads from explicit cdImage path", [](TestCase &t)

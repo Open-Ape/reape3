@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../devices/mechacon.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -37,11 +39,13 @@ namespace ps2x::iop::detail
         {
             int irq = 0;
             uint64_t delayCycles = 0;
+            uint64_t generation = 0;
         };
 
         IopMemory();
 
         void reset();
+        void completeSio2(uint64_t generation);
         void attachSio2(IopSio2 *sio2) noexcept { m_sio2 = sio2; }
         void attachSpu2(IopSpu2 *spu2) noexcept { m_spu2 = spu2; }
 
@@ -51,6 +55,7 @@ namespace ps2x::iop::detail
         void write8(uint32_t address, uint8_t value);
         void write16(uint32_t address, uint16_t value);
         void write32(uint32_t address, uint32_t value);
+        void writeMasked(uint32_t aligned, uint32_t value, uint32_t mask);
 
         [[nodiscard]] bool readRam(uint32_t address, void *destination, size_t size) const;
         [[nodiscard]] bool writeRam(uint32_t address, const void *source, size_t size);
@@ -104,6 +109,7 @@ namespace ps2x::iop::detail
         uint32_t m_interruptMask = 0;
         uint32_t m_interruptControl = 1;
         std::optional<DmaStart> m_dmaStart;
+        mutable MechaCon m_mecha;
         IopSio2 *m_sio2 = nullptr;
         IopSpu2 *m_spu2 = nullptr;
     };

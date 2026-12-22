@@ -69,7 +69,9 @@ namespace ps2recomp
 
     MemoryAccessHint InstructionTranslator::effectiveMemoryHintFor(const Instruction &inst, const MemoryAccessHint &memoryHint) const
     {
-        // TODO disable for now since it causing issues with some games.
+        // A resolved address bypasses the dynamic ADD32 expression below.
+        if (memoryHint.hasAddress && (inst.opcode == OPCODE_LQ || inst.opcode == OPCODE_SQ))
+            return {true, memoryHint.address & ~15u};
         return memoryHint;
     }
 
@@ -196,9 +198,15 @@ namespace ps2recomp
         case OPCODE_SW:
             return genWrite(32, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), fmt::format("GPR_U32(ctx, {})", inst.rt)) + ";";
         case OPCODE_LQ:
-            return fmt::format("SET_GPR_VEC(ctx, {}, {});", inst.rt, genRead(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
         case OPCODE_SQ:
-            return genWrite(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), fmt::format("GPR_VEC(ctx, {})", inst.rt)) + ";";
+        {
+            // EE LQ/SQ discard the low nibble after adding the signed displacement.
+            // Do this before RAM/device dispatch, not in the shared 128-bit helpers.
+            const auto addr = fmt::format("(ADD32(GPR_U32(ctx, {}), {}) & ~15u)", inst.rs, inst.simmediate);
+            if (inst.opcode == OPCODE_LQ)
+                return fmt::format("SET_GPR_VEC(ctx, {}, {});", inst.rt, genRead(128, addr));
+            return genWrite(128, addr, fmt::format("GPR_VEC(ctx, {})", inst.rt)) + ";";
+        }
         case OPCODE_LD:
             return fmt::format("SET_GPR_U64(ctx, {}, {});", inst.rt, genRead(64, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
         case OPCODE_SD:

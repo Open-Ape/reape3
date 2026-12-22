@@ -1,14 +1,24 @@
+#include "runtime/ps2_health.h"
 #include "Common.h"
 #include "CD.h"
 #include "MPEG.h"
 #include "runtime/ee_scheduler.h"
+#include "ps2x/iop/guest_clock.h"
 
 namespace ps2_stubs
 {
+    static bool checkedReadCdSectors(uint32_t lbn, uint32_t sectors, uint8_t *dst, size_t bytes)
+    {
+        const bool ok = readCdSectors(lbn, sectors, dst, bytes);
+        if (!ok)
+            ps2x::health::hit("cd.read", lbn);
+        return ok;
+    }
+
     bool readSharedCdSectors(uint32_t lbn,uint32_t sectors,void *destination,size_t bytes)
     {
         if (!destination || static_cast<uint64_t>(sectors)*2048u!=bytes || bytes>2u*1024u*1024u) return false;
-        return readCdSectors(lbn,sectors,static_cast<uint8_t*>(destination),bytes);
+        return checkedReadCdSectors(lbn,sectors,static_cast<uint8_t*>(destination),bytes);
     }
 
     namespace
@@ -246,7 +256,7 @@ namespace ps2_stubs
                 return true;
             }
 
-            return readCdSectors(args.lbn, args.sectors, rdram + offset, bytes);
+            return checkedReadCdSectors(args.lbn, args.sectors, rdram + offset, bytes);
         };
 
         CdReadArgs selected{a0, a1, a2, "a0/a1/a2"};
@@ -501,7 +511,7 @@ namespace ps2_stubs
                 bytes = maxBytes;
             }
 
-            if (!readCdSectors(lbn, sectors, rdram + offset, bytes))
+            if (!checkedReadCdSectors(lbn, sectors, rdram + offset, bytes))
             {
                 ok = false;
                 break;
@@ -523,23 +533,25 @@ namespace ps2_stubs
             return;
         }
 
-        std::time_t now = std::time(nullptr);
-        std::tm localTm{};
+        // The console clock runs on Japan Standard Time. Programs convert it with the system time zone.
+        const std::time_t now = std::time(nullptr) + 9 * 60 * 60;
+        std::tm clock{};
 #ifdef _WIN32
-        localtime_s(&localTm, &now);
+        gmtime_s(&clock, &now);
 #else
-        localtime_r(&now, &localTm);
+        gmtime_r(&now, &clock);
 #endif
 
         // sceCdCLOCK format (BCD fields).
         clockData[0] = 0;
-        clockData[1] = toBcd(static_cast<uint32_t>(localTm.tm_sec));
-        clockData[2] = toBcd(static_cast<uint32_t>(localTm.tm_min));
-        clockData[3] = toBcd(static_cast<uint32_t>(localTm.tm_hour));
+        clockData[1] = toBcd(static_cast<uint32_t>(clock.tm_sec));
+        clockData[2] = toBcd(static_cast<uint32_t>(clock.tm_min));
+        clockData[3] = toBcd(static_cast<uint32_t>(clock.tm_hour));
         clockData[4] = 0;
-        clockData[5] = toBcd(static_cast<uint32_t>(localTm.tm_mday));
-        clockData[6] = toBcd(static_cast<uint32_t>(localTm.tm_mon + 1));
-        clockData[7] = toBcd(static_cast<uint32_t>((localTm.tm_year + 1900) % 100));
+        clockData[5] = toBcd(static_cast<uint32_t>(clock.tm_mday));
+        clockData[6] = toBcd(static_cast<uint32_t>(clock.tm_mon + 1));
+        clockData[7] = toBcd(static_cast<uint32_t>((clock.tm_year + 1900) % 100));
+        ps2x::GuestClock::sample("ee", clockData, 8);
         setReturnS32(ctx, 1);
     }
 
@@ -551,16 +563,21 @@ namespace ps2_stubs
         if (!runtime || bytes==0u || bytes>2u*1024u*1024u ||
             !runtime->isIopMemoryRange(destination,static_cast<uint32_t>(bytes)))
         {
+            ps2x::health::hit("cd.destination", destination);
             g_lastCdError=0x30;
             setReturnS32(ctx,0);
             return;
         }
         std::vector<uint8_t> data(static_cast<size_t>(bytes));
-        const bool read=readCdSectors(lbn,sectors,data.data(),data.size());
+        const bool read=checkedReadCdSectors(lbn,sectors,data.data(),data.size());
         const bool copied=read && runtime->writeIopMemory(destination,data.data(),data.size());
         if (!copied)
         {
-            if (read) g_lastCdError=0x30;
+            if (read)
+            {
+                ps2x::health::hit("cd.destination", destination);
+                g_lastCdError=0x30;
+            }
             setReturnS32(ctx,0);
             return;
         }
@@ -613,6 +630,7 @@ namespace ps2_stubs
             }
             ++emptyPathCount;
             g_lastCdError = -1;
+            ps2x::health::hit("cd.search", callerRa);
             setReturnS32(ctx, 0);
             return;
         }
@@ -628,6 +646,7 @@ namespace ps2_stubs
             }
             ++emptyNormalizedCount;
             g_lastCdError = -1;
+            ps2x::health::hit("cd.search", callerRa);
             setReturnS32(ctx, 0);
             return;
         }
@@ -657,6 +676,7 @@ namespace ps2_stubs
                           << " (root: " << getCdRootPath().string()
                           << ", repeat=" << samePathFailCount << ")" << std::endl;
             }
+            ps2x::health::hit("cd.search", callerRa);
             setReturnS32(ctx, 0);
             return;
         }
@@ -664,6 +684,7 @@ namespace ps2_stubs
         if (!writeCdSearchResult(rdram, fileAddr, path, resolvedEntry))
         {
             g_lastCdError = -1;
+            ps2x::health::hit("cd.search", callerRa);
             setReturnS32(ctx, 0);
             return;
         }
@@ -834,6 +855,7 @@ namespace ps2_stubs
 
                 if (sectors == 0u)
                 {
+                    ps2x::health::hit("cd.destination", destination);
                     g_lastCdError = -1;
                     finishCdStRead(rdram, ctx, state, g_lastCdError);
                     return;
@@ -841,7 +863,7 @@ namespace ps2_stubs
 
                 const uint32_t readLbn = g_cdStreamingLbn;
                 const size_t readBytes = static_cast<size_t>(sectors) * kCdSectorSize;
-                if (!readCdSectors(readLbn, sectors, rdram + offset, readBytes))
+                if (!checkedReadCdSectors(readLbn, sectors, rdram + offset, readBytes))
                 {
                     finishCdStRead(rdram, ctx, state, g_lastCdError);
                     return;

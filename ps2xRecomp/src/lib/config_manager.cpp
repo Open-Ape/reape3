@@ -8,9 +8,70 @@
 #include <algorithm>
 #include <limits>
 #include <thread>
+#include <filesystem>
 
 namespace ps2recomp
 {
+    namespace
+    {
+        uint32_t tomlToU32(const toml::value &value)
+        {
+            if (value.is_string())
+            {
+                return static_cast<uint32_t>(std::stoul(value.as_string(), nullptr, 0));
+            }
+            if (value.is_integer())
+            {
+                return static_cast<uint32_t>(value.as_integer());
+            }
+            throw std::runtime_error("expected an integer or a numeric string");
+        }
+
+        // Tables are merged key by key. Any other value in 'from' replaces the one in 'into'.
+        void mergeTomlTable(toml::value &into, const toml::value &from)
+        {
+            for (const auto &[key, value] : from.as_table())
+            {
+                if (key == "include")
+                {
+                    continue;
+                }
+                auto &target = into.as_table();
+                const auto existing = target.find(key);
+                if (existing != target.end() && existing->second.is_table() && value.is_table())
+                {
+                    mergeTomlTable(existing->second, value);
+                }
+                else
+                {
+                    target[key] = value;
+                }
+            }
+        }
+
+        // include = "other.toml" at the top level loads that file first (relative to the
+        // including file) and then applies the including file on top of it.
+        toml::value parseTomlWithIncludes(const std::filesystem::path &path, int depth = 0)
+        {
+            if (depth > 8)
+            {
+                throw std::runtime_error("config include nesting is too deep at " + path.string());
+            }
+            toml::value data = toml::parse(path.string());
+            if (!data.contains("include"))
+            {
+                return data;
+            }
+            std::filesystem::path basePath = toml::find<std::string>(data, "include");
+            if (basePath.is_relative())
+            {
+                basePath = path.parent_path() / basePath;
+            }
+            toml::value merged = parseTomlWithIncludes(basePath, depth + 1);
+            mergeTomlTable(merged, data);
+            return merged;
+        }
+    }
 
     ConfigManager::ConfigManager(const std::string &configPath)
         : m_configPath(configPath)
@@ -34,7 +95,7 @@ namespace ps2recomp
             {
                 m_reporter->info("config", "Parsing toml file: " + m_configPath);
             }
-            auto data = toml::parse(m_configPath);
+            auto data = parseTomlWithIncludes(m_configPath);
             const auto &general = toml::find(data, "general");
 
             config.inputPath = toml::find<std::string>(general, "input");
@@ -144,6 +205,27 @@ namespace ps2recomp
                             }
                         }
                     }
+                }
+            }
+
+            // [patches] code = [{ address = "0xFF000", words = ["0x...", ...] }]
+            if (data.contains("patches") && data.at("patches").is_table() &&
+                data.at("patches").contains("code") && data.at("patches").at("code").is_array())
+            {
+                for (const auto &segmentNode : data.at("patches").at("code").as_array())
+                {
+                    if (!segmentNode.is_table() || !segmentNode.contains("address") ||
+                        !segmentNode.contains("words") || !segmentNode.at("words").is_array())
+                    {
+                        throw std::runtime_error("patches.code entries need 'address' and 'words'");
+                    }
+                    CodeSegment segment;
+                    segment.address = tomlToU32(segmentNode.at("address"));
+                    for (const auto &word : segmentNode.at("words").as_array())
+                    {
+                        segment.words.push_back(tomlToU32(word));
+                    }
+                    config.codeSegments.push_back(std::move(segment));
                 }
             }
 
@@ -356,6 +438,29 @@ namespace ps2recomp
             instPatches.push_back(p);
         }
         patches["instructions"] = instPatches;
+        if (!config.codeSegments.empty())
+        {
+            const auto hex = [](uint32_t value)
+            {
+                std::ostringstream stream;
+                stream << "0x" << std::hex << value;
+                return stream.str();
+            };
+            toml::array codeSegments;
+            for (const auto &segment : config.codeSegments)
+            {
+                toml::array words;
+                for (uint32_t word : segment.words)
+                {
+                    words.push_back(hex(word));
+                }
+                toml::table node;
+                node["address"] = hex(segment.address);
+                node["words"] = words;
+                codeSegments.push_back(node);
+            }
+            patches["code"] = codeSegments;
+        }
         data["patches"] = patches;
 
         std::ofstream file(m_configPath);

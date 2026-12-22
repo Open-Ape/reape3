@@ -14,6 +14,7 @@ class GS;
 //   PS2X_VU1_CAPTURE_AFTER=<seconds>  start this long after the first VU1 run (default 0)
 //   PS2X_VU1_CAPTURE_COUNT=<n>        number of runs to record (default 3000)
 //   PS2X_VU1_CAPTURE_EVERY=<n>        record every n-th run (default 1)
+//   PS2X_VU1_CAPTURE_UNFINISHED=1    keep only runs that the compiled kernel did not finish
 // execute() starts from a reset scheduler, so a recorded run does not depend on anything else.
 //
 // Replay: vu1ReplayCapture() runs every recorded call again and compares all of the above.
@@ -33,6 +34,11 @@ struct Vu1ReplayResult
 
 // mode 0: the reference interpreter.
 // mode 1: the eager register path (see "Eager VF / ACC writes" in ps2_vu1_core.cpp), where a program allows it.
+// mode 2: eager registers with the block timing cache.
+// mode 3: local ahead-of-time kernels with reference fallback. Check [vu1-aot] for actual coverage.
 Vu1ReplayResult vu1ReplayCapture(const char *path, GS &gs, unsigned mode = 0);
+
+// Print the optional PS2X_VU1_AOT_REPORT counters before the runner calls _Exit.
+void vu1ReportAotCoverage();
 
 #endif

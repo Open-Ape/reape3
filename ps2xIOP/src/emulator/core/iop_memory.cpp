@@ -40,6 +40,7 @@ namespace ps2x::iop::detail
         m_interruptMask = 0;
         m_interruptControl = 1;
         m_dmaStart.reset();
+        m_mecha = {};
     }
 
     uint32_t IopMemory::physicalAddress(uint32_t address) noexcept
@@ -54,6 +55,8 @@ namespace ps2x::iop::detail
             return m_ram[phys];
         if (phys >= ScratchBase && phys < ScratchBase + ScratchSize)
             return m_scratch[phys - ScratchBase];
+        if (MechaCon::owns(phys))
+            return m_mecha.read(phys);
         if (m_spu2 && IopSpu2::owns(phys))
             return static_cast<uint8_t>(m_spu2->read16(phys & ~1u) >> ((phys & 1u) * 8u));
         const uint32_t value = readHardware32(phys & ~3u);
@@ -69,6 +72,8 @@ namespace ps2x::iop::detail
             std::memcpy(&value, m_ram.data() + phys, sizeof(value));
             return value;
         }
+        if (phys == 0x1F808264)
+            return read8(address);
         // SPU2 registers are 16 bits wide; reading NAX/ENDX advances the voices once, not per byte.
         if (m_spu2 && (phys & 1u) == 0u && IopSpu2::owns(phys))
             return m_spu2->read16(phys);
@@ -123,6 +128,10 @@ namespace ps2x::iop::detail
             m_spu2->write16(aligned16, static_cast<uint16_t>((current16 & ~(0xFFu << shift16)) | (static_cast<uint32_t>(value) << shift16)));
             return;
         }
+        if (MechaCon::owns(phys))
+            return m_mecha.write(phys, value);
+        if (phys == 0x1F808260 || phys == 0x1F808280)
+            return writeHardware32(phys, value);
         const uint32_t aligned = phys & ~3u;
         uint32_t current = readHardware32(aligned);
         const uint32_t shift = (phys & 3u) * 8u;
@@ -139,6 +148,8 @@ namespace ps2x::iop::detail
             markOwned(phys, sizeof(value));
             return;
         }
+        if (phys == 0x1F808260 || phys == 0x1F808280)
+            return writeHardware32(phys, value);
         // One 16-bit SPU2 register write (KON, KOFF, NAX, ...) must stay one write, not two byte writes.
         if (m_spu2 && (phys & 1u) == 0u && IopSpu2::owns(phys))
         {
@@ -147,6 +158,19 @@ namespace ps2x::iop::detail
         }
         write8(address, static_cast<uint8_t>(value));
         write8(address + 1u, static_cast<uint8_t>(value >> 8u));
+    }
+
+    void IopMemory::writeMasked(uint32_t aligned, uint32_t value, uint32_t mask)
+    {
+        if (mask == ~0u)
+            return write32(aligned, value);
+        // The compatibility device API lacks write strobes. Keep its existing
+        // register semantics. RAM can commit just the enabled byte lanes.
+        if (physicalAddress(aligned) >= RamSize)
+            return write32(aligned, (read32(aligned) & ~mask) | (value & mask));
+        for (uint32_t lane = 0; lane < 4; ++lane)
+            if (mask & (0xffu << (lane * 8)))
+                write8(aligned + lane, static_cast<uint8_t>(value >> (lane * 8)));
     }
 
     void IopMemory::write32(uint32_t address, uint32_t value)
@@ -236,13 +260,15 @@ namespace ps2x::iop::detail
     bool IopMemory::isHardwareAddress(uint32_t address) const
     {
         const uint32_t phys = physicalAddress(address);
-        return (phys >= HardwareBase && phys < HardwareEnd) ||
+        return MechaCon::owns(phys) || (phys >= HardwareBase && phys < HardwareEnd) ||
                (phys >= Spu2Base && phys < Spu2End) ||
                (phys >= SifBase && phys < SifEnd);
     }
 
     uint32_t IopMemory::readHardware32(uint32_t address) const
     {
+        if (m_sio2 && IopSio2::ownsChannel(address))
+            return m_sio2->readChannel(address);
         if (m_sio2 && IopSio2::owns(address))
             return m_sio2->read32(address);
         const auto value = m_hardware.find(address);
@@ -261,17 +287,35 @@ namespace ps2x::iop::detail
         }
     }
 
+    void IopMemory::completeSio2(uint64_t generation)
+    {
+        const auto flags = m_sio2 ? m_sio2->complete(generation) : 0;
+        if (!flags)
+            return;
+        m_interruptStatus |= 1u << IopSio2::kIrq;
+        auto &dicr2 = m_hardware[0x1F801574];
+        dicr2 |= flags & 0x30000000;
+        if ((m_hardware[0x1F8010F4] & (1u << 23)) && (dicr2 & (dicr2 >> 8) & 0x300000))
+            m_interruptStatus |= 1u << 3;
+    }
+
     void IopMemory::writeHardware32(uint32_t address, uint32_t value)
     {
+        if (m_sio2 && IopSio2::ownsChannel(address))
+            return m_sio2->writeChannel(address, value);
         if (m_sio2 && IopSio2::owns(address))
         {
             m_sio2->write32(address, value);
             if (const auto completion = m_sio2->takeCompletion())
-                m_dmaStart = DmaStart{IopSio2::kIrq, completion->delayCycles};
+                m_dmaStart = DmaStart{IopSio2::kIrq, completion->delayCycles, completion->generation};
             return;
         }
         switch (address)
         {
+        case 0x1F801574u:
+        case 0x1F8010F4u:
+            m_hardware[address] = (value & 0xFFFFFF) | (m_hardware[address] & 0x7F000000 & ~value);
+            return;
         case 0x1F801070u:
             m_interruptStatus &= value;
             return;

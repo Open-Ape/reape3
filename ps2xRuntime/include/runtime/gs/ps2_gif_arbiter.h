@@ -35,6 +35,14 @@ public:
     void drain();
     bool empty() const { return m_queue.empty(); }
 
+    // The VIF worker calls this only for consecutive submit-and-drain packets with
+    // no competing path in the arbiter. Each original callback boundary is retained.
+    void dispatchOrdered(const uint8_t *data, uint32_t sizeBytes) const
+    {
+        if (m_processFn)
+            m_processFn(data, sizeBytes);
+    }
+
 private:
     ProcessPacketFn m_processFn;
     std::vector<GifArbiterPacket> m_queue;

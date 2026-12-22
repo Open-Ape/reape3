@@ -5,17 +5,20 @@
 // What the guest can see stays exactly as in the synchronous model: when a channel 1 chain is kicked, the chain is
 // copied (as before), and the VIF1 parser runs once in a "registers only" pass that produces every guest-visible
 // register value (VIF1 registers, the PATH3 mask, the INTC latch) without touching VU memory, running VU1 programs
-// or sending anything to the GS. The DMA then completes at once, as before. The full pass (unpacks, MPG uploads,
+// or sending anything to the GS. Both passes stop after an unmasked interrupt command other than MARK.
+// When input remains, the EE holds it and D1 completion until STC. The full pass (unpacks, MPG uploads,
 // VU1 runs, GIF packets) is queued and runs at the first "fence": any EE access to state that pass produces or
 // depends on (VIF1 / GIF registers and FIFOs, channel 1 / 2 registers, VU1 memory, GS privileged registers), the
-// next channel 1 or 2 kick. The full pass starts from the parser state saved before the registers-only pass and is
-// checked against it: the VIF1 registers it ends with must equal those the guest was shown. Here the full pass
-// runs on the EE thread; a later step moves it to a worker.
+// next channel 1 or 2 kick, or the next vblank, whichever comes first. The full pass starts from the saved
+// parser state, optionally on a worker. The EE checks the final registers and retires effects before publishing
+// a new tick. The host consumes the surface latched at that boundary.
 
 #include "runtime/ps2_memory.h"
 
 #include <cstdint>
 #include <vector>
+
+class PS2Runtime;
 
 namespace ps2x::vif1defer
 {
@@ -32,29 +35,55 @@ namespace ps2x::vif1defer
     extern VIFRegisters g_guestRegs;
     extern bool g_guestPath3Masked;
     extern thread_local bool t_onWorker;
+    // Active only in the effects pass on the VIF1 worker. Flush before releasing
+    // masked PATH3, before a normal arbiter submission, and before publishing completion.
+    extern thread_local bool t_batchGif;
+    void appendGifPacket(GifArbiter &arbiter, const uint8_t *data, uint32_t size);
+    void flushGifPackets(GifArbiter &arbiter);
     inline VIFRegisters &guestVif1(PS2Memory &memory) { return g_inFlight ? g_guestRegs : memory.vif1_regs; }
     inline bool guestPath3Masked(const PS2Memory &memory) { return g_inFlight ? g_guestPath3Masked : memory.m_path3Masked; }
 
-    // Set by the runtime: the EE context current at a kick, its VU0 FBRST, and how to apply VPU_STAT D/T bits.
-    // The MSCAL / MSCNT callbacks use the FBRST captured at the kick when they run on the worker, and leave the
-    // VPU_STAT update to be applied on the EE thread when the job is finished.
+    // Only the EE resolves this identity. Zero denotes the runtime context
+    // (no thread), or the thread's base context (no invocation).
+    struct StatusOwner
+    {
+        int threadId = 0;
+        uint64_t invocation = 0;
+    };
     struct RuntimeHooks
     {
-        void *user = nullptr;
-        void *(*currentContext)(void *user) = nullptr;
-        uint32_t (*readFbrst)(void *context) = nullptr;
-        void (*applyVpuStat)(void *context, uint32_t dtBits) = nullptr;
+        PS2Memory *memory = nullptr;
+        PS2Runtime *user = nullptr;
+        uint32_t (*captureFbrst)(PS2Runtime *user, StatusOwner &owner) = nullptr;
+        void (*applyVpuStat)(PS2Runtime *user, StatusOwner owner, uint32_t dtBits) = nullptr;
+        // Whether a job kicked now with this FBRST cannot change VPU_STAT (see g_jobVpuSettled).
+        bool (*vpuStatSettled)(PS2Runtime *user, uint32_t fbrst) = nullptr;
     };
     extern RuntimeHooks g_hooks;
     extern uint32_t g_kickFbrst;
     extern bool g_jobVpuSet;
     extern uint32_t g_jobVpuBits;
+    // True while the queued job cannot change VPU_STAT: at the kick the D and T stops of VU1 were disabled, VU1
+    // held no stop from an earlier run, and the D/T status bits of the issuing context were clear. Its retirement
+    // then leaves every context as it is, so the fences that only order that write (VPU_STAT reads, inherited
+    // context copies, owner release) let the job run on. The worker's result is checked against this at the flush.
+    extern bool g_jobVpuSettled;
 
     bool enabled();
+    // The EE can build the next chain in the empty allocation left by a retired job.
+    [[nodiscard]] std::vector<uint8_t> takeRetiredChainBuffer();
     // Queues `data` (a channel 1 chain already copied at the kick) if deferral applies; false = process as before.
     bool tryDefer(PS2Memory &memory, std::vector<uint8_t> &data);
+    [[nodiscard]] bool pendingFor(const PS2Memory &memory, int threadId, uint64_t sequence);
     // Runs the queued job, if any (no-op while a flush is in progress). `reason` is for the statistics.
+    inline constexpr int kVblankFence = 0x12000;
     void flush(PS2Memory &memory, int reason = 0);
+    // The fence of a VPU_STAT read or copy: waits only when the queued job can still change that register.
+    inline void flushForVpuStat(PS2Memory &memory)
+    {
+        if (g_pending && !g_jobVpuSettled)
+            flush(memory);
+    }
     // A guest write to a VIF1 register while a job is queued: recorded, and replayed after the job (the guest view
     // takes the write at once, as before). Returns after flushing instead when the write must not be reordered.
     void recordVif1Write(PS2Memory &memory, uint32_t address, uint32_t value);

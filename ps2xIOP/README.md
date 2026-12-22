@@ -10,11 +10,16 @@ Game-specific IOP code executes from IRX modules. There is no game-profile
 selection or native profile-plugin loader. A physical IRX RPC server is
 authoritative for its SID.
 
+Card SIDs `0x80000400` and `0x80000480` require live guest registration.
+For an isolated folder comparison only, configure `REAPE3_DEV_LEGACY_MC=ON`
+and explicitly launch with `PS2X_HOST_MEMORY_CARD=1`. This developer build
+can override a registered card service. Never use a live save directory.
+The development interpreter does not qualify as static IOP execution.
+
 Generic HLE services remain available when no loaded IRX provides an endpoint:
 
 | Service | SID | Activation |
 | --- | --- | --- |
-| MCSERV | `0x80000400`, `0x80000480` | Recognized module load |
 | LIBSD | `0x80000701` | Recognized module load |
 | DBCMAN | `0x80001300` | Recognized module load |
 

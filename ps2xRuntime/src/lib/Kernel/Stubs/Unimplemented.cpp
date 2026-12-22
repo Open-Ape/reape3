@@ -1,3 +1,4 @@
+#include "runtime/ps2_health.h"
 #include "Common.h"
 #include "Unimplemented.h"
 
@@ -10,6 +11,7 @@ namespace ps2_stubs
 
     void TODO_NAMED(const char *name, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        ps2x::health::hit("ee.stub", ctx->pc);
         const std::string stubName = name ? name : "unknown";
 
         uint32_t callCount = 0;

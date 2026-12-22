@@ -1,8 +1,10 @@
 // Self-test for ps2x_gs_gpu.dll: feeds the same GS work to GSCpuBackend and to the GPU backend, compares local memory.
 // Built by gs_gpu/CMakeLists.txt (target gs_gpu_selftest). Run it from the folder that holds ps2x_gs_gpu.dll.
+#include "runtime/gs/gs_gpu_abi.h"
 #include "runtime/gs/gs_cpu_backend.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -10,14 +12,12 @@
 #include <string>
 #include <vector>
 
-struct PS2xGsGpuAbi
-{
-    uint32_t version, sizeofPrimitiveBatch, sizeofPresentationRequest, sizeofPresentationFrame, sizeofTransferCommand,
-        sizeofTransferSnapshot;
-};
 extern "C" __declspec(dllimport) GSRasterBackend *ps2x_gs_gpu_create(const PS2xGsGpuAbi *, GSRasterBackend *(*)(), char *, size_t);
 
-static GSRasterBackend *makeCpu() { return new GSCpuBackend(); }
+static GSRasterBackend *makeCpu()
+{
+    return std::make_unique<GSCpuBackend>(GSCpuBackend::Presentation::Direct).release();
+}
 
 static constexpr uint32_t kVram = 4u * 1024u * 1024u;
 static int g_failures = 0;
@@ -87,6 +87,134 @@ static std::vector<uint8_t> upload(Pair &p, uint8_t psm, uint32_t dbp, uint32_t 
             b.UploadImage(data.data() + off, uint32_t(std::min<size_t>(chunk, data.size() - off)));
     });
     return data;
+}
+
+static void checkDisplayMirror(Pair &p)
+{
+    auto check = [](const char *name, bool ok) {
+        std::printf("%-44s %s\n", name, ok ? "ok" : "FAIL");
+        if (!ok)
+            ++g_failures;
+    };
+    auto present = [&](const char *name, const GSPresentationRequest &r) {
+        const auto a = p.cpu->Present(r);
+        const auto g = p.gpu->Present(r);
+        check(name, a && g && a.width == g.width && a.height == g.height &&
+                    a.displayFbp == g.displayFbp && a.sourceFbp == g.sourceFbp &&
+                    a.usedPreferred == g.usedPreferred && a.pixels == g.pixels);
+        return g.sourceFbp;
+    };
+    std::mt19937 rng(184);
+    // Change every page without peeking at the mirror between upload and scanout.
+    for (unsigned i = 0; i < 4; ++i)
+        upload(p, GS_PSM_CT32, i * 4096u, 8, 0, 0, 512, 512, rng, 65536);
+    p.gpu->Flush();
+    GSPresentationRequest r{};
+    r.pmode = 1;
+    r.display1 = (64ull << 32) | (64ull << 44);
+    r.dispfb1 = 511ull | (3ull << 9) | (63ull << 32) | (31ull << 43);
+    const auto before = p.gpuMem;
+    present("CT32 offset, pitch and page wrap", r);
+    const auto on = [](const char *key) {
+        const char *value = std::getenv(key);
+        return value && std::strcmp(value, "1") == 0;
+    };
+    if (!on("PS2X_GS_GPU_VERIFY"))
+    {
+        bool exact = true;
+        for (unsigned i = 0; i < 512u; ++i)
+        {
+            const bool touched = i == 511 || i == 0 || i == 2 || i == 3 || i == 5 || i == 6;
+            const auto &expected = touched ? p.cpuMem : before;
+            exact &= std::memcmp(p.gpuMem.data() + i * 8192, expected.data() + i * 8192, 8192) == 0;
+        }
+        check("only six displayed pages refreshed", exact);
+    }
+    else
+        check("verification refreshed all pages", p.gpuMem == p.cpuMem);
+    // Change the request with no intervening writes. A partial mirror must not
+    // count as a full one, even on an otherwise idle GPU.
+    r.pmode = 2;
+    r.display2 = (176ull << 32) | (102ull << 44);
+    r.dispfb2 = 65ull | (uint64_t(GS_PSM_CT16S) << 15) | (33ull << 32) | (61ull << 43);
+    present("CRT2 CT16S, default pitch", r);
+    r.pmode = 3;
+    r.dispfb1 = 333ull | (4ull << 9) | (uint64_t(GS_PSM_CT24) << 15);
+    present("two CRTs with different layouts", r);
+    r.pmode = 1;
+    r.preferredSource = {31u + 128u * 32u, 4, GS_PSM_CT16, 0};
+    r.preferredDestFbp = 333;
+    r.hasPreferredSource = true;
+    present("preferred CT16, unaligned block base", r);
+    r.preferredSource = {16379, 0, GS_PSM_CT32, 0};
+    present("preferred CT32, wrapped block base", r);
+    // Matching inputs must stay in dual-circuit mode: the otherwise
+    // eligible preferred texture belongs only to single-source presentation.
+    r.pmode = 0x8063;
+    r.dispfb2 = r.dispfb1;
+    r.display2 = r.display1 | (1ull << 12);
+    const auto dual = p.gpu->Present(r);
+    check("identical circuits ignore preferred source", dual && !dual.usedPreferred && dual.sourceFbp == 333u);
+    r.hasPreferredSource = false;
+    r.pmode = 1;
+    check("identical inputs have zero blend delta", dual.pixels == p.cpu->Present(r).pixels);
+    r.pmode = 0xa3; // SLBG with fixed zero alpha selects BGCOLOR
+    r.bgcolor = 0x00332211;
+    const auto background = p.gpu->Present(r);
+    check("matching circuits still honor SLBG", background && background.pixels[0] == 0x11 &&
+          background.pixels[1] == 0x22 && background.pixels[2] == 0x33 && background.pixels[3] == 0xff);
+    p.diff("snapshot after partial scanout", true);
+
+    GSTransferCommand black{};
+    black.direction = 0;
+    black.bitbltbuf.dbw = 1;
+    black.trxreg = {64, 64};
+    std::vector<uint8_t> zeros(64 * 64 * 4);
+    p.both([&](GSRasterBackend &b) {
+        b.BeginTransfer(black);
+        b.UploadImage(zeros.data(), uint32_t(zeros.size()));
+        b.Flush();
+    });
+    upload(p, GS_PSM_CT32, 256 * 32, 1, 0, 0, 64, 64, rng, 4096);
+    upload(p, GS_PSM_CT32, 400 * 32, 1, 0, 0, 64, 64, rng, 4096);
+    p.gpu->Flush();
+    r = {};
+    r.pmode = 1;
+    r.display1 = (63ull << 32) | (63ull << 44);
+    r.dispfb1 = 1ull << 9;
+    r.contextFrames[0] = {256, 1, GS_PSM_CT32, 0};
+    const auto fallback = present("black page zero, context fallback", r);
+    check("nonblack context selected", fallback == 256u);
+    upload(p, GS_PSM_CT32, 0, 1, 0, 0, 64, 64, rng, 4096);
+    r.smode2 = 1;
+    const auto updated = present("new upload replaces black fallback", r);
+    check("display page selected again", updated == 0u);
+    r.vsyncTick = 1;
+    present("opposite field with no intervening write", r);
+    const auto pixel = p.gpu->ReadVram(GS_PSM_CT32, 400 * 32, 1, 2, 1);
+    check("ReadVram refreshes the whole mirror",
+          pixel == p.cpu->ReadVram(GS_PSM_CT32, 400 * 32, 1, 2, 1) && p.gpuMem == p.cpuMem);
+
+    // DH describes display lines. MAGV=1 repeats each of 64 source rows twice.
+    // Only CT32 pages 5 and 6 belong to the source. Leave 7 and 8 invalid.
+    upload(p, GS_PSM_CT32, 5 * 32, 1, 0, 0, 64, 128, rng, 4096);
+    p.gpu->Flush();
+    const auto prior = p.gpuMem;
+    r = {};
+    r.pmode = 1;
+    r.dispfb1 = 5ull | (1ull << 9);
+    r.display1 = (1ull << 27) | (63ull << 32) | (127ull << 44);
+    const auto cpu = p.cpu->Present(r);
+    const auto gpu = p.gpu->Present(r);
+    check("MAGV=1 scans 64 source rows", cpu && gpu && cpu.width == 64 && cpu.height == 64 &&
+          gpu.width == 64 && gpu.height == 64 && cpu.pixels == gpu.pixels);
+    if (!on("PS2X_GS_GPU_VERIFY"))
+    {
+        check("MAGV=1 refreshes only pages 5 and 6",
+              std::memcmp(p.gpuMem.data() + 5 * 8192, p.cpuMem.data() + 5 * 8192, 2 * 8192) == 0 &&
+              std::memcmp(p.gpuMem.data() + 7 * 8192, prior.data() + 7 * 8192, 2 * 8192) == 0 &&
+              std::memcmp(prior.data() + 7 * 8192, p.cpuMem.data() + 7 * 8192, 2 * 8192) != 0);
+    }
 }
 
 // --bench: CPU-side cost per primitive (small gouraud triangles + textured sprites), then the GPU wait at Present.
@@ -161,6 +289,13 @@ int main(int argc, char **argv)
     std::mt19937 rng(1234);
 
     // --- uploads (layouts must match byte for byte) ---
+    {
+        // Exercise two full 15-bit IMAGE loops and a final short loop in a
+        // single upload. Keep the subsequent test sequence reproducible.
+        std::mt19937 largeRng(0x7fffu);
+        upload(p, GS_PSM_CT32, 0x0000, 10, 0, 0, 640, 448, largeRng, 640u * 448u * 4u);
+        p.diff("upload CT32 across IMAGE loop limits", true);
+    }
     upload(p, GS_PSM_CT32, 0x0000, 10, 0, 0, 640, 448, rng, 4096);
     p.diff("upload CT32 640x448", true);
     upload(p, GS_PSM_CT32, 0x2000, 4, 13, 7, 76, 33, rng, 1000); // odd chunking -> carry + HWREG
@@ -362,6 +497,7 @@ int main(int argc, char **argv)
         std::printf("%-44s %s  %ux%u vs %ux%u\n", "Present", same ? "ok  " : "FAIL", a.width, a.height, g.width, g.height);
     }
 
+    checkDisplayMirror(p);
     std::printf("\n%s (%d failures)\n", g_failures ? "SELFTEST FAILED" : "SELFTEST PASSED", g_failures);
     if (doBench)
     {
