@@ -4,6 +4,7 @@
 #include "../core/iop_cpu.h"
 #include "../core/iop_kernel.h"
 #include "../core/iop_memory.h"
+#include "../../iop_record.h"
 #include "ps2x/iop/iop_host.h"
 
 #include <algorithm>
@@ -25,6 +26,7 @@ namespace ps2x::iop::detail
     {
         m_servers.clear();
         m_loopStacks.clear();
+        m_calls.clear();
         m_sregs.fill(0u);
         m_cmdHandlers.clear();
         m_pendingCommands.clear();
@@ -142,7 +144,10 @@ namespace ps2x::iop::detail
             for (uint32_t i = 0u; i < pendingCount; ++i)
             {
                 const PendingTransfer &transfer = pending[i];
-                if (!m_host.readGuest(transfer.destination, scratch.data(), transfer.size))
+                IopRecorder::probing = true; // asks only whether the range exists
+                const bool exists = m_host.readGuest(transfer.destination, scratch.data(), transfer.size);
+                IopRecorder::probing = false;
+                if (!exists)
                 {
                     setV0(0u);
                     return true;
@@ -420,17 +425,7 @@ namespace ps2x::iop::detail
         const RpcServer server = serverIt->second;
         if (iopSource && request.send.size != 0u)
         {
-            const uint32_t source = IopMemory::physicalAddress(*iopSource);
-            const uint32_t destination = IopMemory::physicalAddress(server.buffer);
-            const uint32_t size = request.send.size;
-            if (server.buffer == 0u || source >= IopMemory::RamSize || destination >= IopMemory::RamSize ||
-                size > IopMemory::RamSize - source || size > IopMemory::RamSize - destination)
-                return result;
-            // Snapshot first: proxy and registered buffers may overlap. No EE
-            // allocation or write is needed for data already on the IOP side.
-            std::vector<uint8_t> payload(size);
-            if (!m_memory.readRam(source, payload.data(), payload.size()) ||
-                !m_memory.writeRam(destination, payload.data(), payload.size()))
+            if (!takeArguments(server, *iopSource, request.send.size))
                 return result;
         }
         else if (!iopSource && request.send.size != 0u && server.buffer != 0u)
@@ -444,38 +439,9 @@ namespace ps2x::iop::detail
             }
         }
 
-        uint32_t borrowedStackTop = 0u;
-        uint32_t serverPriority = 0u; // priority of the server thread parked in sceSifRpcLoop, if any
-        LoopStack *loopStack = nullptr;
-        if (server.queue != 0u)
-        {
-            auto found = m_loopStacks.find(server.queue);
-            if (found != m_loopStacks.end() && !found->second.busy)
-            {
-                // Borrow only while the owner still sleeps in its loop on the stack the top points into.
-                // A deleted/restarted owner's stack may have been freed and reused by the heap.
-                const IopThread *owner = m_kernel.findThread(found->second.owner);
-                const auto block = m_memory.allocationContaining(found->second.top - 1u);
-                if (!owner || owner->state != IopThreadState::Sleep || owner->stackBase == 0u ||
-                    !block || block->address != owner->stackBase)
-                {
-                    m_loopStacks.erase(found);
-                    found = m_loopStacks.end();
-                }
-            }
-            if (found != m_loopStacks.end() && !found->second.busy)
-            {
-                loopStack = &found->second;
-                loopStack->busy = true;
-                borrowedStackTop = loopStack->top;
-                if (const IopThread *owner = m_kernel.findThread(loopStack->owner))
-                    serverPriority = owner->priority;
-            }
-        }
-        // The handler runs as the server thread would: with its stack and its priority.
-        // PS2X_IOP_RPC_PRIORITY=0 (diagnostic): the old fixed call priority instead of the server thread's.
-        static const bool serverPriorityEnabled = []() { const char *e = std::getenv("PS2X_IOP_RPC_PRIORITY"); return !(e && e[0] == '0'); }();
-        m_kernel.setRpcCallPriority(serverPriorityEnabled ? serverPriority : 0u);
+        uint32_t serverPriority = 0u;
+        const uint32_t borrowedStackTop = borrowLoopStack(server, serverPriority);
+        m_kernel.setRpcCallPriority(serverPriority);
         const auto returned = executor.executeRpcFunction(server.function,
                                                                request.function,
                                                                server.buffer,
@@ -484,13 +450,8 @@ namespace ps2x::iop::detail
                                                                server.gp,
                                                                borrowedStackTop);
         m_kernel.setRpcCallPriority(0u);
-        if (loopStack && returned)
-        {
-            // Re-find: the handler may have registered servers (rehashing the map).
-            const auto found = m_loopStacks.find(server.queue);
-            if (found != m_loopStacks.end())
-                found->second.busy = false;
-        }
+        if (borrowedStackTop != 0u && returned)
+            returnLoopStack(server);
         if (!returned)
         {
             // The native request was accepted but did not finish. Do not fall
@@ -500,20 +461,7 @@ namespace ps2x::iop::detail
             result.serverDispatchPolicy = ServerDispatchPolicy::Suppress;
             return result;
         }
-        uint32_t returnPointer = *returned;
-        if (returnPointer == 0u)
-            returnPointer = server.buffer;
-        if (request.receive.address != 0u && request.receive.size != 0u && returnPointer != 0u)
-        {
-            const uint32_t physical = IopMemory::physicalAddress(returnPointer);
-            if (physical < IopMemory::RamSize)
-            {
-                const uint32_t copySize = std::min<uint32_t>(request.receive.size, IopMemory::RamSize - physical);
-                (void)m_host.writeGuest(request.receive.address, m_memory.ram().data() + physical, copySize);
-                if (copySize < request.receive.size)
-                    (void)m_host.zeroGuest(request.receive.address + copySize, request.receive.size - copySize);
-            }
-        }
+        sendResult(*returned != 0u ? *returned : server.buffer, request.receive);
 
         result.handled = true;
         result.resultAddress = request.receive.address;
@@ -521,6 +469,126 @@ namespace ps2x::iop::detail
         result.signalNowaitCompletion = true;
         result.signalCompletion = true;
         return result;
+    }
+
+    bool IopRpcBridge::takeArguments(const RpcServer &server, uint32_t source, uint32_t size)
+    {
+        source = IopMemory::physicalAddress(source);
+        const uint32_t destination = IopMemory::physicalAddress(server.buffer);
+        if (server.buffer == 0u || source >= IopMemory::RamSize || destination >= IopMemory::RamSize ||
+            size > IopMemory::RamSize - source || size > IopMemory::RamSize - destination)
+            return false;
+        // Snapshot first: proxy and registered buffers may overlap. No EE
+        // allocation or write is needed for data already on the IOP side.
+        std::vector<uint8_t> payload(size);
+        return m_memory.readRam(source, payload.data(), payload.size()) &&
+               m_memory.writeRam(destination, payload.data(), payload.size());
+    }
+
+    // The handler runs as the server thread would: with its stack and its priority. Gives the top of that stack, or 0.
+    uint32_t IopRpcBridge::borrowLoopStack(const RpcServer &server, uint32_t &priority)
+    {
+        priority = 0u;
+        auto found = server.queue != 0u ? m_loopStacks.find(server.queue) : m_loopStacks.end();
+        if (found == m_loopStacks.end() || found->second.busy)
+            return 0u;
+        // Borrow only while the owner still sleeps in its loop on the stack the top points into.
+        // A deleted/restarted owner's stack may have been freed and reused by the heap.
+        const IopThread *owner = m_kernel.findThread(found->second.owner);
+        const auto block = m_memory.allocationContaining(found->second.top - 1u);
+        if (!owner || owner->state != IopThreadState::Sleep || owner->stackBase == 0u ||
+            !block || block->address != owner->stackBase)
+        {
+            m_loopStacks.erase(found);
+            return 0u;
+        }
+        found->second.busy = true;
+        // PS2X_IOP_RPC_PRIORITY=0 (diagnostic): the old fixed call priority instead of the server thread's.
+        static const bool serverPriorityEnabled = []() { const char *e = std::getenv("PS2X_IOP_RPC_PRIORITY"); return !(e && e[0] == '0'); }();
+        if (serverPriorityEnabled)
+            priority = owner->priority;
+        return found->second.top;
+    }
+
+    void IopRpcBridge::returnLoopStack(const RpcServer &server)
+    {
+        // Found again by its key: the handler may have registered servers, which moves the entries.
+        if (const auto found = m_loopStacks.find(server.queue); found != m_loopStacks.end())
+            found->second.busy = false;
+    }
+
+    void IopRpcBridge::sendResult(uint32_t source, GuestBuffer receive)
+    {
+        const uint32_t physical = IopMemory::physicalAddress(source);
+        if (receive.address == 0u || receive.size == 0u || source == 0u || physical >= IopMemory::RamSize)
+            return;
+        const uint32_t copySize = std::min<uint32_t>(receive.size, IopMemory::RamSize - physical);
+        (void)m_host.writeGuest(receive.address, m_memory.ram().data() + physical, copySize);
+        if (copySize < receive.size)
+            (void)m_host.zeroGuest(receive.address + copySize, receive.size - copySize);
+    }
+
+    void IopRpcBridge::sendEnd(const CallEndPacket &end)
+    {
+        (void)m_host.sendSifCommand(end[2], end.data(), sizeof(end));
+    }
+
+    bool IopRpcBridge::startRpc(const RpcRequest &request, uint32_t source, const CallEndPacket &end, IopGuestExecutor &executor)
+    {
+        const auto found = m_servers.find(request.sid);
+        if (found == m_servers.end() || found->second.function == 0u ||
+            (request.send.size != 0u && !takeArguments(found->second, source, request.send.size)))
+            return false;
+        m_calls.push_back({++m_nextCall, found->second, request, end, false});
+        startNextCalls(executor);
+        return true;
+    }
+
+    void IopRpcBridge::startNextCalls(IopGuestExecutor &executor)
+    {
+        for (size_t i = 0u; i < m_calls.size(); ++i)
+        {
+            StartedCall &call = m_calls[i];
+            const auto sameThread = [&call](const StartedCall &other)
+            {
+                return call.server.queue != 0u ? other.server.queue == call.server.queue : other.server.sid == call.server.sid;
+            };
+            if (call.running || std::any_of(m_calls.begin(), m_calls.begin() + static_cast<std::ptrdiff_t>(i), sameThread))
+                continue;
+            call.running = true;
+            uint32_t priority = 0u;
+            const uint32_t stack = borrowLoopStack(call.server, priority);
+            m_kernel.setRpcCallPriority(priority);
+            const bool started = executor.startRpcFunction(call.server.function, call.request.function, call.server.buffer,
+                                                           call.request.send.size, 0u, call.server.gp, stack,
+                                                           [this, id = call.id, &executor](std::optional<uint32_t> returned)
+                                                           { callEnded(id, returned, executor); });
+            m_kernel.setRpcCallPriority(0u);
+            if (started)
+                continue;
+            // No memory for a stack, and that is logged. The console would have no answer either.
+            if (stack != 0u)
+                returnLoopStack(call.server);
+            m_calls.erase(m_calls.begin() + static_cast<std::ptrdiff_t>(i));
+            i = static_cast<size_t>(-1); // the next one of this queue may have been passed already
+        }
+    }
+
+    void IopRpcBridge::callEnded(uint64_t id, std::optional<uint32_t> returned, IopGuestExecutor &executor)
+    {
+        const auto found = std::find_if(m_calls.begin(), m_calls.end(), [id](const StartedCall &call) { return call.id == id; });
+        if (found == m_calls.end())
+            return; // the IOP was reset meanwhile
+        const StartedCall call = std::move(*found);
+        m_calls.erase(found);
+        // A handler that did not return keeps its stack, and the EE gets neither a result nor an end.
+        if (returned)
+        {
+            returnLoopStack(call.server);
+            sendResult(*returned != 0u ? *returned : call.server.buffer, call.request.receive);
+            sendEnd(call.end);
+        }
+        startNextCalls(executor);
     }
 
     bool IopRpcBridge::receiveCommand(const void *packet, size_t size)
@@ -598,6 +666,11 @@ namespace ps2x::iop::detail
             else
                 ++server;
         }
+    }
+
+    bool IopRpcBridge::callRunning(uint32_t sid) const noexcept
+    {
+        return std::any_of(m_calls.begin(), m_calls.end(), [sid](const StartedCall &call) { return call.server.sid == sid; });
     }
 
     bool IopRpcBridge::hasServer(uint32_t sid) const noexcept

@@ -160,6 +160,68 @@ void register_ps2_iop_spu2_tests()
             }
         });
 
+        tc.Run("SPU2 playback keeps its delay with a sound device that runs fast or slow", [](TestCase &t)
+        {
+            // Five minutes each. The game delivers 800 frames for every field and sometimes two fields together, the device takes 10 or 30 ms at a
+            // time.
+            constexpr double kTone = 2.0 * 3.141592653589793 * 220.0 / 48000.0, kLoudness = 10000.0;
+            for (const size_t piece : {size_t{480u}, size_t{1440u}})
+            for (const double rate : {0.998, 0.9995, 1.0, 1.0005, 1.002})
+            {
+                ps2x::audio::Spu2PlaybackBuffer sink;
+                uint64_t made = 0u, taken = 0u, field = 0u;
+                const auto deliver = [&](size_t frames)
+                {
+                    std::vector<int16_t> pcm(2 * frames);
+                    for (size_t i = 0; i < frames; ++i, ++made)
+                        pcm[2 * i] = pcm[2 * i + 1] = static_cast<int16_t>(std::lround(kLoudness * std::sin(kTone * static_cast<double>(made))));
+                    sink.push(pcm.data(), frames);
+                };
+                size_t lowest = SIZE_MAX, highest = 0u;
+                double largestStep = 0.0;
+                int previous = 0;
+                bool playing = false, silence = false;
+                uint64_t adjusted = 0u; // blocks played slower or faster after the first ten seconds
+                std::vector<int16_t> out(2 * piece);
+                for (uint64_t block = 0u; block < 300u * 48000u / piece; ++block)
+                {
+                    const double now = static_cast<double>(block * piece) / 48000.0 / rate;
+                    while (static_cast<double>(field + 1u) / 60.0 <= now)
+                    {
+                        ++field;
+                        if (field % 7u != 3u)
+                            deliver(field % 7u == 4u ? 1600u : 800u);
+                    }
+                    if (now > 10.0)
+                    {
+                        lowest = std::min(lowest, sink.level());
+                        highest = std::max(highest, sink.level());
+                    }
+                    else
+                        adjusted = sink.stats().stretched + sink.stats().squeezed;
+                    sink.pull(out.data(), piece);
+                    playing |= sink.stats().blocks != 0u;
+                    for (size_t i = 0; playing && i < piece; ++i, ++taken)
+                    {
+                        if (taken != 0u)
+                            largestStep = std::max(largestStep, std::abs(static_cast<double>(out[2 * i] - previous)));
+                        previous = out[2 * i];
+                    }
+                    silence |= playing && std::all_of(out.begin(), out.end(), [](int16_t x) { return x == 0; });
+                }
+                const auto stats = sink.stats();
+                adjusted = stats.stretched + stats.squeezed - adjusted;
+                const std::string name = "device at " + std::to_string(rate) + " of its speed, " + std::to_string(piece) + " frames at a time";
+                t.IsTrue(stats.underruns == 0u && stats.dropped == 0u && !silence, name + ": no gap and nothing thrown away");
+                t.IsTrue(lowest >= 1440u && highest <= 9600u, name + ": the delay stays between 30 and 200 ms, was " + std::to_string(lowest / 48u) + " to " +
+                                                                  std::to_string(highest / 48u));
+                // The steepest place of the tone itself, and a little more for the crossfades.
+                t.IsTrue(largestStep <= 1.35 * kLoudness * kTone, name + ": no crackle, largest step " + std::to_string(largestStep));
+                if (rate == 1.0)
+                    t.IsTrue(adjusted < 20u, name + ": nearly every sample is played as it is, " + std::to_string(adjusted) + " blocks were not");
+            }
+        });
+
         tc.Run("SPU2 stretch discards the old crossfade after ring overflow", [](TestCase &t)
         {
             ps2x::audio::Spu2PlaybackBuffer sink;

@@ -13,6 +13,9 @@
 namespace ps2x::audio
 {
     // One IOP producer and one device callback. All sizes and offsets count stereo frames.
+    // The IOP makes exactly as much sound as time passes in the game. The sound device has a crystal of its own, and a game that is late or
+    // catches up delivers late or in one go. So the buffer runs low or full, and playback goes a little slower or faster, at the same pitch,
+    // until there is enough again or the delay is back to normal. In between every sample is played as it is.
     class Spu2PlaybackBuffer
     {
     public:
@@ -24,11 +27,13 @@ namespace ps2x::audio
             // Keep the most recent second during fast-forward, even for a single large push.
             if (count > kCapacity)
             {
+                m_stats.dropped += count - kCapacity;
                 input += 2 * (count - kCapacity);
                 count = kCapacity;
             }
             if (m_frames + count > kCapacity)
             {
+                m_stats.dropped += m_frames + count - kCapacity;
                 consume(m_frames + count - kCapacity);
                 m_discontinuity = true;
             }
@@ -61,6 +66,8 @@ namespace ps2x::audio
             uint64_t blocks = 0;
             uint64_t stretched = 0;
             uint64_t underruns = 0;
+            uint64_t squeezed = 0;
+            uint64_t dropped = 0; // frames thrown away because the buffer was full
         };
 
         Stats stats() const
@@ -69,11 +76,20 @@ namespace ps2x::audio
             return m_stats;
         }
 
+        // Frames that wait for the device: the delay of the sound.
+        size_t level() const
+        {
+            std::lock_guard lock(m_mutex);
+            return m_frames;
+        }
+
         // Called only after the sink and device callback are detached.
         void reset()
         {
             m_read = m_frames = m_cursor = m_length = 0;
-            m_playing = m_blend = m_discontinuity = false;
+            m_playing = m_blend = m_discontinuity = m_squeezing = m_leaving = false;
+            m_lowest = kCapacity;
+            m_levelBlocks = m_excess = 0;
             m_stats = {};
         }
 
@@ -89,6 +105,13 @@ namespace ps2x::audio
         static constexpr size_t kMinAdvance = (kReserve - kWindow) / 30;
         static_assert(kMinAdvance > 0);
         static constexpr size_t kUnity = 7 * kBlock; // tolerate 30 ms of scheduling jitter
+        // How much sound is there at one moment says little: a device takes 10 to 50 ms at a time, and two fields can come together. What
+        // is never used says how much too late the sound is, so the lowest level of each 0.6 seconds counts. When it stays above kFull,
+        // playback goes 3 to 25 % faster until it is back at kNormal. A device that is 0.05 % slow needs that once in a minute, for one
+        // second.
+        static constexpr size_t kLevelBlocks = 60;
+        static constexpr size_t kFull = 11 * kBlock;
+        static constexpr size_t kNormal = 8 * kBlock;
 
         void consume(size_t n)
         {
@@ -112,10 +135,23 @@ namespace ps2x::audio
             m_playing = true;
             ++m_stats.blocks;
             const bool stretch = m_frames >= kWindow && m_frames < kUnity;
+            m_leaving = false;
+            m_lowest = std::min(m_lowest, m_frames);
+            if (++m_levelBlocks == kLevelBlocks)
+            {
+                const bool late = m_lowest > (m_squeezing ? kNormal : kFull);
+                m_leaving = m_squeezing && !late;
+                m_squeezing = late;
+                m_excess = late ? m_lowest - kNormal : 0;
+                m_lowest = kCapacity;
+                m_levelBlocks = 0;
+            }
+            if (stretch)
+                m_squeezing = m_leaving = false; // it has run low in the meantime
             // At the normal reserve search up to 720 offsets, enough for a
             // full 80 Hz period. Shorten the search instead of raising the
             // buffering threshold as input runs low.
-            const size_t n = std::min(stretch ? kReserve : kBlock, m_frames);
+            const size_t n = std::min(stretch || m_squeezing || m_leaving ? kReserve : kBlock, m_frames);
             if (m_discontinuity)
             {
                 m_blend = false;
@@ -133,8 +169,13 @@ namespace ps2x::audio
                 consume(std::max(kMinAdvance, step));
                 ++m_stats.stretched;
             }
+            else if (m_squeezing)
+            {
+                consume(std::min(m_frames, kBlock + std::clamp(m_excess / kLevelBlocks, kBlock / 32, kBlock / 4)));
+                ++m_stats.squeezed;
+            }
             else
-                consume(n);
+                consume(std::min(n, kBlock)); // when leaving, what the search skips comes on top
             return n;
         }
 
@@ -163,8 +204,16 @@ namespace ps2x::audio
             const size_t n = readBlock();
             if (n == 0)
                 return false;
-            const bool stretch = n >= kWindow;
-            const auto *input = m_window.data() + (stretch && m_blend ? 2 * matchOffset(n) : 0);
+            const bool stretch = n >= kWindow && !m_leaving;
+            const size_t offset = n >= kWindow && m_blend ? matchOffset(n) : 0;
+            const auto *input = m_window.data() + 2 * offset;
+            if (m_leaving && offset != 0)
+            {
+                // The samples after this block follow it directly from now on.
+                std::lock_guard lock(m_mutex);
+                if (!m_discontinuity)
+                    consume(std::min(offset, m_frames));
+            }
             m_cursor = 0;
             m_length = std::min(kBlock, n);
             std::copy_n(input, 2 * m_length, m_output.data());
@@ -188,6 +237,8 @@ namespace ps2x::audio
         size_t m_read = 0, m_frames = 0;
         bool m_playing = false;
         bool m_discontinuity = false;
+        bool m_squeezing = false, m_leaving = false; // these and the next three belong to the device callback
+        size_t m_lowest = kCapacity, m_levelBlocks = 0, m_excess = 0;
         Stats m_stats;
 
         // Callback-owned scratch space. No allocations or host clock reads during playback.

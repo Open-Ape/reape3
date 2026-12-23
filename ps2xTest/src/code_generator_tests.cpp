@@ -1,3 +1,4 @@
+#include "ps2recomp/codegen_helpers.h"
 #include "MiniTest.h"
 #include "ps2recomp/code_generator.h"
 #include "ps2recomp/ee_cycle_costs.h"
@@ -470,6 +471,23 @@ void register_code_generator_tests()
         t.IsTrue(generated.find("WRITE32(ADD32(GPR_U32(ctx, 3), 0), GPR_U32(ctx, 4));") == std::string::npos,
                  "coalesced delay-slot CHCR store should not remain as an individual WRITE32");
     });
+
+        tc.Run("an instruction keeps its ctx->pc store only where something can see it", [](TestCase &t) {
+            using ps2recomp::codegen::withoutPcStore;
+            t.IsTrue(withoutPcStore("SET_GPR_S32(ctx, 2, (int32_t)READ32(ADD32(GPR_U32(ctx, 3), 0)));", 0x1000u) ==
+                         "SET_GPR_S32(ctx, 2, (int32_t)READ32_AT(0x1000u, ADD32(GPR_U32(ctx, 3), 0)));",
+                     "a load hands its address to the complete path");
+            t.IsTrue(withoutPcStore("WRITE64(ADD32(GPR_U32(ctx, 29), 8), GPR_U64(ctx, 31));", 0x10ACu, 0x10A8u) ==
+                         "WRITE64_DS(0x10ACu, 0x10A8u, ADD32(GPR_U32(ctx, 29), 8), GPR_U64(ctx, 31));",
+                     "a store in a delay slot also names its branch");
+            t.IsTrue(withoutPcStore("ctx->fcr31 = (FPU_C_OLT_S(ctx->f[0], ctx->f[1])) ? (ctx->fcr31 | 0x800000) : (ctx->fcr31 & ~0x800000);", 0x1000u).has_value(),
+                     "work on registers needs no address");
+            t.IsTrue(withoutPcStore("// runtime->comment", 0x1000u).has_value(), "comments do not count");
+            t.IsFalse(withoutPcStore("runtime->Store32(rdram, ctx, 0x1000F000u, GPR_U32(ctx, 4));", 0x1000u).has_value(), "a runtime call sees the address");
+            t.IsFalse(withoutPcStore("runtime->handleSyscall(rdram, ctx, 0x0u);", 0x1000u).has_value(), "so does a system call");
+            t.IsFalse(withoutPcStore("some_new_helper(ctx);", 0x1000u).has_value(), "unknown code keeps the store");
+            t.IsFalse(withoutPcStore("if (x) { return; }", 0x1000u).has_value(), "a way out keeps the store");
+        });
 
         tc.Run("emits labels and gotos for internal branches", [](TestCase &t) {
             Function func;
@@ -1471,8 +1489,8 @@ void register_code_generator_tests()
                     std::string(name) + " writes VF and must not overwrite ACC";
                 t.IsTrue(code.find("ctx->vu0_acc = res") == std::string::npos,
                          message.c_str());
-                t.IsTrue(code.find("PS2_VADD(ctx->vu0_acc") != std::string::npos ||
-                             code.find("PS2_VSUB(ctx->vu0_acc") != std::string::npos,
+                t.IsTrue(code.find("PS2_VMADD(ctx->vu0_acc") != std::string::npos ||
+                             code.find("PS2_VMSUB(ctx->vu0_acc") != std::string::npos,
                          (std::string(name) + " must still read ACC").c_str());
             }
 
@@ -1498,7 +1516,7 @@ void register_code_generator_tests()
                          "OPM source Fs must be permuted to y,z,x");
                 t.IsTrue(code->find("_MM_SHUFFLE(3,1,0,2)") != std::string::npos,
                          "OPM source Ft must be permuted to z,x,y");
-                t.IsTrue(code->find("PS2_VMUL(fs_yzx, ft_zxy)") != std::string::npos,
+                t.IsTrue(code->find(code == &opmula ? "PS2_VMUL(fs_yzx, ft_zxy)" : "PS2_VMSUB(ctx->vu0_acc, fs_yzx, ft_zxy)") != std::string::npos,
                          "OPM product must use the permuted operands");
             }
 

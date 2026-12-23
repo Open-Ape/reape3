@@ -72,6 +72,19 @@ public:
         return runtime->m_iopSubsystem->handleRpcFromIopBuffer(request,source);
     }
 
+    // Started here, answered later: IopSubsystem::startRpcFromIopBuffer.
+    [[nodiscard]] static bool startRpcFromIopBuffer(PS2Runtime *runtime, const ps2x::iop::RpcRequest &request, uint32_t source,
+                                                    const ps2x::iop::CallEndPacket &end)
+    {
+        return runtime && runtime->m_iopSubsystem->startRpcFromIopBuffer(request, source, end);
+    }
+
+    [[nodiscard]] static bool startIopBuffer(PS2Runtime *runtime, uint32_t address, const void *arguments, uint32_t bytes,
+                                             ps2x::iop::GuestBuffer receive, const ps2x::iop::CallEndPacket &end)
+    {
+        return runtime && runtime->m_iopSubsystem->startModuleIopBuffer(address, arguments, bytes, receive, end);
+    }
+
     [[nodiscard]] static bool canBindRpc(const PS2Runtime *runtime, uint32_t sid)
     {
         return !runtime || runtime->canBindIopRpc(sid);

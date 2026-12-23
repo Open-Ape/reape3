@@ -75,6 +75,12 @@ namespace
         int32_t memoryCard(const MemoryCardRequest &) override { return 0; }
         bool hasGuestFunction(uint32_t) const override { return false; }
         bool invokeGuestFunction(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *) override { return false; }
+        bool sendSifCommand(uint32_t, const void *packet, size_t packetSize) override
+        {
+            auto &words = sent.emplace_back();
+            std::memcpy(words.data(), packet, std::min(packetSize, sizeof(words)));
+            return true;
+        }
         void log(LogLevel, std::string_view message) override
         {
             logs.emplace_back(message);
@@ -87,6 +93,7 @@ namespace
 
         std::vector<uint8_t> guest;
         std::vector<std::string> logs;
+        std::vector<CallEndPacket> sent;
         std::string cdRoot;
         uint32_t dmaCompletionWatchAddress = 0u;
         size_t dmaCompletionWatchSize = 0u;
@@ -748,7 +755,85 @@ namespace
         std::memcpy(host.guest.data() + address + codeOffset + 0x40u, importTable, sizeof(importTable));
     }
 
-    void writeVblankSchedulingIrx(TestHost &host, uint32_t address)
+    // A module with a thread that counts vertical blanks (at 0x10404) and a server that takes as many fields as the number of
+    // its function says, like a driver for a memory card.
+    constexpr uint32_t slowServerSid = 0x5107C0DEu;
+    constexpr uint32_t slowServerBuffer = 0x00010600u;
+    constexpr uint32_t secondServerSid = 0x5107C0DFu; // with a queue and a buffer of its own
+    void writeSlowServerIrx(TestHost &host, uint32_t address, bool second = false)
+    {
+        constexpr uint32_t codeOffset = 0x100u, base = 0x00010000u;
+        constexpr uint32_t thbase = base + 0x180u, vblank = base + 0x1C0u, sifcmd = base + 0x200u;
+        const auto imm = [](uint32_t opcode, uint32_t target, uint32_t from, uint32_t value)
+        { return (opcode << 26u) | (from << 21u) | (target << 16u) | (value & 0xFFFFu); };
+        const auto move = [](uint32_t target, uint32_t source) { return (source << 21u) | (target << 11u) | 0x21u; };
+        const auto jal = [](uint32_t target) { return 0x0C000000u | ((target >> 2u) & 0x03FFFFFFu); };
+        constexpr uint32_t zero = 0u, v0 = 2u, a0 = 4u, a1 = 5u, a2 = 6u, a3 = 7u, t0 = 8u, t1 = 9u, s0 = 16u, s1 = 17u, sp = 29u, ra = 31u;
+        const uint32_t entry[] = {
+            imm(9u, sp, sp, 0xFFE0u), imm(0x2Bu, ra, sp, 0x1Cu),
+            imm(15u, a0, zero, 1u), imm(13u, a0, a0, 0x300u), jal(thbase + 20u), 0u, // CreateThread
+            move(a0, v0), move(a1, zero), jal(thbase + 28u), 0u,                     // StartThread
+            imm(15u, a0, zero, 1u), imm(13u, a0, a0, 0x500u),
+            imm(15u, a1, zero, slowServerSid >> 16u), imm(13u, a1, a1, slowServerSid),
+            imm(15u, a2, zero, 1u), imm(13u, a2, a2, 0x140u), imm(15u, a3, zero, 1u), imm(13u, a3, a3, slowServerBuffer),
+            imm(0x2Bu, zero, sp, 0x10u), imm(0x2Bu, zero, sp, 0x14u), imm(0x2Bu, a0, sp, 0x18u), // a queue
+            jal(sifcmd + 20u), 0u,                                                               // sceSifRegisterRpc
+            imm(0x23u, ra, sp, 0x1Cu), 0u, imm(9u, sp, sp, 0x20u), 0x03E00008u, imm(9u, v0, zero, 2u),
+        };
+        const uint32_t counter[] = {
+            jal(vblank + 20u), 0u, imm(15u, t0, zero, 1u), imm(0x23u, t1, t0, 0x404u), 0u, imm(9u, t1, t1, 1u),
+            imm(0x2Bu, t1, t0, 0x404u), 0x08000000u | ((base + 0x100u) >> 2u), 0u,
+        };
+        const uint32_t handler[] = {
+            move(s0, a0), move(s1, a1), move(17u + 1u, ra),
+            imm(4u, zero, s0, 5u), 0u, jal(vblank + 20u), 0u, imm(4u, zero, zero, 0xFFFBu), imm(9u, s0, s0, 0xFFFFu), // while (s0 != 0) wait, s0--
+            imm(15u, t0, zero, 1u), imm(0x23u, t1, t0, 0x404u), 0u, imm(0x2Bu, t1, s1, 4u), // the count when it was through
+            move(v0, s1), (18u << 21u) | 8u, 0u,
+        };
+        const auto table = [](const char *name, std::initializer_list<uint32_t> ordinals)
+        {
+            std::vector<uint32_t> words{0x41E00000u, 0u, 0x101u, 0u, 0u};
+            std::memcpy(words.data() + 3, name, std::min<size_t>(std::strlen(name), 8u));
+            for (const uint32_t ordinal : ordinals)
+                words.insert(words.end(), {0x03E00008u, 0x24000000u | ordinal});
+            words.insert(words.end(), {0u, 0u});
+            return words;
+        };
+        std::array<uint8_t, 0x700u> segment{};
+        const auto put = [&segment](uint32_t offset, const void *data, size_t size) { std::memcpy(segment.data() + offset, data, size); };
+        static_assert(sizeof(entry) <= 0x100u && sizeof(counter) <= 0x40u && sizeof(handler) <= 0x40u);
+        put(0u, entry, sizeof(entry)); put(0x100u, counter, sizeof(counter)); put(0x140u, handler, sizeof(handler));
+        if (second)
+        {
+            const uint32_t registration[] = {
+                imm(15u, a0, zero, 1u), imm(13u, a0, a0, 0x540u), imm(15u, a1, zero, secondServerSid >> 16u), imm(13u, a1, a1, secondServerSid),
+                imm(15u, a2, zero, 1u), imm(13u, a2, a2, 0x140u), imm(15u, a3, zero, 1u), imm(13u, a3, a3, slowServerBuffer + 0x40u),
+                imm(0x2Bu, a0, sp, 0x18u), jal(sifcmd + 20u), 0u,
+            };
+            constexpr size_t tail = 5u; // the way out of the start function
+            put(sizeof(entry) - tail * 4u, registration, sizeof(registration));
+            put(sizeof(entry) - tail * 4u + sizeof(registration), std::end(entry) - tail, tail * 4u);
+        }
+        for (const auto &[at, words] : {std::pair{0x180u, table("thbase", {4u, 6u})}, std::pair{0x1C0u, table("vblank", {4u})},
+                                        std::pair{0x200u, table("sifcmd", {17u})}})
+            put(at, words.data(), words.size() * 4u);
+        const uint32_t descriptor[] = {0u, 0u, base + 0x100u, 0x400u, 10u};
+        put(0x300u, descriptor, sizeof(descriptor));
+
+        ElfHeader elf{};
+        elf.ident[0] = 0x7Fu; elf.ident[1] = 'E'; elf.ident[2] = 'L'; elf.ident[3] = 'F';
+        elf.ident[4] = 1u; elf.ident[5] = 1u; elf.ident[6] = 1u;
+        elf.type = 2u; elf.machine = 8u; elf.version = 1u; elf.entry = base;
+        elf.phoff = sizeof(ElfHeader); elf.ehsize = sizeof(ElfHeader); elf.phentsize = sizeof(ProgramHeader); elf.phnum = 1u;
+        const ProgramHeader program{1u, codeOffset, base, base, static_cast<uint32_t>(segment.size()), static_cast<uint32_t>(segment.size()), 5u, 4u};
+        std::memcpy(host.guest.data() + address, &elf, sizeof(elf));
+        std::memcpy(host.guest.data() + address + elf.phoff, &program, sizeof(program));
+        std::memcpy(host.guest.data() + address + codeOffset, segment.data(), segment.size());
+    }
+
+    // Two threads: one waits for the vertical blank again and again and counts, the other runs once in between.
+    // slowStart: the module's start function itself waits for the vertical blank three times.
+    void writeVblankSchedulingIrx(TestHost &host, uint32_t address, uint16_t vblankOrdinal = 5u, bool slowStart = false)
     {
         constexpr uint32_t codeOffset = 0x100u;
         constexpr uint32_t loadAddress = 0x00010000u;
@@ -758,7 +843,7 @@ namespace
         constexpr uint32_t createThreadStub = thbaseTableAddress + 20u;
         constexpr uint32_t startThreadStub = createThreadStub + 8u;
         constexpr uint32_t vblankTableAddress = loadAddress + 0x1C0u;
-        constexpr uint32_t waitVblankEndStub = vblankTableAddress + 20u;
+        constexpr uint32_t waitVblankStub = vblankTableAddress + 20u;
         constexpr uint32_t highThreadDescriptor = loadAddress + 0x300u;
         constexpr uint32_t lowThreadDescriptor = loadAddress + 0x320u;
         constexpr uint32_t lowThreadMarker = loadAddress + 0x400u;
@@ -786,8 +871,15 @@ namespace
             0x02202021u, 0x00002821u, jal(startThreadStub), 0x00000000u,
             0x8FBF001Cu, 0x00001021u, 0x27BD0020u, 0x03E00008u, 0x00000000u,
         };
+        const uint32_t slowEntry[] = {
+            0x27BDFFE0u, 0xAFBF001Cu,
+            jal(waitVblankStub), 0x00000000u, jal(waitVblankStub), 0x00000000u, jal(waitVblankStub), 0x00000000u,
+            0x8FBF001Cu, 0x00001021u, 0x27BD0020u, 0x03E00008u, 0x00000000u,
+        };
         const uint32_t highThread[] = {
-            jal(waitVblankEndStub), 0x00000000u,
+            jal(waitVblankStub), 0x00000000u,
+            0x3C080001u, 0x35080404u, // counter at 0x10404
+            0x8D090000u, 0x00000000u, 0x25290001u, 0xAD090000u,
             jump(highThreadAddress), 0x00000000u,
         };
         const uint32_t lowThread[] = {
@@ -805,7 +897,7 @@ namespace
         const uint32_t vblankImports[] = {
             0x41E00000u, 0u, 0x00000101u,
             0x616C6276u, 0x00006B6Eu, // "vblank"
-            0x03E00008u, 0x24000005u, // WaitVblankEnd
+            0x03E00008u, 0x24000000u | vblankOrdinal,
             0u, 0u,
         };
         const uint32_t highDescriptor[] = {0u, 0u, highThreadAddress, 0x400u, 10u};
@@ -816,7 +908,10 @@ namespace
         {
             std::memcpy(segment.data() + offset, data, size);
         };
-        put(0u, entry, sizeof(entry));
+        if (slowStart)
+            put(0u, slowEntry, sizeof(slowEntry));
+        else
+            put(0u, entry, sizeof(entry));
         put(0x100u, highThread, sizeof(highThread));
         put(0x140u, lowThread, sizeof(lowThread));
         put(0x180u, thbaseImports, sizeof(thbaseImports));
@@ -2054,9 +2149,10 @@ int main()
                     retainedArgument == initializerArgument && retainedStack == 0x11223344u,
                     "Allocator pressure changed quarantined initializer storage before worker wakeup")) return 1;
 
-        // One fixed quarter-second advance (8 EE cycles per IOP cycle), not a host polling loop.
+        // One fixed quarter-second advance (8 EE cycles per IOP cycle), not a host polling loop, and the field for which
+        // the IOP waits for the EE after such a long call.
         const uint64_t instructionsBeforeWake = iop.debugSnapshot().emulatorInstructions;
-        iop.runEeCycles(8ull * (36'864'000ull / 4ull));
+        iop.runEeCycles(8ull * (36'864'000ull / 4ull + 36'864'000ull / 59ull));
         if (!expect(iop.readMemory(initializerWaitProbeAddress, &lateProbe, sizeof(lateProbe)) &&
                     lateProbe.workerRan == 1u && lateProbe.delayResult == 0u && lateProbe.pointerAccessDone == 1u &&
                     lateProbe.workerArgument == initializerArgument && lateProbe.workerStackBefore == 0x11223344u &&
@@ -2298,7 +2394,11 @@ int main()
         for (uint32_t expected = 1u; expected <= 3u; ++expected)
         {
             const uint64_t before = iop.debugSnapshot().emulatorInstructions;
-            iop.runEeCycles(expected == 1u || !slowCallback ? 8u * 4096u : 8u);
+            if (expected == 1u || !slowCallback)
+                iop.runEeCycles(8u * 4096u);
+            else // the callback took longer than its interval: the next one comes as soon as the IOP goes on
+                for (const uint64_t now = iop.debugSnapshot().emulatorCycles; iop.debugSnapshot().emulatorCycles == now;)
+                    iop.runEeCycles(8u);
             if (!expect(iop.readMemory(threadAlarmProbeAddress, &repeatAlarm, sizeof(repeatAlarm)) &&
                         repeatAlarm.count == expected && repeatAlarm.argument == threadAlarmArgument &&
                         repeatAlarm.gp == blockingRpcGp && repeatAlarm.threadId == 0u &&
@@ -2670,6 +2770,218 @@ int main()
                 "Could not read the IOP scheduling marker")) return 1;
     if (!expect(lowPriorityMarker == 1u,
                 "WaitVblankEnd returned immediately and starved a lower-priority IOP thread")) return 1;
+
+    {
+        // Both processors run from one crystal: what a call from the EE takes on the IOP is waited for afterwards.
+        constexpr uint64_t eeField = 4915299u;
+        constexpr uint64_t iopField = (36'864'000ull * 1001ull + 30'000ull) / 60'000ull;
+        // The IOP follows the EE in steps, and is brought up to the EE's moment when the EE does something to it, like this read.
+        const auto clock = [&iop]
+        {
+            uint32_t word = 0u;
+            (void)iop.readMemory(0x100u, &word, sizeof(word));
+            return iop.debugSnapshot().emulatorCycles;
+        };
+        iop.reset();
+        iop.runEeCycles(8u * 1000u);
+        if (!expect(1000u - iop.debugSnapshot().emulatorCycles < 32u, "The IOP was further behind the EE than one step")) return 1;
+        if (!expect(clock() == 1000u, "The IOP's clock did not follow the EE's")) return 1;
+        writeVblankSchedulingIrx(host, 0x100u, 4u);
+        if (!expect(iop.loadModuleBuffer(0x100u).startResult == 0, "Counting VBlank IRX did not start")) return 1;
+        const uint64_t afterCall = clock();
+        if (!expect(afterCall > 1000u, "A module start took no IOP time")) return 1;
+        iop.runEeCycles(8u * (afterCall - 1000u));
+        if (!expect(clock() == afterCall, "The IOP ran on although it was ahead of the EE")) return 1;
+        iop.runEeCycles(8u * 100u);
+        if (!expect(clock() == afterCall + 100u, "The IOP did not go on when the EE had caught up")) return 1;
+
+        // One wake for every field of the EE, right after its start, however long this goes on.
+        const auto wakes = [&iop]
+        {
+            uint32_t count = 0u;
+            (void)iop.readMemory(0x00010404u, &count, sizeof(count));
+            return count;
+        };
+        iop.vblankStarted(eeField);
+        iop.runEeCycles(eeField); // the wait that began before the first report
+        const uint32_t base = wakes();
+        for (uint32_t i = 0u; i < 2000u; ++i)
+        {
+            iop.vblankStarted(eeField);
+            iop.runEeCycles(8000u);
+            const uint32_t early = wakes();
+            iop.runEeCycles(eeField - 8000u);
+            if (!expect(early == base + 1u + i && wakes() == early, "A thread did not wake once at the start of the EE's field")) return 1;
+        }
+
+        // A call of more than a field: the IOP waits for one field, not for all of it.
+        const uint64_t beforeLong = clock();
+        writeVblankSchedulingIrx(host, 0x100u, 4u, true);
+        if (!expect(iop.loadModuleBuffer(0x100u).startResult == 0, "Slow VBlank IRX did not start")) return 1;
+        const uint64_t afterLong = clock();
+        if (!expect(afterLong > beforeLong + iopField, "Three waits for the vertical blank took less than a field")) return 1;
+        iop.runEeCycles(8u * (iopField + 100u));
+        if (!expect(clock() == afterLong + 100u, "After a long call the IOP stood still for another time than one field")) return 1;
+    }
+
+    {
+        // A call as on the console: it only starts, and the IOP works on it while the EE's clock goes on. Both clocks stay together
+        // however long it takes, everything else on the IOP goes on, and the next call for the same thread waits for its turn.
+        constexpr uint64_t eeField = 4915299u;
+        iop.reset();
+        host.sent.clear();
+        writeSlowServerIrx(host, 0x100u);
+        if (!expect(iop.loadModuleBuffer(0x100u).startResult == 2 && iop.canBindRpc(slowServerSid), "Slow server IRX did not start")) return 1;
+        uint64_t ee = iop.debugSnapshot().emulatorCycles * 8u;
+        iop.runEeCycles(ee); // the EE catches up with the module's start
+        const auto counted = [&iop]
+        {
+            uint32_t count = 0u;
+            (void)iop.readMemory(0x00010404u, &count, sizeof(count));
+            return count;
+        };
+        const auto call = [&](uint32_t function, uint32_t receive, uint32_t id)
+        {
+            const uint32_t argument = 0xA0000000u + function;
+            RpcRequest request{};
+            request.sid = slowServerSid; request.function = function;
+            request.send = {0u, sizeof(argument)}; request.receive = {receive, 12u};
+            return iop.writeMemory(0x00010680u, &argument, sizeof(argument)) &&
+                   iop.startRpcFromIopBuffer(request, 0x00010680u, {48u, 0u, 0x80000008u, 0u, 0u, id});
+        };
+        std::memset(host.guest.data() + 0x900u, 0xA5, 0x40u);
+        iop.vblankStarted(eeField, 0u);
+        const uint32_t base = counted();
+        const uint64_t before = iop.debugSnapshot().emulatorCycles;
+        if (!expect(call(5u, 0x900u, 71u) && call(2u, 0x920u, 72u), "A call was not taken")) return 1;
+        uint32_t untouched = 0u;
+        std::memcpy(&untouched, host.guest.data() + 0x900u, sizeof(untouched));
+        if (!expect(iop.debugSnapshot().emulatorCycles == before && host.sent.empty() && untouched == 0xA5A5A5A5u,
+                    "A call ran before the EE's clock went on")) return 1;
+        uint64_t now = 0u;
+        const auto runTo = [&](uint64_t to) { iop.runEeCycles(to - now); now = to; };
+        for (uint32_t field = 1u; field <= 20u; ++field)
+        {
+            // The EE reports the start of a field late and never at the same place. The IOP does not depend on that.
+            const uint64_t start = field * eeField, late = (field * 7919u) % 6000u;
+            runTo(start + late);
+            iop.vblankStarted(eeField, late);
+            runTo(start + 8000u);
+            const uint64_t behind = 8u * before + now - 8u * iop.debugSnapshot().emulatorCycles;
+            if (!expect(behind < 256u, "The clocks of the two processors went apart")) return 1; // the IOP follows in steps
+            if (!expect(counted() - base == field, "Not one wake for each field, right after its start")) return 1;
+            if (!expect(host.sent.size() == (field >= 7u ? 2u : field >= 5u ? 1u : 0u), "An answer came at the wrong time")) return 1;
+        }
+        std::array<uint32_t, 3> first{}, second{};
+        std::memcpy(first.data(), host.guest.data() + 0x900u, sizeof(first));
+        std::memcpy(second.data(), host.guest.data() + 0x920u, sizeof(second));
+        if (!expect(host.sent.size() == 2u && host.sent[0][5] == 71u && host.sent[1][5] == 72u && host.sent[0][2] == 0x80000008u,
+                    "The answers did not come one after the other with the numbers of their calls")) return 1;
+        if (!expect(first[1] - base == 5u && second[1] - base == 7u, "The second call did not wait for the first one")) return 1;
+
+        // A handler that ends without returning gives no answer. The EE waits for ever, as it would on the console.
+        iop.reset();
+        host.sent.clear(); host.logs.clear();
+        writeBlockingRpcIrx(host, 0x100u, true, true, 8u);
+        if (!expect(iop.loadModuleBuffer(0x100u).startResult == 2, "Tail-exit RPC fixture did not start")) return 1;
+        RpcRequest request{};
+        request.sid = blockingRpcSid;
+        if (!expect(iop.startRpcFromIopBuffer(request, 0u, {48u, 0u, 0x80000008u}), "The call was not taken")) return 1;
+        iop.runEeCycles(8u * 1'000'000u);
+        if (!expect(host.sent.empty() && std::any_of(host.logs.begin(), host.logs.end(),
+                        [](const std::string &line) { return line.find("rpc-call-failed") != std::string::npos; }),
+                    "A handler that did not return gave an answer, or nobody said so")) return 1;
+        request.sid = 0x12345678u;
+        if (!expect(!iop.startRpcFromIopBuffer(request, 0u, {}), "A call for a server that does not exist was taken")) return 1;
+    }
+
+    {
+        // Two servers at once, a module start beside the EE, and a reset and the end of the program in the middle of calls.
+        constexpr uint64_t eeField = 4915299u;
+        struct Clock
+        {
+            IopSubsystem &iop;
+            uint64_t field = 0u;
+            void toField(uint64_t last)
+            {
+                for (; field < last; ++field)
+                {
+                    iop.runEeCycles(eeField - (field == 0u ? 0u : 8000u));
+                    iop.vblankStarted(eeField, 0u);
+                    iop.runEeCycles(8000u);
+                }
+            }
+        };
+        const auto call = [](IopSubsystem &target, uint32_t sid, uint32_t fields, uint32_t receive, uint32_t id)
+        {
+            RpcRequest request{};
+            request.sid = sid; request.function = fields; request.receive = {receive, 12u};
+            return target.startRpcFromIopBuffer(request, 0u, {48u, 0u, 0x80000008u, 0u, 0u, id});
+        };
+        const auto startServers = [&](IopSubsystem &target)
+        {
+            writeSlowServerIrx(host, 0x100u, true);
+            const bool started = target.loadModuleBuffer(0x100u).startResult == 2 && target.canBindRpc(slowServerSid) && target.canBindRpc(secondServerSid);
+            target.runEeCycles(target.debugSnapshot().emulatorCycles * 8u);
+            target.vblankStarted(eeField, 0u);
+            host.sent.clear();
+            return started;
+        };
+        iop.reset();
+        if (!expect(startServers(iop), "Two slow servers did not start")) return 1;
+        Clock clock{iop};
+        // Five fields and then one for the first server, two for the second: all three calls come in one moment.
+        if (!expect(call(iop, slowServerSid, 5u, 0x900u, 1u) && call(iop, secondServerSid, 2u, 0x920u, 2u) && call(iop, slowServerSid, 1u, 0x940u, 3u),
+                    "A call was not taken")) return 1;
+        const std::array<size_t, 7> answers{0u, 0u, 1u, 1u, 1u, 2u, 3u};
+        for (uint64_t field = 1u; field < answers.size(); ++field)
+        {
+            clock.toField(field);
+            if (!expect(host.sent.size() == answers[field], "Two servers did not work side by side, or one took two calls at once")) return 1;
+        }
+        if (!expect(host.sent[0][5] == 2u && host.sent[1][5] == 1u && host.sent[2][5] == 3u, "The answers came in another order")) return 1;
+
+        host.sent.clear();
+        if (!expect(call(iop, slowServerSid, 4u, 0x900u, 4u), "A call was not taken")) return 1;
+        clock.toField(clock.field + 2u);
+        if (!expect(iop.rpcRunning(slowServerSid) && !iop.rpcRunning(secondServerSid), "The running call was not known")) return 1;
+        iop.reset();
+        Clock afterReset{iop};
+        afterReset.toField(6u);
+        if (!expect(!iop.rpcRunning(slowServerSid) && host.sent.empty(), "A call from before a reset went on")) return 1;
+
+        // The start function waits for three vertical blanks. The answer comes when it has returned, and the EE's clock never stood still.
+        iop.reset();
+        writeVblankSchedulingIrx(host, 0x100u, 4u, true);
+        std::vector<uint8_t> image(host.guest.begin() + 0x100, host.guest.begin() + 0x800);
+        std::memset(host.guest.data() + 0x900u, 0xA5, 8u);
+        if (!expect(iop.writeMemory(0x80000u, image.data(), image.size()), "No room for the module's image")) return 1;
+        iop.vblankStarted(eeField, 0u);
+        Clock starting{iop};
+        if (!expect(iop.startModuleIopBuffer(0x80000u, "one", 4u, {0x900u, 8u}, {48u, 0u, 0x80000008u, 0u, 0u, 7u}), "A module start was not taken")) return 1;
+        starting.toField(2u);
+        if (!expect(host.sent.empty(), "A module start was answered before its start function had returned")) return 1;
+        starting.toField(3u);
+        std::array<int32_t, 2> result{};
+        std::memcpy(result.data(), host.guest.data() + 0x900u, sizeof(result));
+        if (!expect(host.sent.size() == 1u && host.sent[0][5] == 7u && result[0] > 0 && result[1] == 0, "A module start had no answer or a wrong one")) return 1;
+        std::fill(image.begin(), image.end(), uint8_t{0x55});
+        (void)iop.writeMemory(0x90000u, image.data(), image.size());
+        (void)iop.startModuleIopBuffer(0x90000u, nullptr, 0u, {0x900u, 8u}, {48u, 0u, 0x80000008u, 0u, 0u, 8u});
+        starting.toField(4u);
+        std::memcpy(result.data(), host.guest.data() + 0x900u, sizeof(result));
+        if (!expect(host.sent.size() == 2u && host.sent[1][5] == 8u && result[0] < 0, "What is no module had no answer with an error")) return 1;
+
+        host.sent.clear();
+        {
+            IopSubsystem closed(host);
+            if (!expect(startServers(closed) && call(closed, slowServerSid, 9u, 0x900u, 1u) && call(closed, slowServerSid, 9u, 0x920u, 2u) &&
+                            call(closed, secondServerSid, 9u, 0x940u, 3u), "A call was not taken")) return 1;
+            Clock{closed}.toField(3u);
+        }
+        if (!expect(host.sent.empty(), "A call was answered after the end")) return 1;
+        iop.reset();
+    }
 
     iop.reset();
     host.logs.clear();

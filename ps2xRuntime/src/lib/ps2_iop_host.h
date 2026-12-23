@@ -93,6 +93,9 @@ private:
 
     bool guestRange(uint32_t address, size_t size, uint8_t *&begin) const;
 
+    // The memory of the call that is being served, or that with which the EE runs: what the IOP does by itself belongs to no call.
+    [[nodiscard]] uint8_t *guestMemory() const;
+
     PS2Runtime &m_runtime;
     std::recursive_mutex m_callMutex;
     R5900Context *m_activeContext = nullptr;

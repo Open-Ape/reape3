@@ -1,80 +1,95 @@
+# A fresh clone has to build with GCC, clang and Microsoft's compiler, and the tests that need no game file have to pass.
+# The translated game is not in this repository, so nothing here runs it. ps2xStudio is left out: it fetches libraries from
+# branches that move, and nothing else needs it.
 name: build
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  linux-gcc-clang:
-    strategy:
-      fail-fast: false
-      matrix:
-        compiler: [gcc, clang]
-
-    name: linux-${{ matrix.compiler }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          submodules: recursive
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build libgl-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev pkg-config libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev
-
-      - name: Configure
-        run: |
-          if [ "${{ matrix.compiler }}" = "gcc" ]; then
-            export CC=gcc
-            export CXX=g++
-          else
-            export CC=clang
-            export CXX=clang++
-          fi
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-msse4.1 -DCMAKE_CXX_FLAGS=-msse4.1
-
-      - name: Build
-        run: cmake --build build --config Release
-
-      - name: Tests
-        run: ./build/ps2xTest/ps2x_tests
-
-  windows-msvc:
+  linux:
+    name: Linux, ${{ matrix.compiler }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            arch: x64
-            target_arch: x86_64
-    
-    name: windows-msvc-${{ matrix.target_arch }}
-    runs-on: ${{ matrix.os }}
+          - { compiler: GCC, cc: gcc, cxx: g++ }
+          - { compiler: clang, cc: clang, cxx: clang++ }
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
     steps:
-      - uses: actions/checkout@v6
-        with:
-          submodules: recursive
-      
-      - uses: lukka/get-cmake@latest
+      - uses: actions/checkout@v7
 
-      - uses: TheMrMilchmann/setup-msvc-dev@v4
+      - name: Install libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config libgl-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev
+
+      # raylib, Dear ImGui and the other libraries that CMake fetches. CMake refuses that folder when another generator or
+      # Visual Studio made it, so it is kept for one version of the machine only.
+      - name: Version of the machine
+        run: echo "MACHINE=$ImageOS-$ImageVersion" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v6
         with:
-          arch: ${{ matrix.arch }}
+          path: build/_deps
+          key: deps-${{ env.MACHINE }}-${{ matrix.cc }}-${{ hashFiles('**/CMakeLists.txt') }}
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DPS2X_BUILD_STUDIO=OFF -DPS2X_IOP_BUILD_TESTS=ON -DCMAKE_C_FLAGS=-msse4.1 -DCMAKE_CXX_FLAGS=-msse4.1
 
       - name: Build
-        shell: cmd
-        run: |
-          cmake -B build
-          cmake --build build --config Release
+        run: cmake --build build
 
-      - name: Tests
-        shell: cmd
-        run: |
-          .\build\ps2xTest\Release\ps2x_tests.exe
-      - name: Upload artifact
-        uses: actions/upload-artifact@v6
+      - name: Unit tests
+        run: ./build/ps2xTest/ps2x_tests
+
+      - name: Regression tests
+        run: ctest --test-dir build/ps2xTest --output-on-failure --timeout 600 --no-tests=error
+
+      - name: Tests of the second processor
+        run: ctest --test-dir build/ps2xIOP --output-on-failure --timeout 600 --no-tests=error
+
+  windows:
+    name: Windows, MSVC
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: lukka/get-cmake@latest
+
+      - name: Version of the machine
+        run: echo "MACHINE=$env:ImageOS-$env:ImageVersion" >> $env:GITHUB_ENV
+
+      - uses: actions/cache@v6
         with:
-          name: PS2Recomp - Windows
-          path: |
-            build/ps2xAnalyzer/Release/*.exe
-            build/ps2xRecomp/Release/*.exe
-            build/ps2xTest/Release/*.exe
+          path: build/_deps
+          key: deps-${{ env.MACHINE }}-${{ hashFiles('**/CMakeLists.txt') }}
+
+      - name: Configure
+        run: cmake -S . -B build -A x64 -DPS2X_BUILD_STUDIO=OFF -DPS2X_IOP_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Unit tests
+        run: .\build\ps2xTest\Release\ps2x_tests.exe
+
+      - name: Regression tests
+        run: ctest --test-dir build/ps2xTest -C Release --output-on-failure --timeout 600 --no-tests=error
+
+      - name: Tests of the second processor
+        run: ctest --test-dir build/ps2xIOP -C Release --output-on-failure --timeout 600 --no-tests=error

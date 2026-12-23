@@ -29,6 +29,12 @@ static inline int16_t IMM15(uint32_t i)
 
 #endif
 
+// PS2X_VU_EXACT: which vector units calculate with the console's bits (ps2_exact_simd.h). [0] = VU0, [1] = VU1.
+// "1" = both, "vu0", "vu1". The other form is SSE's arithmetic as before: exponent 255 is limited to 7F7FFFFF, results
+// differ in the last bits and 7F7FFFFF is the largest number. VU0 works for the game's logic, VU1 only draws.
+extern bool g_ps2VuExact[2];
+#define PS2X_VU_EXACT_HERE (g_ps2VuExact[m_unit == Unit::VU1]) // in the methods of VU1Interpreter
+
 // VU operand normalisation (denormals -> signed zero, Inf/NaN -> signed max finite), inline for the hot upper paths.
 // Same bits as VU1Interpreter::normalizeOperand, which forwards here. Idempotent: normalising twice changes nothing.
 static inline float vuNormalizeOperand(float value)

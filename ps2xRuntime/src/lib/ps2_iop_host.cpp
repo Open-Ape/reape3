@@ -135,12 +135,18 @@ PS2IopHostAdapter::CallScope PS2IopHostAdapter::enterCall(R5900Context *context,
     return CallScope(*this, context, rdram);
 }
 
+uint8_t *PS2IopHostAdapter::guestMemory() const
+{
+    if (m_activeRdram)
+        return m_activeRdram;
+    uint8_t *const running = m_runtime.eeScheduler().rdram();
+    return running ? running : m_runtime.memory().getRDRAM();
+}
+
 bool PS2IopHostAdapter::guestRange(uint32_t address, size_t size, uint8_t *&begin) const
 {
     begin = nullptr;
-    uint8_t *const rdram = m_activeRdram
-                               ? m_activeRdram
-                               : m_runtime.memory().getRDRAM();
+    uint8_t *const rdram = guestMemory();
     if (!rdram)
     {
         return false;
@@ -195,7 +201,7 @@ bool PS2IopHostAdapter::writeGuest(uint32_t address, const void *source, size_t 
     }
     if (size != 0)
     {
-        uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
+        uint8_t *const rdram = guestMemory();
         ps2TraceGuestRangeWrite(rdram, address, static_cast<uint32_t>(size), "IopHost::writeGuest", nullptr);
         // PS2X_DUMP_IOP_WRITES=<file> (diagnostic): append every IOP -> EE write of at least 256 bytes made after
         // PS2X_DUMP_IOP_WRITES_AFTER seconds as {u32 address, u32 size, bytes}; this is the file data the game loads.
@@ -247,7 +253,7 @@ bool PS2IopHostAdapter::zeroGuest(uint32_t address, size_t size)
     }
     if (size != 0)
     {
-        uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
+        uint8_t *const rdram = guestMemory();
         ps2TraceGuestRangeWrite(rdram, address, static_cast<uint32_t>(size), "IopHost::zeroGuest", nullptr);
         if (const uint32_t watched = address & 0x1FFFFFFFu;
             watched + size > g_ps2WriteWatchLo && watched < g_ps2WriteWatchHi)
@@ -296,9 +302,7 @@ bool PS2IopHostAdapter::normalizeIopAddress(uint32_t address, uint32_t &normaliz
 
 uint32_t PS2IopHostAdapter::allocateIopHandle(ps2x::iop::IopHandleKind kind)
 {
-    uint8_t *const rdram = m_activeRdram
-                               ? m_activeRdram
-                               : m_runtime.memory().getRDRAM();
+    uint8_t *const rdram = guestMemory();
     if (!rdram)
     {
         return 0;
@@ -606,9 +610,7 @@ bool PS2IopHostAdapter::sendSifCommand(uint32_t commandId,
                                        const void *packet,
                                        size_t packetSize)
 {
-    uint8_t *const rdram = m_activeRdram
-                               ? m_activeRdram
-                               : m_runtime.memory().getRDRAM();
+    uint8_t *const rdram = guestMemory();
     return ps2_stubs::dispatchSifCommand(rdram,
                                          &m_runtime,
                                          commandId,

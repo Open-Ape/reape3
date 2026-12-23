@@ -3,7 +3,9 @@
 
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <fmt/format.h>
 
 namespace ps2recomp::codegen
@@ -23,6 +25,13 @@ namespace ps2recomp::codegen
         literal += 'f';
         return literal;
     }
+
+    // ctx->pc holds the address of the instruction that runs, but only where something can see it: a call into the
+    // runtime, a way out of the function, and the complete path of a load or store (an address error, a diagnostic).
+    // For an instruction that has no other way than the last one this returns its code with the address handed to
+    // that path (READ32(a) becomes READ32_AT(pc, a), in a delay slot READ32_DS(pc, branch pc, a)); it needs no store of
+    // ctx->pc before it. Returns nothing for every other instruction, and for code this function does not know.
+    std::optional<std::string> withoutPcStore(std::string_view code, uint32_t pc, std::optional<uint32_t> branchPc = std::nullopt);
 
     inline std::string vuMaskExpr(uint8_t dest_mask)
     {

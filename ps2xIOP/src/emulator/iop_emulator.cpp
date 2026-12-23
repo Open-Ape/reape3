@@ -24,6 +24,8 @@
 #include <array>
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
+#include <functional>
 #include <map>
 #include <limits>
 #include <optional>
@@ -151,6 +153,7 @@ namespace ps2x::iop::detail
             pendingGuestCallbacks.clear();
             pendingSifDmaCompletions.clear();
             pendingThreadAlarms.clear();
+            startedThreads.clear();
             activeThreadAlarm.reset();
             activeThreadAlarmCancelled = false;
             nextThreadAlarmSequence = 1u;
@@ -158,12 +161,13 @@ namespace ps2x::iop::detail
             nextModuleId = 1;
             moduleCursor = kModuleLoadBase;
             totalCycles = 0;
+            eeCycles = 0;
+            vblank.reset();
             totalInstructions = 0;
             threadTraceCount = 0u;
             sifDmaTraceCount = 0u;
             iopPcTraceCount = 0u;
             nextThreadTrace = 1000000u;
-            eeCycleCarry = 0;
             activeCpu = nullptr;
             lastError.clear();
             servicingDmaInterrupts = false;
@@ -660,6 +664,71 @@ namespace ps2x::iop::detail
             return callFunction(address, a0, a1, a2, a3, gp, instructionBudget);
         }
 
+        // A thread whose end somebody waits for: a call from the EE that runs beside it.
+        struct StartedThread
+        {
+            int id = 0;
+            const char *what = "";
+            std::function<void(std::optional<uint32_t>)> ended;
+        };
+
+        bool startRpcFunction(uint32_t address, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t gp,
+                              uint32_t borrowedStackTop, std::function<void(std::optional<uint32_t>)> ended) override
+        {
+            return watchThread(kernel.createRpcCallThread(address, gp, a0, a1, a2, a3, borrowedStackTop), "rpc-call", address, std::move(ended));
+        }
+
+        bool watchThread(int id, const char *what, uint32_t entry, std::function<void(std::optional<uint32_t>)> ended)
+        {
+            if (id == 0)
+            {
+                logDropped(what, entry);
+                return false;
+            }
+            startedThreads.push_back({id, what, std::move(ended)});
+            return true;
+        }
+
+        void logDropped(const char *what, uint32_t entry)
+        {
+            std::ostringstream out;
+            out << "[IOP:" << what << "-dropped] entry=0x" << std::hex << entry << " reason=no-stack maxFree=0x" << memory.maxFreeMemory();
+            log(LogLevel::Error, out.str());
+        }
+
+        // After every time slice: a thread that has returned gives its result to whoever started it.
+        void finishStartedThreads()
+        {
+            for (size_t i = 0u; i < startedThreads.size();)
+            {
+                const IopThread *thread = kernel.findThread(startedThreads[i].id);
+                if (thread && thread->state != IopThreadState::Dormant && thread->state != IopThreadState::Dead)
+                {
+                    ++i;
+                    continue;
+                }
+                const StartedThread started = std::move(startedThreads[i]);
+                startedThreads.erase(startedThreads.begin() + static_cast<std::ptrdiff_t>(i));
+                std::optional<uint32_t> result;
+                if (thread && !thread->exitedExplicitly && thread->cpu.pc == kThreadReturnSentinel)
+                {
+                    result = thread->cpu.gpr[2];
+                    kernel.releaseModuleStartThread(started.id);
+                }
+                else // a fault, ExitThread or the end of its module is not a returned value; its storage stays until reset
+                {
+                    std::ostringstream out;
+                    out << "[IOP:" << started.what << "-failed] thread=" << started.id << " ended without returning";
+                    if (thread)
+                        out << " entry=0x" << std::hex << thread->entry << " pc=0x" << thread->cpu.pc << " ra=0x" << thread->cpu.gpr[31];
+                    log(LogLevel::Error, out.str());
+                    kernel.suspendModuleStartThread(started.id);
+                }
+                started.ended(result); // may start the next one
+                i = 0u;
+            }
+        }
+
         std::optional<uint32_t> executeRpcFunction(uint32_t address,
             uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t gp, uint32_t borrowedStackTop) override
         {
@@ -838,20 +907,39 @@ namespace ps2x::iop::detail
             return next;
         }
 
-        void runCycles(uint64_t cycles) noexcept
+        // Commands and latched IRQs have no queue deadline and must enter the normal pump.
+        bool pumpDue() const noexcept
+        {
+            constexpr uint32_t irqMask = (1u << 3) | (1u << IopSio2::kIrq);
+            return rpc.hasPendingCommands() ||
+                (memory.interruptControl() && (memory.interruptStatus() & memory.interruptMask() & irqMask));
+        }
+
+        bool runCycles(uint64_t cycles) noexcept
         {
             const uint64_t target = totalCycles + cycles;
             // The loop services [totalCycles, target). An event exactly at
-            // target belongs to the next slice. Commands and latched IRQs
-            // have no queue deadline and must still enter the normal pump.
-            constexpr uint32_t irqMask = (1u << 3) | (1u << IopSio2::kIrq);
-            if (target > totalCycles && target <= nextIdleEvent() && !rpc.hasPendingCommands() &&
-                !(memory.interruptControl() && (memory.interruptStatus() & memory.interruptMask() & irqMask)))
+            // target belongs to the next slice.
+            if (target > totalCycles && target <= nextIdleEvent() && !pumpDue())
             {
                 totalCycles = target;
-                return;
+                return true;
             }
             runUntil(target);
+            return cycles == 0u;
+        }
+
+        // Runs the IOP up to a moment of the EE's clock. True: only its clock moved. Nothing happens when it is there already, is
+        // ahead of it after a call that ran to its end at once, or when it is the IOP itself that asks.
+        bool followEe(uint64_t eeCycle) noexcept
+        {
+            const uint64_t target = eeCycle / kEeCyclesPerIopCycle;
+            if (followingEe || target <= totalCycles)
+                return true;
+            followingEe = true;
+            const bool quiet = runCycles(target - totalCycles);
+            followingEe = false;
+            return quiet;
         }
 
         void runUntil(uint64_t target) noexcept
@@ -891,6 +979,8 @@ namespace ps2x::iop::detail
                         log(LogLevel::Debug,out.str());
                     }
                     kernel.endTimeslice(*next, kThreadReturnSentinel);
+                    if (!startedThreads.empty())
+                        finishStartedThreads();
                     if (totalCycles == before)
                         ++totalCycles;
                 }
@@ -916,10 +1006,7 @@ namespace ps2x::iop::detail
             if (loader == 0)
             {
                 // Never fall back to a non-blocking CPU, but never drop a call silently either.
-                std::ostringstream dropped;
-                dropped << (rpcCall ? "[IOP:rpc-call-dropped] entry=0x" : "[IOP:module-start-dropped] entry=0x")
-                        << std::hex << entry << " reason=no-stack maxFree=0x" << memory.maxFreeMemory();
-                log(LogLevel::Error, dropped.str());
+                logDropped(rpcCall ? "rpc-call" : "module-start", entry);
                 return std::nullopt;
             }
             struct LoaderScope
@@ -989,7 +1076,24 @@ namespace ps2x::iop::detail
 
         ModuleLoadResult loadImage(std::string path, std::span<const uint8_t> image, const void *arguments, uint32_t argumentSize)
         {
-            ModuleLoadResult result{true, -1, -1};
+            uint32_t args = 0u;
+            const auto module = placeImage(std::move(path), image, arguments, argumentSize, args);
+            return module ? imageStarted(*module, runModuleStart(module->entry, argumentSize, args, module->gp)) : ModuleLoadResult{true, -1, -1};
+        }
+
+        // The same without waiting for the module's start function: `ended` gets the result when it has returned.
+        void startImage(std::string path, std::span<const uint8_t> image, const void *arguments, uint32_t argumentSize,
+                        std::function<void(const ModuleLoadResult &)> ended)
+        {
+            uint32_t args = 0u;
+            const auto module = placeImage(std::move(path), image, arguments, argumentSize, args);
+            if (!module || !watchThread(kernel.createModuleStartThread(module->entry, module->gp, argumentSize, args), "module-start", module->entry,
+                                        [this, module = *module, ended](std::optional<uint32_t> returned) { ended(imageStarted(module, returned)); }))
+                ended({true, -1, -1});
+        }
+
+        std::optional<Module> placeImage(std::string path, std::span<const uint8_t> image, const void *arguments, uint32_t argumentSize, uint32_t &args)
+        {
             const IopImageLoadResult loaded = IopModuleLoader::load(image, memory, moduleCursor);
             moduleCursor = loaded.nextModuleCursor;
             // PS2X_IOP_HEAP_GAP=0 (diagnostic): keep the heap out of the space above the modules, as before.
@@ -1002,12 +1106,12 @@ namespace ps2x::iop::detail
                     log(LogLevel::Error, "[IOP] rejected invalid/non-MIPS IRX ELF");
                 else if (loaded.error == IopImageLoadError::ArenaExhausted)
                     log(LogLevel::Error, "[IOP] module arena exhausted");
-                return result;
+                return std::nullopt;
             }
             if (!loaded.relocationsComplete)
             {
                 log(LogLevel::Error, "[IOP] rejected incomplete IRX relocation");
-                return result;
+                return std::nullopt;
             }
 
             Module module;
@@ -1020,7 +1124,7 @@ namespace ps2x::iop::detail
             module.entry = loaded.entry;
             module.gp = loaded.gp;
 
-            uint32_t args = 0u;
+            args = 0u;
             if (arguments && argumentSize)
             {
                 args = allocate(argumentSize + 1u, 16u);
@@ -1030,9 +1134,14 @@ namespace ps2x::iop::detail
                     write8(args + argumentSize, 0u);
                 }
             }
-            const auto returned = runModuleStart(module.entry, argumentSize, args, module.gp);
             // argv stays allocated: resident modules may keep pointers into it, and with heap hole reuse a
             // freed argv block would be handed to the next allocation. It is a few bytes per module load.
+            return module;
+        }
+
+        ModuleLoadResult imageStarted(Module module, std::optional<uint32_t> returned)
+        {
+            ModuleLoadResult result{true, -1, -1};
             if (!returned)
                 return result;
             const uint32_t startResult = *returned;
@@ -1131,6 +1240,7 @@ namespace ps2x::iop::detail
         std::multimap<uint64_t, ScheduledGuestCallback> pendingGuestCallbacks;
         std::multimap<uint64_t, ScheduledGuestCallback> pendingSifDmaCompletions;
         std::multimap<uint64_t, ThreadAlarm> pendingThreadAlarms;
+        std::vector<StartedThread> startedThreads;
         std::optional<ScheduledGuestCallback> activeThreadAlarm;
         uint64_t nextThreadAlarmSequence = 1u;
         bool activeThreadAlarmCancelled = false;
@@ -1138,13 +1248,14 @@ namespace ps2x::iop::detail
         uint32_t nextModuleId = 1;
         uint32_t moduleCursor = kModuleLoadBase;
         uint64_t totalCycles = 0;
+        uint64_t eeCycles = 0;      // where the EE's clock stands
+        bool followingEe = false;   // inside followEe()
         uint64_t lastAudioFlush = 0;
         uint64_t totalInstructions = 0;
         uint32_t threadTraceCount = 0u;
         uint32_t sifDmaTraceCount = 0u;
         uint32_t iopPcTraceCount = 0u;
         uint64_t nextThreadTrace = 1000000u;
-        uint64_t eeCycleCarry = 0;
         CpuState *activeCpu = nullptr;
         std::string lastError;
         bool servicingDmaInterrupts = false;
@@ -1176,42 +1287,109 @@ namespace ps2x::iop::detail
 
     ModuleLoadResult IopEmulator::loadModule(std::string_view path, const void *arguments, uint32_t argumentSize)
     {
+        (void)m_impl->followEe(m_impl->eeCycles);
         return m_impl->loadModule(path, arguments, argumentSize);
     }
 
     ModuleLoadResult IopEmulator::loadModuleBuffer(uint32_t guestAddress, const void *arguments, uint32_t argumentSize)
     {
+        (void)m_impl->followEe(m_impl->eeCycles);
         return m_impl->loadModuleBuffer(guestAddress, arguments, argumentSize);
     }
 
     bool IopEmulator::stopModule(int32_t moduleId, int32_t *result)
     {
+        (void)m_impl->followEe(m_impl->eeCycles);
         return m_impl->stopModule(moduleId, result);
     }
 
-    void IopEmulator::runEeCycles(uint64_t eeCycles) noexcept
+    uint64_t IopEmulator::quietEeCycles() const noexcept
     {
-        const uint64_t total = m_impl->eeCycleCarry + eeCycles;
-        const uint64_t iopCycles = total / 8u;
-        m_impl->eeCycleCarry = total % 8u;
-        if (iopCycles)
-            m_impl->runCycles(iopCycles);
+        // Something can only happen at a step. The first one comes after the last whole step that ends before the next thing is
+        // due: a thread, a timer, an interrupt, or the sound that is handed over.
+        const uint64_t now = m_impl->eeCycles;
+        uint64_t last = now / kEeCyclesPerStep;
+        if (!m_impl->pumpDue() && m_impl->totalCycles >= m_impl->lastAudioFlush)
+        {
+            const uint64_t free = std::min(m_impl->nextIdleEvent(), m_impl->lastAudioFlush + kAudioFlushCycles - 1u);
+            last = std::max(last, free * kEeCyclesPerIopCycle / kEeCyclesPerStep);
+        }
+        return (last + 1u) * kEeCyclesPerStep - now - 1u;
+    }
+
+    bool IopEmulator::runEeCycles(uint64_t eeCycles) noexcept
+    {
+        // A call that the EE makes the old way runs to its end at once (handleRpc, loadModule; the calls of a game's own SIF library
+        // are started and run beside it). The IOP's clock is then ahead by what the call took, and it waits until the EE has caught
+        // up, but for no more than one field, because the pad and the sound have to go on.
+        const uint64_t ahead = (m_impl->totalCycles - std::min(m_impl->totalCycles, kVblankPeriodCycles)) * kEeCyclesPerIopCycle;
+        if (ahead > m_impl->eeCycles)
+            m_impl->eeCycles = ahead + m_impl->eeCycles % kEeCyclesPerIopCycle;
+        const uint64_t step = m_impl->eeCycles / kEeCyclesPerStep;
+        m_impl->eeCycles += eeCycles;
+        if (m_impl->eeCycles / kEeCyclesPerStep == step)
+            return true;
+        bool quiet = m_impl->followEe(m_impl->eeCycles / kEeCyclesPerStep * kEeCyclesPerStep);
         // Hand the SPU2 output to the host about every 5 ms of emulated time (256 samples).
-        if (m_impl->totalCycles - m_impl->lastAudioFlush >= 256u * 768u || m_impl->totalCycles < m_impl->lastAudioFlush)
+        if (m_impl->totalCycles - m_impl->lastAudioFlush >= kAudioFlushCycles || m_impl->totalCycles < m_impl->lastAudioFlush)
         {
             m_impl->lastAudioFlush = m_impl->totalCycles;
             m_impl->spu2.flush();
+            quiet = false;
         }
+        return quiet;
+    }
+
+    void IopEmulator::vblankStarted(uint64_t eePeriodCycles, uint64_t eeCyclesAgo) noexcept
+    {
+        m_impl->vblank.fieldStarted(m_impl->eeCycles - std::min(m_impl->eeCycles, eeCyclesAgo), eePeriodCycles);
     }
 
     RpcResult IopEmulator::handleRpc(const RpcRequest &request)
     {
+        (void)m_impl->followEe(m_impl->eeCycles);
         return m_impl->rpc.handleRpc(request, *m_impl);
     }
 
     RpcResult IopEmulator::handleRpcFromIopBuffer(const RpcRequest &request, uint32_t source)
     {
+        (void)m_impl->followEe(m_impl->eeCycles);
         return m_impl->rpc.handleRpcFromIopBuffer(request, source, *m_impl);
+    }
+
+    bool IopEmulator::startRpcFromIopBuffer(const RpcRequest &request, uint32_t source, const CallEndPacket &end)
+    {
+        (void)m_impl->followEe(m_impl->eeCycles);
+        return m_impl->rpc.startRpc(request, source, end, *m_impl);
+    }
+
+    bool IopEmulator::startModuleIopBuffer(uint32_t address, const void *arguments, uint32_t argumentSize, GuestBuffer receive,
+                                           const CallEndPacket &end)
+    {
+        (void)m_impl->followEe(m_impl->eeCycles);
+        std::vector<uint8_t> image;
+        const bool read = IopModuleLoader::readElfFromIop(m_impl->memory, address, image);
+        const auto ended = [impl = m_impl.get(), receive, end](const ModuleLoadResult &loaded)
+        {
+            const std::array<int32_t, 2> result{loaded.moduleId, loaded.startResult};
+            if (receive.size != 0u)
+                (void)impl->host.writeGuest(receive.address, result.data(), std::min<uint32_t>(receive.size, sizeof(result)));
+            impl->rpc.sendEnd(end);
+        };
+        if (!read)
+        {
+            ended({true, -1, -1});
+            return true;
+        }
+        std::ostringstream tag;
+        tag << "iop-buffer@0x" << std::hex << address;
+        m_impl->startImage(tag.str(), image, arguments, argumentSize, ended);
+        return true;
+    }
+
+    bool IopEmulator::rpcRunning(uint32_t sid) const noexcept
+    {
+        return m_impl->rpc.callRunning(sid);
     }
 
     bool IopEmulator::hasRpcServer(uint32_t sid) const noexcept
@@ -1226,16 +1404,19 @@ namespace ps2x::iop::detail
 
     bool IopEmulator::receiveSifCommand(const void *packet, size_t size)
     {
+        (void)m_impl->followEe(m_impl->eeCycles);
         return m_impl->rpc.receiveCommand(packet, size);
     }
 
     uint32_t IopEmulator::allocateMemoryHigh(uint32_t size, uint32_t alignment)
     {
+        (void)m_impl->followEe(m_impl->eeCycles);
         return m_impl->memory.allocateHigh(size,alignment);
     }
 
     ModuleLoadResult IopEmulator::loadModuleIopBuffer(uint32_t address, const void *arguments, uint32_t argumentSize)
     {
+        (void)m_impl->followEe(m_impl->eeCycles);
         std::vector<uint8_t> image;
         if (!IopModuleLoader::readElfFromIop(m_impl->memory,address,image)) return {true,-1,-1};
         std::ostringstream tag;
@@ -1245,6 +1426,7 @@ namespace ps2x::iop::detail
 
     uint32_t IopEmulator::allocateMemory(uint32_t size, uint32_t alignment)
     {
+        (void)m_impl->followEe(m_impl->eeCycles);
         const uint32_t address = m_impl->memory.allocate(size, alignment);
         if (address == 0u && std::getenv("PS2X_SIF_DMA_TRACE") != nullptr)
         {
@@ -1262,23 +1444,27 @@ namespace ps2x::iop::detail
 
     bool IopEmulator::freeMemory(uint32_t address)
     {
+        (void)m_impl->followEe(m_impl->eeCycles);
         return m_impl->memory.freeAllocation(address);
     }
 
     bool IopEmulator::readMemory(uint32_t address, void *destination, size_t size) const
     {
+        (void)m_impl->followEe(m_impl->eeCycles);
         return isMemoryRange(address, size) &&
                m_impl->memory.readRam(address, destination, size);
     }
 
     bool IopEmulator::writeMemory(uint32_t address, const void *source, size_t size)
     {
+        (void)m_impl->followEe(m_impl->eeCycles);
         return isMemoryRange(address, size) &&
                m_impl->memory.writeRam(address, source, size);
     }
 
     bool IopEmulator::zeroMemory(uint32_t address, size_t size)
     {
+        (void)m_impl->followEe(m_impl->eeCycles);
         return isMemoryRange(address, size) &&
                m_impl->memory.zeroRam(address, size);
     }

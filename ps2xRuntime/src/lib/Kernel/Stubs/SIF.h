@@ -11,6 +11,8 @@ namespace ps2_stubs
     bool dispatchSifCommand(uint8_t *rdram, PS2Runtime *runtime, uint32_t commandId, const void *packet, size_t packetSize) noexcept;
     // Run only on the EE executor, at a scheduler dispatch boundary.
     void pumpRawSifCommands(uint8_t *rdram, PS2Runtime *runtime);
+    // The IOP has sent a packet since pumpRawSifCommands() looked last.
+    bool rawSifCommandWaits() noexcept;
     void sceSifCmdIntrHdlr(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void sceSifLoadModule(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void sceSifSendCmd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);

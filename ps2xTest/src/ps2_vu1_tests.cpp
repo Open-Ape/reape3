@@ -9,13 +9,18 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include <array>
+#include <bit>
 #include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <vector>
+
+extern bool g_ps2VuExact[2]; // ps2_vu1_core.cpp: VU0, VU1
 
 namespace
 {
@@ -943,6 +948,58 @@ void register_ps2_vu1_tests()
             }
         });
 
+        tc.Run("the arc tangents give the angles recorded on a console", [](TestCase &t)
+        {
+            // Recorded by ps2autotests (tests/vu/lower/efu). All four elements of an operand are listed, EATAN takes the third.
+            // The exact arithmetic has to give the same bits, the ordinary one may be four units in the last place away. Where a
+            // console gives an exponent of 255, the ordinary arithmetic stays below it and only the sign is compared.
+            struct Recorded
+            {
+                std::array<uint32_t, 4> operand;
+                uint32_t results[3];
+            };
+            constexpr uint8_t opcodes[3] = {0x7Du, 0x74u, 0x75u}; // EATAN, EATANxy, EATANxz
+            constexpr auto all = [](uint32_t bits) { return std::array<uint32_t, 4>{bits, bits, bits, bits}; };
+            constexpr Recorded recorded[] = {
+                {all(0x00000000u), {0x33E60000u, 0x7FC90FD7u, 0x7FC90FD7u}}, {all(0x80000000u), {0x33E60000u, 0xFFC90FD7u, 0xFFC90FD7u}},
+                {all(0x7FFFFFFFu), {0x3FC90FD9u, 0x3F490FDAu, 0x3F490FDAu}}, {all(0xFFFFFFFFu), {0x3FC90FD9u, 0x3F490FDAu, 0x3F490FDAu}},
+                {all(0x3FFFFFFFu), {0x3F8DB70Bu, 0x3F490FDAu, 0x3F490FDAu}}, {all(0x7F800001u), {0x3FC90FD9u, 0x3F490FDAu, 0x3F490FDAu}},
+                {all(0x00000001u), {0x33E60000u, 0x7FC90FD7u, 0x7FC90FD7u}}, {all(0x3F800000u), {0x3F490FDAu, 0x3F490FDAu, 0x3F490FDAu}},
+                {all(0xBF800000u), {0xFFC90FD7u, 0x3F490FDAu, 0x3F490FDAu}}, {all(0x00001337u), {0x33E60000u, 0x7FC90FD7u, 0x7FC90FD7u}},
+                {all(0xDEADBEEFu), {0x3FC90FD9u, 0x3F490FDAu, 0x3F490FDAu}}, {all(0x3FC90FDBu), {0x3F807F4Cu, 0x3F490FDAu, 0x3F490FDAu}},
+                {all(0x40490FDBu), {0x3FA19DC4u, 0x3F490FDAu, 0x3F490FDAu}}, {all(0x4096CBE4u), {0x3FAE4BE7u, 0x3F490FDAu, 0x3F490FDAu}},
+                {{0x3F800000u, 0x40000000u, 0x40400000u, 0x40800000u}, {0x3F9FE0BAu, 0x3F8DB70Bu, 0x3F9FE0BAu}},
+                {{0x40800000u, 0x40400000u, 0x40000000u, 0x3F800000u}, {0x3F8DB70Bu, 0x3F24BC7Du, 0x3EED6339u}}};
+            Vu1Fixture fx;
+            t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
+            const bool before = g_ps2VuExact[1];
+            for (const bool exact : {false, true})
+            {
+                uint32_t wrong = 0u;
+                g_ps2VuExact[1] = exact;
+                for (const Recorded &r : recorded)
+                    for (size_t i = 0u; i < std::size(opcodes); ++i)
+                    {
+                        const uint32_t console = r.results[i];
+                        std::memset(fx.code, 0, PS2_VU1_CODE_SIZE);
+                        writeVuInstructionPair(fx.code, 0u, makeVuLowerSpecial(opcodes[i], 1u, 0u, 0u, 2u), kVuUpperNop);
+                        writeVuInstructionPair(fx.code, 8u, makeVuLowerSpecial(0x7Bu, 0u), kVuUpperNop); // WAITP
+                        VU1Interpreter vu1;
+                        std::memcpy(vu1.state().vf[1], r.operand.data(), sizeof(r.operand));
+                        vu1.execute(fx.code, PS2_VU1_CODE_SIZE, fx.data, PS2_VU1_DATA_SIZE, fx.gs, &fx.mem, 0u, 0u, 0u, 55u);
+                        const uint32_t bits = std::bit_cast<uint32_t>(vu1.state().p);
+                        if (exact)
+                            wrong += bits != console;
+                        else if ((console & 0x7F800000u) == 0x7F800000u)
+                            wrong += ((bits ^ console) >> 31) != 0u || (bits & 0x7F800000u) < 0x7E000000u;
+                        else
+                            wrong += (console == 0x33E60000u ? std::fabs(vu1.state().p) > 3.0e-7f : bits - console + 4u > 8u); // the angle 0 is what is left of pi / 4
+                    }
+                t.Equals(wrong, 0u, exact ? "the exact arithmetic gives the console's bits" : "the ordinary arithmetic gives the same angles");
+            }
+            g_ps2VuExact[1] = before;
+        });
+
         tc.Run("E and enabled D/T stop with their architectural delay rules", [](TestCase &t)
         {
             Vu1Fixture fx;
@@ -1781,7 +1838,7 @@ void register_ps2_vu1_tests()
             vu1.state().vf[1][1] = std::numeric_limits<float>::min();
             vu1.state().vf[1][2] = -2.0f;
             vu1.state().vf[1][3] = 0.0f;
-            vu1.state().vf[2][0] = 2.0f;
+            vu1.state().vf[2][0] = 4.0f; // times 2 the exact arithmetic still has a number, with exponent 255
             vu1.state().vf[2][1] = 0.5f;
             vu1.state().vf[2][2] = 1.0f;
             vu1.state().vf[2][3] = 1.0f;
@@ -1794,8 +1851,8 @@ void register_ps2_vu1_tests()
                      "MUL should report x overflow, y underflow+zero, z sign and w zero");
             t.Equals(vu1.state().status, 0x3CFu,
                      "current and sticky status should summarize Z/S/U/O");
-            t.Equals(vu1.state().vf[3][0], std::numeric_limits<float>::max(),
-                     "overflow should clamp to the largest finite VU value");
+            t.Equals(std::bit_cast<uint32_t>(vu1.state().vf[3][0]), g_ps2VuExact[1] ? 0x7FFFFFFFu : 0x7F7FFFFFu,
+                     "overflow should clamp to the largest value: the console's, or the largest finite float");
             t.Equals(vu1.state().vf[3][1], 0.0f,
                      "underflow should flush to signed zero before writeback");
         });

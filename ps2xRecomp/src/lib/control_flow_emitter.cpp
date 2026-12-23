@@ -1,3 +1,4 @@
+#include "ps2recomp/codegen_helpers.h"
 #include "ps2recomp/Emitters/control_flow_emitter.h"
 
 #include "ps2recomp/control_flow_utils.h"
@@ -132,11 +133,19 @@ namespace ps2recomp
             return;
         }
 
-        m_ss << fmt::format("{}ctx->pc = 0x{:X}u;\n", indent, delayPc());
-        m_ss << fmt::format("{}ctx->in_delay_slot = true;\n", indent);
-        m_ss << fmt::format("{}ctx->branch_pc = 0x{:X}u;\n", indent, branchPc());
+        std::string code = delaySlotCode();
+        const std::optional<std::string> quiet = codegen::withoutPcStore(code, delayPc(), branchPc());
+        if (quiet)
+        {
+            code = *quiet;
+        }
+        else
+        {
+            m_ss << fmt::format("{}ctx->pc = 0x{:X}u;\n", indent, delayPc());
+            m_ss << fmt::format("{}ctx->in_delay_slot = true;\n", indent);
+            m_ss << fmt::format("{}ctx->branch_pc = 0x{:X}u;\n", indent, branchPc());
+        }
 
-        const std::string code = delaySlotCode();
         std::istringstream lines(code);
         std::string line;
         while (std::getline(lines, line))
@@ -147,7 +156,10 @@ namespace ps2recomp
             }
         }
 
-        m_ss << fmt::format("{}ctx->in_delay_slot = false;\n", indent);
+        if (!quiet)
+        {
+            m_ss << fmt::format("{}ctx->in_delay_slot = false;\n", indent);
+        }
     }
 
     void ControlFlowEmitter::emitResumeFromDelaySlotEntry()
@@ -308,6 +320,7 @@ namespace ps2recomp
         {
             m_ss << indent << "    ctx->pc = getRegU32(ctx, 31);\n";
         }
+        m_ss << indent << "    runtime->eeSync();\n";
         m_ss << indent << "    " << (isSyscall ? "ps2_syscalls::" : "ps2_stubs::")
              << handlerName << "(rdram, ctx, runtime);\n";
         m_ss << indent << "}\n";
@@ -560,7 +573,16 @@ namespace ps2recomp
     {
         (void)m_function;
         emitResumeFromDelaySlotEntry();
-        m_ss << fmt::format("    ctx->pc = 0x{:X}u;\n", branchPc());
+        // A jump or branch only looks at registers before every path of it stores where it goes. (One that can be entered
+        // at its delay slot has just compared ctx->pc and keeps the store.)
+        const bool registerJump = m_branchInst.opcode == OPCODE_SPECIAL &&
+                                  (m_branchInst.function == SPECIAL_JR || m_branchInst.function == SPECIAL_JALR);
+        const bool staticJump = m_branchInst.opcode == OPCODE_J || m_branchInst.opcode == OPCODE_JAL;
+        if (isInternalTarget(delayPc()) ||
+            (!staticJump && !m_branchInst.isBranch && !(registerJump && hasRealDelaySlot())))
+        {
+            m_ss << fmt::format("    ctx->pc = 0x{:X}u;\n", branchPc());
+        }
 
         if (m_branchInst.opcode == OPCODE_J || m_branchInst.opcode == OPCODE_JAL)
         {

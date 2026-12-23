@@ -1,4 +1,5 @@
 #include "iop_cdvd.h"
+#include "../../iop_external.h"
 
 #include "../core/iop_cpu.h"
 #include "../core/iop_kernel.h"
@@ -469,6 +470,35 @@ namespace ps2x::iop::detail
             return true;
         }
 
+        // The names and sizes in the folder come from the file system, not through the host, and they decide where
+        // the files of the virtual disc lie. A recording needs them.
+        void exchangeListing()
+        {
+            uint32_t count = static_cast<uint32_t>(nodes.size());
+            (void)ExternalValues::pass("listing", true, &count, sizeof(count));
+            nodes.resize(count);
+            for (size_t index = 0u; index < nodes.size(); ++index)
+            {
+                IsoNode &node = nodes[index];
+                std::string path = node.hostPath.string();
+                std::array<uint32_t, 5> numbers{static_cast<uint32_t>(node.parent), node.directory, node.size,
+                                                static_cast<uint32_t>(path.size()),
+                                                static_cast<uint32_t>(node.identifier.size())};
+                (void)ExternalValues::pass("entry", true, numbers.data(), sizeof(numbers));
+                path.resize(numbers[3]);
+                node.identifier.resize(numbers[4]);
+                (void)ExternalValues::pass("path", true, path.data(), path.size());
+                (void)ExternalValues::pass("name", true, node.identifier.data(), node.identifier.size());
+                node.hostPath = path;
+                node.parent = numbers[0];
+                node.directory = numbers[1] != 0u;
+                node.size = numbers[2];
+                node.children.clear();
+                if (index != 0u)
+                    nodes[node.parent].children.push_back(index);
+            }
+        }
+
         bool buildVirtualIso()
         {
             if (virtualIsoBuilt)
@@ -480,7 +510,8 @@ namespace ps2x::iop::detail
                 return false;
             const std::filesystem::path rootPath(rootValue);
             std::error_code error;
-            if (!std::filesystem::is_directory(rootPath, error) || error)
+            const bool isFolder = std::filesystem::is_directory(rootPath, error) && !error;
+            if (!ExternalValues::pass("folder", isFolder, nullptr, 0u))
                 return false;
 
             nodes.clear();
@@ -492,6 +523,8 @@ namespace ps2x::iop::detail
             nodes.push_back(std::move(root));
             if (!addDirectory(0u, rootPath))
                 return false;
+            if (ExternalValues::active)
+                exchangeListing();
 
             for (IsoNode &node : nodes)
             {

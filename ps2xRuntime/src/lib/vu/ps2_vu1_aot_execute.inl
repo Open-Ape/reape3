@@ -1,6 +1,18 @@
+// Included twice, with PS2X_AOT_EXACT 0 (SSE's arithmetic, as before) and 1 (the console's, PS2X_VU_EXACT).
+#if PS2X_AOT_EXACT
+#define PS2X_AOT_NAME(name) name##Exact
+#define aotFmac aotFmacExact
+#else
+#define PS2X_AOT_NAME(name) name
+#endif
+#define aotMax aotMaxOf<PS2X_AOT_EXACT>
+#define aotMin aotMinOf<PS2X_AOT_EXACT>
+#define aotAbs aotAbsOf<PS2X_AOT_EXACT>
+#define aotImmediate aotImmediateOf<PS2X_AOT_EXACT>
+
 // Local to execute(): the generated methods have private access without changing the
 // layout of VU1Interpreter or adding an entry point reachable from resume().
-struct Vu1AotKernel
+struct PS2X_AOT_NAME(Vu1AotKernel)
 {
     VU1Interpreter &v;
     VU1State &s;
@@ -137,6 +149,12 @@ struct Vu1AotKernel
 
     void divide(float numerator, float denominator)
     {
+        if (PS2X_AOT_EXACT)
+        {
+            const ps2x_exact::Scalar q = ps2x_exact::div(std::bit_cast<uint32_t>(numerator), std::bit_cast<uint32_t>(denominator));
+            v.queueQ(std::bit_cast<float>(q.bits), 7, (q.flags & ps2x_exact::kInvalid) ? 0x10u : (q.flags & ps2x_exact::kDivideByZero) ? 0x20u : 0u);
+            return;
+        }
         const float x = vuNormalizeOperand(numerator), y = vuNormalizeOperand(denominator);
         if (y == 0.0f)
         {
@@ -152,7 +170,10 @@ struct Vu1AotKernel
     {
         const float x = vuNormalizeOperand(numerator), y = vuNormalizeOperand(radicand);
         const float root = std::sqrt(std::fabs(y));
-        if (root == 0.0f)
+        if (PS2X_AOT_EXACT)
+            v.queueQ(std::bit_cast<float>(ps2x_exact::rsqrt(std::bit_cast<uint32_t>(numerator), std::bit_cast<uint32_t>(radicand)).bits), 13,
+                     y == 0.0f ? (x == 0.0f ? 0x10u : 0x20u) : y < 0.0f ? 0x10u : 0u);
+        else if (root == 0.0f)
         {
             const float maximum = std::numeric_limits<float>::max();
             v.queueQ(std::signbit(x) ? -maximum : maximum, 13, x == 0.0f ? 0x10u : 0x20u);
@@ -164,11 +185,18 @@ struct Vu1AotKernel
     void squareRoot(float value)
     {
         const float x = vuNormalizeOperand(value);
-        v.queueQ(std::sqrt(std::fabs(x)), 7, x < 0.0f ? 0x10u : 0u);
+        v.queueQ(PS2X_AOT_EXACT ? std::bit_cast<float>(ps2x_exact::sqrt(std::bit_cast<uint32_t>(value) & 0x7FFFFFFFu).bits) : std::sqrt(std::fabs(x)), 7, x < 0.0f ? 0x10u : 0u);
     }
 
     void reciprocalLength(const float *value)
     {
+        if (PS2X_AOT_EXACT)
+        {
+            uint32_t xyz[4];
+            std::memcpy(xyz, value, sizeof(xyz));
+            v.queueP(std::bit_cast<float>(ps2x_exact::efu::erleng(xyz)), 24);
+            return;
+        }
         const float x = vuNormalizeOperand(value[0]), y = vuNormalizeOperand(value[1]), z = vuNormalizeOperand(value[2]);
         const float length = std::sqrt(x * x + y * y + z * z);
         v.queueP(length != 0.0f ? 1.0f / length : length, 24);
@@ -200,7 +228,7 @@ struct Vu1AotKernel
 #include "ae3_vu1_aot.inc"
 };
 
-const auto runAot = [&]() -> bool {
+const auto PS2X_AOT_NAME(runAot) = [&]() -> bool {
     const bool vu0 = m_unit == Unit::VU0;
     if (!vu0 && (!aot || codeSize != 0x4000 || dataSize != 0x4000 || maxCycles < 65536u))
         return false;
@@ -218,7 +246,7 @@ const auto runAot = [&]() -> bool {
         if (!vu0AotRequested() || codeSize != 4096 || dataSize != 4096 || maxCycles < 4096u ||
             !memory || vuCode != memory->getVU0Code())
             return false;
-        image = Vu1AotKernel::identifyVu0(vuCode);
+        image = PS2X_AOT_NAME(Vu1AotKernel)::identifyVu0(vuCode);
 #else
         return false;
 #endif
@@ -240,26 +268,26 @@ const auto runAot = [&]() -> bool {
             rebuildDecodedCodeCache(vuCode, codeSize, memory, generation);
         if (matchedOwner != this || matchedEpoch != m_decodeEpoch)
         {
-            cachedImage = Vu1AotKernel::identify(vuCode);
+            cachedImage = PS2X_AOT_NAME(Vu1AotKernel)::identify(vuCode);
             matchedOwner = this;
             matchedEpoch = m_decodeEpoch;
         }
         image = cachedImage;
     }
-    int block = Vu1AotKernel::entry(image, m_state.pc);
+    int block = PS2X_AOT_NAME(Vu1AotKernel)::entry(image, m_state.pc);
     if (block < 0)
         return false;
 
     const int rounding = std::fegetround();
     if (rounding == -1 || std::fesetround(FE_TOWARDZERO) != 0)
         return false;
-    const RestoreVuRounding restoreRounding{rounding};
+    const RestoreVuRounding restoreRounding(rounding, PS2X_AOT_EXACT != 0);
     m_activeVuData = vuData;
     m_activeVuDataSize = dataSize;
     m_activeGs = &gs;
     m_activeMemory = memory;
     ++vu1AotStats.entered;
-    Vu1AotKernel kernel{*this, m_state, vuData, m_cycle + maxCycles};
+    PS2X_AOT_NAME(Vu1AotKernel) kernel{*this, m_state, vuData, m_cycle + maxCycles};
     commitReadyPipelines();
     static const unsigned forceAfter = [] {
         const char *value = std::getenv("PS2X_VU1_AOT_EXIT");
@@ -296,3 +324,10 @@ const auto runAot = [&]() -> bool {
         maxCycles = static_cast<uint32_t>(kernel.limit - m_cycle);
     return ended;
 };
+
+#undef PS2X_AOT_NAME
+#undef aotFmac
+#undef aotMax
+#undef aotMin
+#undef aotAbs
+#undef aotImmediate

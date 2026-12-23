@@ -107,7 +107,10 @@ namespace iop_test
                 require(ram.read32(d + 4 * i) == descriptor[i], "bad control word or stale descriptor");
             traffic.push_back(code);
             // Exercise the actual SIO2 PIO device and complete its scheduled event.
+            // As the driver does it, the port's settings go first: a card's authentication runs at 48 MHz / 6.
             ram.write32(0xBF808268, 0x3BC);
+            ram.write32(0xBF808240 + 8 * port, descriptor[1 + port]);
+            ram.write32(0xBF808244 + 8 * port, descriptor[5 + port]);
             ram.write32(0xBF808200, descriptor[10]);
             ram.write32(0xBF808204, 0);
             for (unsigned i = 0; i < clocks; ++i)
@@ -117,7 +120,7 @@ namespace iop_test
             }
             ram.write32(0xBF808268, 0x3B1);
             const auto event = ram.takeDmaStart();
-            require(event && event->irq == 17 && event->delayCycles == (data ? 17800 : 7000), "SIO2 event");
+            require(event && event->irq == 17 && event->delayCycles == (data ? 4096 : 2105), "SIO2 event");
             if (queued)
                 queued();
             ram.completeSio2(event->generation);

@@ -26,10 +26,18 @@ namespace ps2x::iop::detail
         [[nodiscard]] ModuleLoadResult loadModule(std::string_view path, const void *arguments, uint32_t argumentSize);
         [[nodiscard]] ModuleLoadResult loadModuleBuffer(uint32_t guestAddress, const void *arguments, uint32_t argumentSize);
         [[nodiscard]] bool stopModule(int32_t moduleId, int32_t *result);
-        void runEeCycles(uint64_t eeCycles) noexcept;
+        // True when the call only moved the clock: nothing ran, nothing was due and no sound was handed out.
+        bool runEeCycles(uint64_t eeCycles) noexcept;
+        // How many EE cycles runEeCycles() can take, in any number of calls, while nothing but the clock moves.
+        [[nodiscard]] uint64_t quietEeCycles() const noexcept;
+        void vblankStarted(uint64_t eePeriodCycles, uint64_t eeCyclesAgo) noexcept;
         [[nodiscard]] RpcResult handleRpc(const RpcRequest &request);
         [[nodiscard]] RpcResult handleRpcFromIopBuffer(const RpcRequest &request, uint32_t source);
+        [[nodiscard]] bool startRpcFromIopBuffer(const RpcRequest &request, uint32_t source, const CallEndPacket &end);
+        [[nodiscard]] bool startModuleIopBuffer(uint32_t address, const void *arguments, uint32_t argumentSize, GuestBuffer receive,
+                                                const CallEndPacket &end);
         [[nodiscard]] bool hasRpcServer(uint32_t sid) const noexcept;
+        [[nodiscard]] bool rpcRunning(uint32_t sid) const noexcept;
         void onSifTransfer(const SifTransfer &transfer);
         [[nodiscard]] bool receiveSifCommand(const void *packet, size_t size);
 

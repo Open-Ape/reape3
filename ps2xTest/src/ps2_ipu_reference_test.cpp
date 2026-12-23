@@ -1,4 +1,4 @@
-// Offline check of the IPU model (ps2xRuntime/include/runtime/ps2_ipu.h) against an independent MPEG decoder.
+// Offline check of the picture chip (ps2xRuntime/src/lib/ipu) against an independent MPEG decoder.
 //
 //   ps2_ipu_reference_test <stream.m2v|.m1v> <decoded.yuv> [--raster-matrix]
 //
@@ -11,7 +11,7 @@
 // --raster-matrix loads the quantiser matrix in raster order instead of the stream's zig-zag order. That is
 // wrong on purpose: with a non-default matrix the test must then FAIL, which shows it can.
 
-#include "runtime/ps2_ipu.h"
+#include "ipu/ipu.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -23,7 +23,35 @@
 
 namespace
 {
-    using ps2x::ipu::Ipu;
+    // The chip with the few steps this test needs.
+    struct Ipu
+    {
+        ::ipu::Chip chip;
+        explicit Ipu(std::vector<uint8_t> &ram) : chip({ram, {}}) {}
+        void writeControl(uint32_t value) { chip.write(0x10002010u, value); }
+        void writeCommand(uint32_t value) { chip.write(0x10002000u, value); }
+        void feed(uint32_t address, uint32_t quadwords) { start(0x1000B400u, address, quadwords); }
+        void receive(uint32_t address, uint32_t quadwords) { start(0x1000B000u, address, quadwords); }
+        void stopInput() { chip.write(0x1000B400u, 0u); }
+        [[nodiscard]] uint32_t status() const { return chip.read(0x10002010u); }
+        [[nodiscard]] bool busy() const { return chip.busy(); }
+        [[nodiscard]] uint32_t inputLeft() const { return chip.read(0x1000B420u); }
+        [[nodiscard]] uint32_t outputLeft() const { return chip.read(0x1000B020u); }
+        // The next bit of the stream at `base`, worked out as Sony's library does.
+        [[nodiscard]] size_t position(uint32_t base) const
+        {
+            const uint32_t bp = chip.read(0x10002020u);
+            const size_t held = ((bp >> 16) & 3u) + ((bp >> 8) & 15u);
+            return (static_cast<size_t>(chip.read(0x1000B410u) - base) - held * 16u) * 8u + (bp & 127u);
+        }
+    private:
+        void start(uint32_t channel, uint32_t address, uint32_t quadwords)
+        {
+            chip.write(channel + 0x10u, address);
+            chip.write(channel + 0x20u, quadwords < 0xFFFFu ? quadwords : 0xFFFFu);
+            chip.write(channel, 0x101u);
+        }
+    };
 
     constexpr uint8_t kDefaultIntraZigZag[64] = {
         8, 16, 16, 19, 16, 19, 22, 22, 22, 22, 22, 22, 26, 24, 26, 27, 27, 27, 26, 26, 26, 26,
@@ -83,11 +111,6 @@ int main(int argc, char **argv)
     if (stream.empty() || reference.empty())
         return fail("could not read the stream or the reference");
 
-    if (!ps2x::ipu::detail::tableB14().prefixFree || !ps2x::ipu::detail::tableB15().prefixFree ||
-        !ps2x::ipu::detail::tableDcLuma().prefixFree || !ps2x::ipu::detail::tableDcChroma().prefixFree ||
-        !ps2x::ipu::detail::tableAddressIncrement().prefixFree)
-        return fail("a code table is not prefix-free (two codes overlap)");
-
     // "Guest memory": the stream at 0x100000 (so the model's DMA can fetch it), output buffers after it.
     constexpr uint32_t kStreamBase = 0x00100000u;
     constexpr uint32_t kOutBase = 0x00800000u;
@@ -97,9 +120,7 @@ int main(int argc, char **argv)
         return fail("stream too large for the test");
     std::memcpy(ram.data() + kStreamBase, stream.data(), stream.size());
 
-    std::vector<uint8_t> coverage(131072u);
-    Ipu bdec, idec, csc;
-    bdec.coverage = &coverage;
+    Ipu bdec(ram), idec(ram), csc(ram);
 
     uint32_t width = 0u, height = 0u;
     uint8_t intraZigZag[64];
@@ -117,16 +138,20 @@ int main(int argc, char **argv)
         uint8_t loaded[64];
         if (rasterMatrix)
             for (int i = 0; i < 64; ++i)
-                loaded[ps2x::ipu::detail::kZigZag[i]] = intraZigZag[i];
+                loaded[::ipu::zigzag_scan[i]] = intraZigZag[i];
         else
             std::memcpy(loaded, intraZigZag, 64u);
+        ipu.stopInput(); // the last slice left the channel running
         ipu.writeControl(0x40000000u);
         ipu.writeCommand(0u);
         for (int i = 0; i < 4; ++i)
-            ipu.pushInput(loaded + 16 * i);
+        {
+            ::ipu::Quadword quadword;
+            std::memcpy(quadword.data(), loaded + 16 * i, 16u);
+            ipu.chip.push(quadword);
+        }
         ipu.writeCommand(0x50000000u);
-        ipu.run(ram.data(), kRamSize);
-        ipu.interrupts.clear();
+        (void)ipu.chip.take_interrupts();
     };
 
     size_t at = 0u;
@@ -205,7 +230,7 @@ int main(int argc, char **argv)
             loadMatrix(bdec);
             bdec.writeControl(control);
             bdec.writeCommand(preBits & 0x7Fu); // BCLR with the bit position inside the first quadword
-            bdec.toIpu = {0x101u, quadwordBase, availableQwc};
+            bdec.feed(quadwordBase, availableQwc);
             uint32_t scaleCode = bits.get(5);
             while (bits.get(1))
                 bits.get(8);
@@ -221,12 +246,12 @@ int main(int argc, char **argv)
                 int increment = 0;
                 for (;;)
                 {
-                    const auto entry = ps2x::ipu::detail::tableAddressIncrement().entries[bits.peek(16)];
+                    const auto entry = ::ipu::address_increment(bits.peek(16));
                     if (entry.length == 0u)
                         return fail("bad macroblock address increment in the test stream");
                     bits.pos += entry.length;
-                    if (entry.run == -2) increment += 33;
-                    else if (entry.run != -3) { increment += entry.level; break; }
+                    if (entry.value == ::ipu::increment_escape) increment += 33;
+                    else if (entry.value != ::ipu::stuffing) { increment += entry.value; break; }
                 }
                 if (firstInSlice)
                     firstMbHeaderBits = static_cast<uint32_t>(bits.pos - firstHeaderBit);
@@ -246,33 +271,27 @@ int main(int argc, char **argv)
                 if (column < 0 || static_cast<uint32_t>(column) >= mbWidth)
                     return fail("macroblock column out of range in the test stream");
 
-                const uint64_t ipuBit = bdec.streamPosition() - preBits + sliceBit;
+                const uint64_t ipuBit = bdec.position(kStreamBase);
                 const uint64_t skip = bits.pos - ipuBit;
                 if (skip > 63u)
                     return fail("macroblock header longer than BDEC can skip");
-                bdec.fromIpu = {0x100u, kOutBase, 48u};
+                bdec.receive(kOutBase, 48u);
                 bdec.writeControl(control);
                 bdec.writeCommand(0x28000000u | ((firstInSlice || increment != 1) ? 0x04000000u : 0u) |
                                   (fieldDct ? 0x02000000u : 0u) | (scaleCode << 16) | static_cast<uint32_t>(skip));
-                bdec.run(ram.data(), kRamSize);
-                const uint32_t status = bdec.readControl();
+                const uint32_t status = bdec.status();
                 // The very last macroblock of a stream that does not end in a start code: the samples are
                 // delivered, then the unit waits for more input (no IPU interrupt). That is not a failure.
-                const bool waitingAtEnd = bdec.busy() && bdec.fromIpu.qwc == 0u && bdec.toIpu.qwc == 0u &&
+                const bool waitingAtEnd = bdec.busy() && bdec.outputLeft() == 0u && bdec.inputLeft() == 0u &&
                                           static_cast<uint32_t>(column) + 1u == mbWidth;
-                if ((bdec.busy() && !waitingAtEnd) || (status & 0x4000u) || bdec.fromIpu.qwc != 0u)
+                if ((bdec.busy() && !waitingAtEnd) || (status & 0x4000u) || bdec.outputLeft() != 0u)
                 {
                     std::fprintf(stderr, "picture %d row %u column %d: BDEC busy=%d status=0x%08x qwc=%u\n",
-                                 pictureIndex, row, column, bdec.busy() ? 1 : 0, status, bdec.fromIpu.qwc);
+                                 pictureIndex, row, column, bdec.busy() ? 1 : 0, status, bdec.outputLeft());
                     return fail("BDEC did not complete a macroblock");
                 }
-                bool sawDma = false, sawIpu = false;
-                for (const auto &irq : bdec.interrupts)
-                {
-                    sawDma |= irq.dmac && irq.cause == 3u;
-                    sawIpu |= !irq.dmac && irq.cause == 8u;
-                }
-                bdec.interrupts.clear();
+                const unsigned raised = bdec.chip.take_interrupts();
+                const bool sawDma = (raised & ::ipu::from_chip_ended) != 0u, sawIpu = (raised & ::ipu::command_ended) != 0u;
                 if (!sawDma || (!sawIpu && !waitingAtEnd) || (sawIpu && waitingAtEnd))
                     return fail("BDEC raised the wrong interrupts");
                 firstInSlice = false;
@@ -307,7 +326,7 @@ int main(int argc, char **argv)
                         compare(raw8[320 + 8 * y + x], crPlane[(row * 8u + y) * (width / 2u) + column * 8 + x]);
                     }
 
-                bits.pos = static_cast<size_t>(bdec.streamPosition() - preBits + sliceBit);
+                bits.pos = bdec.position(kStreamBase);
                 endOfSlice = (status & 0x8000u) != 0u || waitingAtEnd; // the unit found the next start code
                 if (!endOfSlice && static_cast<uint32_t>(column) + 1u >= mbWidth)
                     return fail("no start code seen after the last macroblock of a slice");
@@ -319,52 +338,28 @@ int main(int argc, char **argv)
             loadMatrix(idec);
             idec.writeControl(control);
             idec.writeCommand(preBits & 0x7Fu);
-            idec.toIpu = {0x101u, quadwordBase, availableQwc};
-            idec.fromIpu = {0x100u, kOutBase, mbWidth * 64u};
+            idec.feed(quadwordBase, availableQwc);
+            idec.receive(kOutBase, mbWidth * 64u);
             const uint32_t idecSkip = static_cast<uint32_t>(firstHeaderBit - sliceBit) + firstMbHeaderBits;
             idec.writeCommand(0x10000000u | ((!picture.mpeg1 && !picture.framePredFrameDct) ? 0x01000000u : 0u) |
                               (firstScaleCode << 16) | idecSkip);
-            idec.run(ram.data(), kRamSize);
-            if ((idec.busy() && idec.toIpu.qwc != 0u) || idec.fromIpu.qwc != 0u || (idec.readControl() & 0x4000u))
+            if ((idec.busy() && idec.inputLeft() != 0u) || idec.outputLeft() != 0u || (idec.status() & 0x4000u))
                 return fail("IDEC did not complete a slice");
-            idec.interrupts.clear();
             std::vector<uint8_t> idecRgb(ram.begin() + kOutBase, ram.begin() + kOutBase + mbWidth * 1024u);
 
             constexpr uint32_t kRawBase = 0x00C00000u;
             std::memcpy(ram.data() + kRawBase, raw8Row.data(), raw8Row.size());
             csc.writeControl(0x40000000u);
             csc.writeCommand(0u);
-            csc.toIpu = {0x101u, kRawBase, mbWidth * 24u};
-            csc.fromIpu = {0x100u, kOutBase, mbWidth * 64u};
+            csc.feed(kRawBase, mbWidth * 24u);
+            csc.receive(kOutBase, mbWidth * 64u);
             csc.writeCommand(0x70000000u | mbWidth);
-            csc.run(ram.data(), kRamSize);
-            if (csc.busy() || csc.fromIpu.qwc != 0u)
+            if (csc.busy() || csc.outputLeft() != 0u)
                 return fail("CSC did not complete");
-            csc.interrupts.clear();
             if (std::memcmp(idecRgb.data(), ram.data() + kOutBase, idecRgb.size()) != 0)
                 ++idecMismatches;
         }
     }
-
-    const auto countCodes = [&](size_t table, const ps2x::ipu::detail::VlcCode *codes, size_t count)
-    {
-        size_t used = 0u;
-        for (size_t i = 0; i < count; ++i)
-        {
-            const unsigned length = static_cast<unsigned>(std::strlen(codes[i].bits));
-            uint32_t value = 0u;
-            for (unsigned b = 0; b < length; ++b)
-                value = (value << 1) | static_cast<uint32_t>(codes[i].bits[b] == '1');
-            const uint32_t first = value << (16u - length);
-            bool hit = false;
-            for (uint32_t w = 0; w < (1u << (16u - length)) && !hit; ++w)
-                hit = coverage[table * 65536u + first + w] != 0u;
-            used += hit ? 1u : 0u;
-        }
-        return used;
-    };
-    const size_t b14 = countCodes(0u, ps2x::ipu::detail::kTableB14, std::size(ps2x::ipu::detail::kTableB14));
-    const size_t b15 = countCodes(1u, ps2x::ipu::detail::kTableB15, std::size(ps2x::ipu::detail::kTableB15));
 
     std::printf("mpeg%d dc-precision=%u q-scale-type=%u intra-vlc-format=%u alternate-scan=%u field-dct-macroblocks=%llu "
                 "scale-codes=%u..%u custom-matrix=%d\n",
@@ -372,12 +367,11 @@ int main(int argc, char **argv)
                 picture.alternateScan, static_cast<unsigned long long>(fieldDctMacroblocks), lowestScale,
                 highestScale, std::memcmp(intraZigZag, kDefaultIntraZigZag, 64u) != 0 ? 1 : 0);
     std::printf("pictures=%d macroblocks=%llu samples=%llu differing=%llu beyond+-%d=%llu worst=%d "
-                "idec-slice-mismatches=%llu codes-used: B-14 %zu/%zu, B-15 %zu/%zu\n",
+                "idec-slice-mismatches=%llu\n",
                 pictureIndex + 1, static_cast<unsigned long long>(macroblocks),
                 static_cast<unsigned long long>(samples), static_cast<unsigned long long>(differing), kTolerance,
                 static_cast<unsigned long long>(beyondTolerance), worst,
-                static_cast<unsigned long long>(idecMismatches), b14, std::size(ps2x::ipu::detail::kTableB14),
-                b15, std::size(ps2x::ipu::detail::kTableB15));
+                static_cast<unsigned long long>(idecMismatches));
     if (macroblocks == 0u)
         return fail("no macroblock was decoded");
     if (beyondTolerance != 0u)
@@ -387,6 +381,3 @@ int main(int argc, char **argv)
     std::printf("PASS\n");
     return 0;
 }
-
-// The model declares this for the runtime; the offline test has no interrupt consumer.
-std::vector<ps2x::ipu::Interrupt> ps2x::ipu::consumeInterrupts() { return {}; }

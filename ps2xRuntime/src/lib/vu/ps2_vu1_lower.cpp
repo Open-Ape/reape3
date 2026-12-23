@@ -7,27 +7,48 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <array>
+#include <bit>
+#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64) && !defined(PS2X_EXACT_AVX2)
+#define PS2X_EXACT_AVX2 1 // only behind g_ps2VuExact
+#endif
+#include "ps2_exact_simd.h"
 
 namespace
 {
-    float vuEatan(float value)
+    std::array<uint32_t, 4> vuBits(const float *vf)
+    {
+        std::array<uint32_t, 4> bits;
+        std::memcpy(bits.data(), vf, sizeof(bits));
+        return bits;
+    }
+
+    // The angle of (x, y); EATAN itself has x = 1. The series is one for t = (y - x) / (y + x), the tangent of what the angle has more
+    // than pi / 4. The unit adds up the powers of t and puts pi / 4 in before the last one.
+    float vuEatan(float y, float x = 1.0f)
     {
         constexpr float coefficients[] = {
             0.999999344348907f,
             -0.333298563957214f,
             0.199465364217758f,
-            -0.13085337519646f,
+            -0.139085337519646f,
             0.096420042216778f,
             -0.055909886956215f,
             0.021861229091883f,
             -0.004054057877511f};
         constexpr float quarterPi = 0.785398185253143f;
 
-        const float squared = value * value;
-        float polynomial = coefficients[7];
-        for (int index = 6; index >= 0; --index)
-            polynomial = coefficients[index] + squared * polynomial;
-        return quarterPi + value * polynomial;
+        const float difference = y - x, sum = y + x;
+        const float t = vuNormalizeOperand(sum != 0.0f ? difference / sum
+                                                       : std::copysign(std::numeric_limits<float>::max(), std::signbit(difference) == std::signbit(sum) ? 1.0f : -1.0f));
+        const float squared = t * t;
+        float power = squared * t, angle = coefficients[0] * t;
+        for (int index = 1; index < 7; ++index)
+        {
+            angle += coefficients[index] * power;
+            power *= squared;
+        }
+        return angle + quarterPi + coefficients[7] * power;
     }
 
     float vuEsin(float value)
@@ -500,6 +521,12 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
             {
                 int fsf = (instr >> 21) & 0x3;
                 int ftf = (instr >> 23) & 0x3;
+                if (PS2X_VU_EXACT_HERE)
+                {
+                    const ps2x_exact::Scalar q = ps2x_exact::div(std::bit_cast<uint32_t>(m_state.vf[vfS][fsf]), std::bit_cast<uint32_t>(m_state.vf[vfT][ftf]));
+                    queueQ(std::bit_cast<float>(q.bits), 7u, (q.flags & ps2x_exact::kInvalid) ? 0x10u : (q.flags & ps2x_exact::kDivideByZero) ? 0x20u : 0u);
+                    return;
+                }
                 const float num = normalizeOperand(m_state.vf[vfS][fsf]);
                 const float den = normalizeOperand(m_state.vf[vfT][ftf]);
                 uint32_t statusDi = 0u;
@@ -524,7 +551,7 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
             {
                 int ftf = (instr >> 23) & 0x3;
                 const float val = normalizeOperand(m_state.vf[vfT][ftf]);
-                queueQ(std::sqrt(std::fabs(val)), 7u,
+                queueQ(PS2X_VU_EXACT_HERE ? std::bit_cast<float>(ps2x_exact::sqrt(std::bit_cast<uint32_t>(m_state.vf[vfT][ftf]) & 0x7FFFFFFFu).bits) : std::sqrt(std::fabs(val)), 7u,
                        val < 0.0f ? 0x10u : 0u);
                 return;
             }
@@ -548,6 +575,8 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
                 }
                 uint32_t ignoredFlags = 0u;
                 result = normalizeResult(result, ignoredFlags);
+                if (PS2X_VU_EXACT_HERE)
+                    result = std::bit_cast<float>(ps2x_exact::rsqrt(std::bit_cast<uint32_t>(m_state.vf[vfS][fsf]), std::bit_cast<uint32_t>(m_state.vf[vfT][ftf])).bits);
                 queueQ(result, 13u, statusDi);
                 return;
             }
@@ -669,6 +698,11 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
                 return;
             case 0x70: // ESADD
             {
+                if (PS2X_VU_EXACT_HERE)
+                {
+                    queueP(std::bit_cast<float>(ps2x_exact::efu::esadd(vuBits(m_state.vf[vfS]).data())), 11u);
+                    return;
+                }
                 const float x = normalizeOperand(m_state.vf[vfS][0]);
                 const float y = normalizeOperand(m_state.vf[vfS][1]);
                 const float z = normalizeOperand(m_state.vf[vfS][2]);
@@ -677,6 +711,11 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
             }
             case 0x71: // ERSADD
             {
+                if (PS2X_VU_EXACT_HERE)
+                {
+                    queueP(std::bit_cast<float>(ps2x_exact::efu::ersadd(vuBits(m_state.vf[vfS]).data())), 18u);
+                    return;
+                }
                 const float x = normalizeOperand(m_state.vf[vfS][0]);
                 const float y = normalizeOperand(m_state.vf[vfS][1]);
                 const float z = normalizeOperand(m_state.vf[vfS][2]);
@@ -686,6 +725,11 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
             }
             case 0x72: // ELENG
             {
+                if (PS2X_VU_EXACT_HERE)
+                {
+                    queueP(std::bit_cast<float>(ps2x_exact::efu::eleng(vuBits(m_state.vf[vfS]).data())), 18u);
+                    return;
+                }
                 const float x = normalizeOperand(m_state.vf[vfS][0]);
                 const float y = normalizeOperand(m_state.vf[vfS][1]);
                 const float z = normalizeOperand(m_state.vf[vfS][2]);
@@ -694,6 +738,11 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
             }
             case 0x73: // ERLENG
             {
+                if (PS2X_VU_EXACT_HERE)
+                {
+                    queueP(std::bit_cast<float>(ps2x_exact::efu::erleng(vuBits(m_state.vf[vfS]).data())), 24u);
+                    return;
+                }
                 const float x = normalizeOperand(m_state.vf[vfS][0]);
                 const float y = normalizeOperand(m_state.vf[vfS][1]);
                 const float z = normalizeOperand(m_state.vf[vfS][2]);
@@ -703,20 +752,35 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
             }
             case 0x74: // EATANxy
             {
+                if (PS2X_VU_EXACT_HERE)
+                {
+                    queueP(std::bit_cast<float>(ps2x_exact::efu::eatan(std::bit_cast<uint32_t>(m_state.vf[vfS][1]), std::bit_cast<uint32_t>(m_state.vf[vfS][0]))), 54u);
+                    return;
+                }
                 const float x = normalizeOperand(m_state.vf[vfS][0]);
                 const float y = normalizeOperand(m_state.vf[vfS][1]);
-                queueP(x != 0.0f ? vuEatan(y / x) : 0.0f, 54u);
+                queueP(vuEatan(y, x), 54u);
                 return;
             }
             case 0x75: // EATANxz
             {
+                if (PS2X_VU_EXACT_HERE)
+                {
+                    queueP(std::bit_cast<float>(ps2x_exact::efu::eatan(std::bit_cast<uint32_t>(m_state.vf[vfS][2]), std::bit_cast<uint32_t>(m_state.vf[vfS][0]))), 54u);
+                    return;
+                }
                 const float x = normalizeOperand(m_state.vf[vfS][0]);
                 const float z = normalizeOperand(m_state.vf[vfS][2]);
-                queueP(x != 0.0f ? vuEatan(z / x) : 0.0f, 54u);
+                queueP(vuEatan(z, x), 54u);
                 return;
             }
             case 0x76: // ESUM
             {
+                if (PS2X_VU_EXACT_HERE)
+                {
+                    queueP(std::bit_cast<float>(ps2x_exact::efu::esum(vuBits(m_state.vf[vfS]).data())), 12u);
+                    return;
+                }
                 float sum = 0.0f;
                 for (uint32_t component = 0; component < 4u; ++component)
                     sum += normalizeOperand(m_state.vf[vfS][component]);
@@ -728,6 +792,11 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
             // ERCPR 7A, WAITP 7B, ESIN 7C, EATAN 7D, EEXP 7E.
             case 0x79: // ERSQRT
             {
+                if (PS2X_VU_EXACT_HERE)
+                {
+                    queueP(std::bit_cast<float>(ps2x_exact::efu::ersqrt(std::bit_cast<uint32_t>(m_state.vf[vfS][(instr >> 21) & 3u]))), 18u);
+                    return;
+                }
                 const uint32_t component = (instr >> 21) & 3u;
                 const float value = normalizeOperand(m_state.vf[vfS][component]);
                 float result = value;
@@ -742,6 +811,11 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
             }
             case 0x78: // ESQRT
             {
+                if (PS2X_VU_EXACT_HERE)
+                {
+                    queueP(std::bit_cast<float>(ps2x_exact::efu::esqrt(std::bit_cast<uint32_t>(m_state.vf[vfS][(instr >> 21) & 3u]))), 12u);
+                    return;
+                }
                 const uint32_t component = (instr >> 21) & 3u;
                 const float value = normalizeOperand(m_state.vf[vfS][component]);
                 queueP(value >= 0.0f ? std::sqrt(value) : value, 12u);
@@ -749,6 +823,11 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
             }
             case 0x7C: // ESIN
             {
+                if (PS2X_VU_EXACT_HERE)
+                {
+                    queueP(std::bit_cast<float>(ps2x_exact::efu::esin(std::bit_cast<uint32_t>(m_state.vf[vfS][(instr >> 21) & 3u]))), 29u);
+                    return;
+                }
                 const uint32_t component = (instr >> 21) & 3u;
                 const float value = normalizeOperand(m_state.vf[vfS][component]);
                 queueP(vuEsin(value), 29u);
@@ -756,6 +835,11 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
             }
             case 0x7A: // ERCPR
             {
+                if (PS2X_VU_EXACT_HERE)
+                {
+                    queueP(std::bit_cast<float>(ps2x_exact::efu::ercpr(std::bit_cast<uint32_t>(m_state.vf[vfS][(instr >> 21) & 3u]))), 12u);
+                    return;
+                }
                 const uint32_t component = (instr >> 21) & 3u;
                 const float value = normalizeOperand(m_state.vf[vfS][component]);
                 queueP(value != 0.0f ? 1.0f / value : value, 12u);
@@ -765,12 +849,22 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
                 return;
             case 0x7D: // EATAN
             {
+                if (PS2X_VU_EXACT_HERE)
+                {
+                    queueP(std::bit_cast<float>(ps2x_exact::efu::eatan(std::bit_cast<uint32_t>(m_state.vf[vfS][(instr >> 21) & 3u]))), 54u);
+                    return;
+                }
                 const uint32_t component = (instr >> 21) & 3u;
                 queueP(vuEatan(normalizeOperand(m_state.vf[vfS][component])), 54u);
                 return;
             }
             case 0x7E: // EEXP
             {
+                if (PS2X_VU_EXACT_HERE)
+                {
+                    queueP(std::bit_cast<float>(ps2x_exact::efu::eexp(std::bit_cast<uint32_t>(m_state.vf[vfS][(instr >> 21) & 3u]))), 44u);
+                    return;
+                }
                 const uint32_t component = (instr >> 21) & 3u;
                 queueP(vuEexp(normalizeOperand(m_state.vf[vfS][component])), 44u);
                 return;

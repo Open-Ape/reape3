@@ -318,6 +318,10 @@ public:
     // interrupt are only counted, and applied before any timer register access or event. The guest sees
     // the same counts, flags and interrupt cycles. Returns false if another instance already batches.
     bool batchEeTimers() noexcept;
+    // Cycles that advanceEeTimers() can still take without raising a timer interrupt (0 if this instance does not batch).
+    [[nodiscard]] uint64_t quietEeTimerCycles() const noexcept;
+    // INTC_STAT, if the plain register value is all a read of it needs. Nothing that the clocks alone do changes it.
+    [[nodiscard]] const uint32_t *plainIntcStat() const noexcept;
     void stopBatchingEeTimers() noexcept;
 
     using GifPacketCallback = std::function<void(const uint8_t *, uint32_t)>;

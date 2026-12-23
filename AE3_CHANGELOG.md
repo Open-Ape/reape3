@@ -29,6 +29,50 @@ behaves:
 
 ## After the baseline
 
+### 2026-12-23
+
+**What you notice when playing** (my own build; what a checkout gives you is explained in the [README](README.md)):
+
+- **The movies are the game's own work now.** Until now FFmpeg decoded them through a small hook. Now Sony's movie library, which is part of
+  the game, does it on a complete model of the console's picture chip. All 22 movies of the disc were compared with an exact decoder: no
+  brightness or colour value is more than one step away.
+- **A freeze is gone.** The game could stand still at any time, with a frozen picture. It was possible in every build so far, and I only found it by
+  playing back a recorded session. The program interrupted the game in moments in which the game forbids it.
+- **Sound and picture are exactly as long as each other.** The part of the console that makes the sound ran 2 to 4 % fast. The sound could
+  come up to a second late, and small pieces of it were thrown away. Both are repaired, and the delay can no longer grow.
+- **The controller is read once in every field, at the same moment.** Before, that moment wandered, and a movement could arrive one field
+  earlier or later. While the game works with a memory card it is still a little later.
+- **Loading and saving take their time**, about two seconds for a save and three quarters of a second to read the saved games. They used to take the game no time at all. As on the console, do not close the
+  game while it says that it is saving: the file that it is writing would be lost.
+- **It needs less than half of the processor time** for the game's own code. With other programs running at the same time the game stays closer to
+  full speed. My build now needs a processor with AVX2 (Intel since 2013, AMD since 2015).
+- **If you want the console's numbers down to the last bit, you can have them.** A PlayStation 2 rounds differently from a PC. A second build does it
+  exactly the same way. It is slower, so it is a choice.
+
+**For programmers.** [AE3_NOTES_2026-12.md](AE3_NOTES_2026-12.md) has the details, the measurements and the credits for each item.
+
+- **IPU** (`ps2xRuntime/src/lib/ipu/`): every command, both DMA channels with their chains, and the three interrupts as levels.
+- **Interrupts** (`EeScheduler`): no handler and no thread switch while the guest has interrupts off; a handler runs to its end before the next
+  one, before the end of a time slice and before a thread that it has woken; lists of handlers in the order that ps2autotests recorded on consoles.
+- **One clock for both processors:** remote calls and module starts run on the IOP beside the EE, and the calling thread sleeps until the packet that ends
+  the call has come. IOP time is EE time divided by eight. The vertical blank comes from one signal.
+- **Controllers and memory cards** are read at the speed that the driver sets for their bus. Before, every byte took 32 microseconds.
+- **Sound output:** the buffer in front of the device plays a little faster when it runs full, as it already played slower when it ran low.
+  `PS2X_AUDIO_OUT=null` runs all of it without a device.
+- **Speed:** loads and stores with one comparison, the program counter stored only where something can see it, checkpoints that only count between two
+  events of the console, and my build compiled with clang and a recorded profile.
+- **Exact arithmetic** (`ps2_exact_simd.h`, `PS2X_EE_EXACT`, `PS2X_VU_EXACT=1`) after ps2float.
+- **IOP:** LWR takes the word that the LWL in front of it is still loading.
+- **Recordings of play from before this version go another way** when they are played back, because all these times have changed.
+  `PS2X_INPUT_REPLAY_CARD_WAITS=1` lets an old recording wait while the game waits for a memory card.
+- **An automatic check on GitHub:** Linux with GCC and clang, Windows with Microsoft's compiler, and all tests that need no game file.
+
+Borrowed, with thanks: the registers and commands of the picture chip from ps2tek (PSI) and from reading PCSX2, whose IPU is based on mpeg2dec
+(Aaron Holtzman, Michel Lespinasse); rules of the kernel's interrupt handling from Play! (Jean-Philip Desjardins); the rules of the float units from
+ps2float (PCSX2 Dev Team, by way of parallel-ps2); console recordings from ps2autotests (unknownbrackets and contributors); how one thread serves
+a queue of calls, and what the registers of the bus for controllers and cards mean, from the PS2SDK; times on that bus from psx-spx. No code was
+taken except the arithmetic rules in `ps2_exact_simd.h`, which has ps2float's licence.
+
 ### 2026-12-22
 
 Three weeks of work, published as one update. [AE3_NOTES_2026-12.md](AE3_NOTES_2026-12.md) has the details,

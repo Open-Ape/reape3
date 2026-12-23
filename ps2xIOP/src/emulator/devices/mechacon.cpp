@@ -1,4 +1,5 @@
 #include "mechacon.h"
+#include "../../iop_external.h"
 #include "ps2x/iop/guest_clock.h"
 
 #include <algorithm>
@@ -61,6 +62,7 @@ namespace ps2x::iop::detail
             if (!ok)
                 m_out = {0x80};
             GuestClock::sample("iop", m_out.data(), 8);
+            (void)ExternalValues::pass("clock", true, m_out.data(), 8);
             if (m_out[0] != 0)
                 return false;
             m_length = 8;

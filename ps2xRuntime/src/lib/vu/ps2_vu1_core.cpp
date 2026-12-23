@@ -34,18 +34,60 @@
 #include <emmintrin.h>
 #endif
 #include <ps2_log.h>
+// MSVC takes the AVX2 intrinsics without /arch:AVX2. vuExactRequested() asks the processor before anything uses them.
+#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64) && !defined(PS2X_EXACT_AVX2)
+#define PS2X_EXACT_AVX2 1
+#endif
+#include "ps2_exact_simd.h"
+
+namespace
+{
+    bool vuExactRequested(const char *unit)
+    {
+        const char *value = std::getenv("PS2X_VU_EXACT");
+#if PS2X_EE_EXACT
+        if (!value || !*value) // a build with exact EE instructions is exact everywhere, unless PS2X_VU_EXACT says otherwise
+            value = "1";
+#endif
+        if (!value || (std::strcmp(value, "1") != 0 && std::strcmp(value, unit) != 0))
+            return false;
+#if defined(_MSC_VER) && PS2X_EXACT_AVX2
+        int leaf[4] = {};
+        __cpuid(leaf, 1);
+        const bool avx = (leaf[2] & (1 << 27)) != 0 && (leaf[2] & (1 << 28)) != 0 && (_xgetbv(0) & 6u) == 6u;
+        __cpuidex(leaf, 7, 0);
+        if (!avx || (leaf[1] & (1 << 5)) == 0)
+        {
+            std::fprintf(stderr, "[vu] PS2X_VU_EXACT needs a processor with AVX2; %s uses the ordinary arithmetic\n", unit);
+            return false;
+        }
+#endif
+        return true;
+    }
+}
+bool g_ps2VuExact[2] = {vuExactRequested("vu0"), vuExactRequested("vu1")};
 
 namespace
 {
     // PATH1 submission can throw through either execution path. Restore the
     // calling thread's rounding mode on both normal return and stack unwind.
+    // The console's arithmetic also needs denormals to be zero, as operands and as results.
     struct RestoreVuRounding
     {
         int previous;
+        bool exact;
+        unsigned control;
+        RestoreVuRounding(int mode, bool console) : previous(mode), exact(console), control(console ? _mm_getcsr() : 0u)
+        {
+            if (exact)
+                _mm_setcsr(control | ps2x_exact::kMxcsr);
+        }
         ~RestoreVuRounding()
         {
             if (previous != -1)
                 std::fesetround(previous);
+            if (exact)
+                _mm_setcsr((control & ~_MM_ROUND_MASK) | (_mm_getcsr() & _MM_ROUND_MASK));
         }
     };
 
@@ -146,11 +188,20 @@ namespace
         double after = 0.0;
         uint64_t count = 3000u;
         uint64_t every = 1u;
+        uint64_t perStart = 0u;
         bool unfinishedOnly = false;
         uint64_t seen = 0u;
         uint64_t written = 0u;
         std::chrono::steady_clock::time_point t0;
         std::vector<uint64_t> codeHashes;
+        // One program and start address, for PS2X_VU1_CAPTURE_PER_START.
+        struct Start
+        {
+            uint64_t code;
+            uint32_t pc;
+            uint64_t seen, kept, next;
+        };
+        std::vector<Start> starts;
         // Hash of the tracked code memory, valid for one upload generation (see imageHash).
         const uint8_t *hashedCode = nullptr;
         uint64_t hashedGeneration = 0u;
@@ -174,6 +225,8 @@ namespace
                         count = std::strtoull(value, nullptr, 10);
                     if (const char *value = std::getenv("PS2X_VU1_CAPTURE_EVERY"))
                         every = std::max<uint64_t>(std::strtoull(value, nullptr, 10), 1u);
+                    if (const char *value = std::getenv("PS2X_VU1_CAPTURE_PER_START"))
+                        perStart = std::strtoull(value, nullptr, 10);
                     if (const char *value = std::getenv("PS2X_VU1_CAPTURE_UNFINISHED"))
                         unfinishedOnly = value[0] == '1';
                     out = std::fopen(path, "wb");
@@ -215,11 +268,26 @@ namespace
             return hash;
         }
 
+        // Keeps up to perStart runs of every program and start address, with growing distances between them.
+        bool wantsStart(uint64_t code, uint32_t pc)
+        {
+            auto start = std::find_if(starts.begin(), starts.end(),
+                                      [&](const Start &s) { return s.code == code && s.pc == pc; });
+            if (start == starts.end())
+                start = starts.insert(starts.end(), Start{code, pc, 0u, 0u, 0u});
+            if (start->seen++ != start->next || start->kept >= perStart)
+                return false;
+            start->next += 1u + ++start->kept / 16u;
+            return true;
+        }
+
         void begin(const VU1State &state, uint64_t cycle, const uint8_t *code, uint32_t codeSize, const uint8_t *data,
                    uint32_t dataSize, uint32_t startPc, uint32_t top, uint32_t itop, uint32_t maxCycles,
                    const uint64_t *generation)
         {
             const uint64_t codeHash = imageHash(code, codeSize, generation);
+            if (perStart != 0u && !wantsStart(codeHash, startPc))
+                return;
             if (std::find(codeHashes.begin(), codeHashes.end(), codeHash) == codeHashes.end())
             {
                 codeHashes.push_back(codeHash);
@@ -247,6 +315,8 @@ namespace
 
         void end(const VU1State &state, uint64_t cycle, const uint8_t *data, uint32_t dataSize, bool compiled)
         {
+            if (!recording)
+                return;
             if (unfinishedOnly && compiled)
             {
                 g_vu1KickTap.enabled = false;
@@ -1301,6 +1371,38 @@ namespace
         }
     }
 
+    // The operands of an FMAC instruction as they are, for the console's arithmetic.
+    struct FmacRawOperands
+    {
+        __m128 left;
+        __m128 right;
+    };
+    inline FmacRawOperands fmacRawOperands(const FmacExactPlan &plan, const float *vsRaw, const float *vtRaw, float q, float i)
+    {
+        const __m128 vs = _mm_loadu_ps(vsRaw), vt = _mm_loadu_ps(vtRaw);
+        if (plan.form == FmacExactForm::OuterMSub || plan.form == FmacExactForm::OuterMul)
+            return {_mm_shuffle_ps(vs, vs, _MM_SHUFFLE(3, 0, 2, 1)), _mm_shuffle_ps(vt, vt, _MM_SHUFFLE(3, 1, 0, 2))};
+        switch (plan.right)
+        {
+        case FmacExactRight::VtBc: return {vs, _mm_load1_ps(vtRaw + plan.bc)};
+        case FmacExactRight::Q: return {vs, _mm_load1_ps(&q)};
+        case FmacExactRight::I: return {vs, _mm_load1_ps(&i)};
+        default: return {vs, vt};
+        }
+    }
+    inline __m128 fmacConsole(FmacExactForm form, const FmacRawOperands &x, const float *acc, ps2x_exact::Flags &flags)
+    {
+        switch (form)
+        {
+        case FmacExactForm::Add: return ps2x_exact::add(x.left, x.right, flags);
+        case FmacExactForm::Sub: return ps2x_exact::sub(x.left, x.right, flags);
+        case FmacExactForm::MAdd: return ps2x_exact::madd(_mm_loadu_ps(acc), x.left, x.right, flags);
+        case FmacExactForm::MSub:
+        case FmacExactForm::OuterMSub: return ps2x_exact::msub(_mm_loadu_ps(acc), x.left, x.right, flags);
+        default: return ps2x_exact::mul(x.left, x.right, flags);
+        }
+    }
+
     // normalizeFmacExactResult(result[c], exact[c]) for every dest lane, from the masks; returns the lane flags.
     inline void fmacApplyExactMasks(const FmacExactMasks &masks, uint8_t dest, float *result, uint8_t laneFlags[4])
     {
@@ -1346,6 +1448,22 @@ void VU1Interpreter::normalizeFmacResult(float *result, uint8_t dest,
     if (plan.form != FmacExactForm::None)
     {
 #if PS2X_VU_FMAC_SSE2
+        if (PS2X_VU_EXACT_HERE)
+        {
+            ps2x_exact::Flags flags;
+            const __m128 value = fmacConsole(plan.form, fmacRawOperands(plan, m_state.vf[FS(upper)], m_state.vf[FT(upper)],
+                                                                        m_state.q, m_state.i), m_state.acc, flags);
+            _mm_storeu_ps(result, value);
+            if (plan.form == FmacExactForm::OuterMul || plan.form == FmacExactForm::OuterMSub)
+            {
+                result[3] = 0.0f;
+                flags = {(flags.zero & 7u) | 8u, flags.sign & 7u, flags.under & 7u, flags.over & 7u};
+            }
+            for (uint32_t c = 0; c < 4u; ++c)
+                laneFlags[c] = (dest & laneForComponent(c)) == 0u ? 0u
+                    : static_cast<uint8_t>((flags.zero >> c & 1u) | (flags.sign >> c & 1u) << 1 | (flags.under >> c & 1u) << 2 | (flags.over >> c & 1u) << 3);
+            return;
+        }
         if constexpr (sizeof(long double) == sizeof(double))
         {
             // All four lanes at once (the same double values and operations as evalFmacExact), then the same
@@ -1627,6 +1745,15 @@ uint32_t VU1Interpreter::calculateFmacProductSticky(uint8_t dest) const
     const uint8_t fs = FS(upper);
     const uint8_t ft = FT(upper);
 #if PS2X_VU_FMAC_SSE2
+    if (PS2X_VU_EXACT_HERE)
+    {
+        const FmacRawOperands x = fmacRawOperands(planFmacExact(upper), m_state.vf[fs], m_state.vf[ft], m_state.q, m_state.i);
+        ps2x_exact::Flags flags;
+        ps2x_exact::mul(x.left, x.right, flags);
+        const uint32_t lanes = fmacDestLanes(dest);
+        return static_cast<uint32_t>((flags.zero & lanes) != 0u) | static_cast<uint32_t>((flags.sign & lanes) != 0u) << 1 |
+               static_cast<uint32_t>((flags.under & lanes) != 0u) << 2 | static_cast<uint32_t>((flags.over & lanes) != 0u) << 3;
+    }
     if constexpr (sizeof(long double) == sizeof(double))
     {
         // Every lane's product flags at once: the same left/right operands and exact double product per lane as
@@ -1909,7 +2036,8 @@ void VU1Interpreter::queueFcset(uint32_t clip)
 void VU1Interpreter::queueQ(float value, uint32_t latency, uint32_t statusDi)
 {
     uint32_t ignoredFlags = 0u;
-    value = normalizeResult(value, ignoredFlags);
+    if (!PS2X_VU_EXACT_HERE)
+        value = normalizeResult(value, ignoredFlags);
     m_fdiv.valid = true;
     m_fdiv.readyCycle = m_cycle + latency;
     m_schedule.next = std::min(m_schedule.next, m_fdiv.readyCycle);
@@ -1920,7 +2048,8 @@ void VU1Interpreter::queueQ(float value, uint32_t latency, uint32_t statusDi)
 void VU1Interpreter::queueP(float value, uint32_t latency)
 {
     uint32_t ignoredFlags = 0u;
-    value = normalizeResult(value, ignoredFlags);
+    if (!PS2X_VU_EXACT_HERE)
+        value = normalizeResult(value, ignoredFlags);
     for (ScalarPipelineEntry &entry : m_efu)
     {
         if (!entry.valid)
@@ -3173,8 +3302,13 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
     const uint64_t before = m_cycle, entered = vu1AotStats.entered;
     bool finished = false;
 #if PS2X_HAS_VU1_AOT
+#define PS2X_AOT_EXACT 0
 #include "ps2_vu1_aot_execute.inl"
-    finished = runAot();
+#undef PS2X_AOT_EXACT
+#define PS2X_AOT_EXACT 1
+#include "ps2_vu1_aot_execute.inl"
+#undef PS2X_AOT_EXACT
+    finished = PS2X_VU_EXACT_HERE ? runAotExact() : runAot();
     if (aot && vu1AotStats.entered == entered)
         chooseEager(); // the kernel declined before running anything
 #endif
@@ -3226,7 +3360,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
 
     const int previousRoundingMode = std::fegetround();
     const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
-    const RestoreVuRounding restoreRounding{useVuRounding ? previousRoundingMode : -1};
+    const RestoreVuRounding restoreRounding(useVuRounding ? previousRoundingMode : -1, PS2X_VU_EXACT_HERE);
     const uint64_t budgetEnd = m_cycle + maxCycles;
     bool programEnded = false;
     const bool eagerRegisters = m_unit == Unit::VU1 && g_vu1Eager.runActive;
@@ -3433,7 +3567,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                         execUpper(fastPair.upper);
                         float immediate = 0.0f;
                         std::memcpy(&immediate, &fastPair.lower, sizeof(immediate));
-                        m_state.i = vuNormalizeOperand(immediate);
+                        m_state.i = PS2X_VU_EXACT_HERE ? immediate : vuNormalizeOperand(immediate);
                     }
                     else if (fastPair.upperVfShadowReg != 0u)
                     {
@@ -3910,7 +4044,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             execUpper(decoded.upper);
             float immediate = 0.0f;
             std::memcpy(&immediate, &decoded.lower, sizeof(immediate));
-            m_state.i = vuNormalizeOperand(immediate);
+            m_state.i = PS2X_VU_EXACT_HERE ? immediate : vuNormalizeOperand(immediate);
         }
         else if (decoded.upperVfShadowReg != 0u)
         {

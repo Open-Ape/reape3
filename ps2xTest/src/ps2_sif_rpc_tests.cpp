@@ -9,10 +9,12 @@
 #include "runtime/ee_scheduler.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace ps2_syscalls;
@@ -234,6 +236,9 @@ namespace
             std::memset(ram + kReply, 0, 112);
             if (!command || !dma(kCommand, command, sizeof(packet), 0x40u))
                 return UINT32_MAX;
+            // A server on the IOP works while the EE's clock goes on.
+            for (uint32_t i = 0u; i < 100000u && !ps2_stubs::rawSifCommandWaits(); ++i)
+                env.runtime.eeScheduler().accountCycles(256u);
             ps2_stubs::pumpRawSifCommands(ram, &env.runtime);
             return readGuestStruct<uint32_t>(ram, kReply + 8u);
         }
@@ -248,6 +253,205 @@ namespace
             return handle != 0 && buffer != 0;
         }
     };
+
+    // A game with a SIF library of its own: its thread sends a call and sleeps, its handler for channel 5 takes each packet out of the buffer.
+    struct SleepingCaller
+    {
+        RawRpcWire *wire = nullptr;
+        int semaphore = 0;
+        unsigned interrupts = 0u, empty = 0u, beforeCheckpoint = 0u, afterFirst = 0u, afterSecond = 0u;
+        uint64_t sent = 0u, woken = 0u, fields = 0u;
+        uint32_t reply = 0u, function = 0u;
+    } g_caller;
+
+    constexpr uint32_t kCallerPc = 0x00112000u, kCallerResumePc = 0x00112010u, kCallerHandlerPc = 0x00112020u;
+
+    void callerHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ++g_caller.interrupts;
+        g_caller.empty += rdram[RawRpcWire::kReply] == 0u;
+        rdram[RawRpcWire::kReply] = 0u;
+        runtime->eeScheduler().signalSemaphore(g_caller.semaphore, true);
+        ctx->pc = 0u;
+    }
+
+    void callerEntry(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_caller.semaphore = runtime->eeScheduler().createSemaphore(0, 8, 0u, 0u);
+        runtime->eeScheduler().addIrqHandler(true, 5u, kCallerHandlerPc, true, 0u, 0u, 0u);
+        const std::array<uint32_t, 16> packet{64, 0, 0x8000000Au, 0, 0, 1, 2, kAbortRpcClient, 0u, 0u, kAbortRpcReceive, 4, 0, g_caller.wire->handle};
+        writeGuestStruct(rdram, RawRpcWire::kCommand, packet);
+        std::memset(rdram + RawRpcWire::kReply, 0, 112);
+        (void)g_caller.wire->dma(RawRpcWire::kCommand, g_caller.wire->command, sizeof(packet), 0x40u);
+        g_caller.sent = runtime->eeScheduler().snapshot().eeCycle;
+        ctx->pc = kCallerResumePc;
+        runtime->eeScheduler().waitSemaphore(g_caller.semaphore);
+    }
+
+    void callerResume(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (g_caller.reply == 0u)
+        {
+            g_caller.woken = runtime->eeScheduler().snapshot().eeCycle;
+            g_caller.fields = runtime->eeScheduler().currentVSyncTick();
+            g_caller.reply = readGuestStruct<uint32_t>(rdram, kAbortRpcReceive);
+            const std::array<uint32_t, 4> packet{16u, 0u, 0x80000011u, 0u};
+            for (int i = 0; i < 2; ++i)
+                (void)ps2_stubs::dispatchSifCommand(rdram, runtime, packet[2], packet.data(), sizeof(packet));
+            g_caller.beforeCheckpoint = g_caller.interrupts;
+        }
+        else if (g_caller.afterFirst == 0u)
+            g_caller.afterFirst = g_caller.interrupts;
+        // The thread does not stop by itself, so only the packets can bring it back to the scheduler before its time slice ends.
+        for (int i = 0; i < 100 && !runtime->eeCheckpointDue(8u); ++i)
+            if (i == 99)
+            {
+                g_caller.afterSecond = g_caller.interrupts;
+                ctx->pc = 0u;
+                runtime->requestStop();
+            }
+    }
+
+    // Calls at other moments: from a handler of the vertical blank that then goes on for longer than the call takes, and from the handler that has
+    // just taken an answer.
+    struct HandlerCalls
+    {
+        RawRpcWire *wire = nullptr;
+        std::vector<int> trace; // 1 2: the vertical blank's handler, 3: an answer, 4: the next call, 8 9: something ran in the middle of that handler
+        unsigned blanks = 0u, more = 0u, empty = 0u;
+        bool inside = false;
+        uint32_t reply = 0u;
+    } g_handlerCalls;
+
+    constexpr uint32_t kBlankPc = 0x00112030u, kBlankRestPc = 0x00112040u, kAnswerPc = 0x00112050u, kBusyPc = 0x00112060u, kBusyLoopPc = 0x00112070u;
+
+    void sendRawCall(uint8_t *rdram, const RawRpcWire &wire, uint32_t function = 0u, uint32_t size = 0u)
+    {
+        const std::array<uint32_t, 16> packet{64, 0, 0x8000000Au, 0, 0, 1, 2, kAbortRpcClient, function, size, kAbortRpcReceive, 8, 0, wire.handle};
+        writeGuestStruct(rdram, RawRpcWire::kCommand, packet);
+        (void)g_handlerCalls.wire->dma(RawRpcWire::kCommand, wire.command, sizeof(packet), 0x40u);
+    }
+
+    void answerHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
+    {
+        g_handlerCalls.trace.push_back(g_handlerCalls.inside ? 9 : 3);
+        g_handlerCalls.empty += rdram[RawRpcWire::kReply] == 0u;
+        rdram[RawRpcWire::kReply] = 0u;
+        g_handlerCalls.reply = readGuestStruct<uint32_t>(rdram, kAbortRpcReceive);
+        if (g_handlerCalls.more != 0u)
+        {
+            --g_handlerCalls.more;
+            writeGuestU32(rdram, kAbortRpcReceive, 0u);
+            g_handlerCalls.trace.push_back(4);
+            sendRawCall(rdram, *g_handlerCalls.wire);
+        }
+        ctx->pc = 0u;
+    }
+
+    void blankHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kBlankPc)
+        {
+            setRegU32(*ctx, 16, 0u);
+            ctx->pc = kBlankRestPc; // where the scheduler comes back to
+            if (++g_handlerCalls.blanks == 1u)
+            {
+                g_handlerCalls.inside = true;
+                g_handlerCalls.trace.push_back(1);
+                sendRawCall(rdram, *g_handlerCalls.wire);
+            }
+        }
+        while (g_handlerCalls.inside && ::getRegU32(ctx, 16) < 40u)
+        {
+            setRegU32(*ctx, 16, ::getRegU32(ctx, 16) + 1u);
+            if (runtime->eeCheckpointDue(5000u))
+                return;
+        }
+        if (g_handlerCalls.inside)
+            g_handlerCalls.trace.push_back(2);
+        g_handlerCalls.inside = false;
+        setRegU32(*ctx, 2, 0u);
+        ctx->pc = 0u;
+    }
+
+    void busyGame(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kBusyPc)
+        {
+            runtime->eeScheduler().addIrqHandler(true, 5u, kAnswerPc, true, 0u, 0u, 0u);
+            runtime->eeScheduler().addIrqHandler(false, 2u, kBlankPc, true, 0u, 0u, 0u);
+            ctx->pc = kBusyLoopPc;
+        }
+        if (g_handlerCalls.inside)
+            g_handlerCalls.trace.push_back(8);
+        while (!runtime->eeCheckpointDue(64u))
+            if (g_handlerCalls.blanks >= 3u)
+            {
+                ctx->pc = 0u;
+                runtime->requestStop();
+                return;
+            }
+    }
+
+    // The game switches interrupts off, makes a call and stays in that section for three fields. The answer waits, and the scheduler comes by
+    // at every vertical blank meanwhile.
+    void closedCaller(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        constexpr uint32_t kEie = 0x00010000u;
+        EeScheduler &scheduler = runtime->eeScheduler();
+        if (ctx->pc == kBusyPc)
+        {
+            scheduler.addIrqHandler(true, 5u, kAnswerPc, true, 0u, 0u, 0u);
+            ctx->cop0_status &= ~kEie; // di
+            sendRawCall(rdram, *g_handlerCalls.wire);
+            ctx->pc = kBusyLoopPc;
+        }
+        if ((ctx->cop0_status & kEie) == 0u)
+        {
+            while (scheduler.currentVSyncTick() < 3u)
+                if (runtime->eeCheckpointDue(5000u))
+                    return;
+            g_handlerCalls.trace.push_back(1);
+            ctx->cop0_status |= kEie; // ei
+        }
+        while (scheduler.currentVSyncTick() < 5u)
+            if (runtime->eeCheckpointDue(5000u))
+                return;
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    // A thread that starts a module (LOADFILE, function 6), or calls a server, and sleeps until the answer comes.
+    void waitingCaller(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kCallerPc)
+        {
+            g_caller.semaphore = runtime->eeScheduler().createSemaphore(0, 8, 0u, 0u);
+            runtime->eeScheduler().addIrqHandler(true, 5u, kCallerHandlerPc, true, 0u, 0u, 0u);
+            std::memset(rdram + RawRpcWire::kReply, 0, 112);
+            sendRawCall(rdram, *g_caller.wire, g_caller.function, g_caller.function != 0u ? 260u : 0u);
+            ctx->pc = kCallerResumePc;
+            runtime->eeScheduler().waitSemaphore(g_caller.semaphore);
+        }
+        g_caller.reply = readGuestStruct<uint32_t>(rdram, kAbortRpcReceive);
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    void runWaitingCaller(TestEnv &env, RawRpcWire &wire, uint32_t function)
+    {
+        env.runtime.registerFunction(kCallerPc, waitingCaller);
+        env.runtime.registerFunction(kCallerResumePc, waitingCaller);
+        env.runtime.registerFunction(kCallerHandlerPc, callerHandler);
+        g_caller = {};
+        g_caller.wire = &wire;
+        g_caller.function = function;
+        g_handlerCalls = {};
+        g_handlerCalls.wire = &wire;
+        R5900Context main{};
+        main.pc = kCallerPc;
+        env.runtime.eeScheduler().reset(env.rdram.data(), main);
+    }
 
     struct AbortRpcRun
     {
@@ -468,6 +672,117 @@ void register_ps2_sif_rpc_tests()
             }
         });
 
+        tc.Run("a caller sleeps until the IOP answers, and every packet is one interrupt", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(loadAbortRpcIrx(env, false).moduleId > 0, "native module");
+            RawRpcWire wire(env);
+            t.IsTrue(wire.bind(kAbortRpcSid), "bind");
+            env.runtime.registerFunction(kCallerPc, callerEntry);
+            env.runtime.registerFunction(kCallerResumePc, callerResume);
+            env.runtime.registerFunction(kCallerHandlerPc, callerHandler);
+            g_caller = {};
+            g_caller.wire = &wire;
+            R5900Context main{};
+            main.pc = kCallerPc;
+            env.runtime.eeScheduler().reset(env.rdram.data(), main);
+            env.runtime.eeScheduler().run();
+            t.Equals(g_caller.reply, kNativeReply, "the result should be there when the caller wakes");
+            t.Equals(g_caller.fields, uint64_t{0u}, "the caller should not sleep until the next vertical blank");
+            t.IsTrue(g_caller.woken - g_caller.sent > 8u && g_caller.woken - g_caller.sent < 20000u, "the call should take the time that the IOP needs for it");
+            t.Equals(g_caller.beforeCheckpoint, 1u, "a packet should not come before a checkpoint");
+            t.Equals(g_caller.afterSecond, 3u, "two more packets should give two more interrupts, without waiting for the end of the time slice");
+            t.Equals(g_caller.empty, 0u, "no interrupt without a packet");
+        });
+
+        tc.Run("a call from a handler is answered after that handler", [](TestCase &t)
+        {
+            for (const unsigned more : {0u, 3u}) // the handler of an answer makes this many calls more
+            {
+                TestEnv env;
+                t.IsTrue(loadAbortRpcIrx(env, false).moduleId > 0, "native module");
+                RawRpcWire wire(env);
+                t.IsTrue(wire.bind(kAbortRpcSid), "bind");
+                env.runtime.registerFunction(kBusyPc, busyGame);
+                env.runtime.registerFunction(kBusyLoopPc, busyGame);
+                env.runtime.registerFunction(kBlankPc, blankHandler);
+                env.runtime.registerFunction(kBlankRestPc, blankHandler);
+                env.runtime.registerFunction(kAnswerPc, answerHandler);
+                g_handlerCalls = {};
+                g_handlerCalls.wire = &wire;
+                g_handlerCalls.more = more;
+                std::memset(env.rdram.data() + RawRpcWire::kReply, 0, 112);
+                R5900Context main{};
+                main.pc = kBusyPc;
+                env.runtime.eeScheduler().reset(env.rdram.data(), main);
+                env.runtime.eeScheduler().run();
+                std::vector<int> order{1, 2, 3};
+                for (unsigned i = 0u; i < more; ++i)
+                    order.insert(order.end(), {4, 3});
+                t.IsTrue(g_handlerCalls.trace == order, "the handler runs to its end, then every answer comes once");
+                t.Equals(g_handlerCalls.reply, kNativeReply, "the result belongs to the call");
+                t.Equals(g_handlerCalls.empty, 0u, "no interrupt without a packet");
+            }
+        });
+
+        tc.Run("an answer waits while the game has interrupts off, and comes once", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(loadAbortRpcIrx(env, false).moduleId > 0, "native module");
+            RawRpcWire wire(env);
+            t.IsTrue(wire.bind(kAbortRpcSid), "bind");
+            env.runtime.registerFunction(kBusyPc, closedCaller);
+            env.runtime.registerFunction(kBusyLoopPc, closedCaller);
+            env.runtime.registerFunction(kAnswerPc, answerHandler);
+            g_handlerCalls = {};
+            g_handlerCalls.wire = &wire;
+            std::memset(env.rdram.data() + RawRpcWire::kReply, 0, 112);
+            R5900Context main{};
+            main.pc = kBusyPc;
+            env.runtime.eeScheduler().reset(env.rdram.data(), main);
+            env.runtime.eeScheduler().run();
+            t.IsTrue(g_handlerCalls.trace == std::vector<int>{1, 3}, "the answer comes once, when interrupts are on again");
+            t.Equals(g_handlerCalls.reply, kNativeReply, "the result belongs to the call");
+            t.Equals(g_handlerCalls.empty, 0u, "no interrupt without a packet");
+        });
+
+        tc.Run("a module start over the wire is answered when the module has started", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(loadAbortRpcIrx(env, false).moduleId > 0, "native module");
+            std::vector<uint8_t> image(0x600u);
+            std::memcpy(image.data(), env.runtime.memory().getRDRAM() + 0x70000u, image.size());
+            RawRpcWire wire(env);
+            t.IsTrue(wire.bind(0x80000006u), "bind LOADFILE");
+            const uint32_t address = env.runtime.allocateIopMemory(static_cast<uint32_t>(image.size()), 64u);
+            const std::array<uint32_t, 65> arguments{address, 0u};
+            t.IsTrue(address != 0u && env.runtime.writeIopMemory(address, image.data(), image.size()) &&
+                     env.runtime.writeIopMemory(wire.buffer, arguments.data(), sizeof(arguments)), "the image is in the IOP's memory");
+            runWaitingCaller(env, wire, 6u);
+            env.runtime.eeScheduler().run();
+            t.IsTrue(static_cast<int32_t>(g_caller.reply) > 0, "the answer has the module's number");
+            t.Equals(g_caller.interrupts, 1u, "one answer");
+            t.Equals(g_caller.empty, 0u, "no interrupt without a packet");
+        });
+
+        tc.Run("the end of the program does not wait for an answer of the IOP", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(loadAbortRpcIrx(env, true).moduleId > 0, "native module"); // its server never answers
+            RawRpcWire wire(env);
+            t.IsTrue(wire.bind(kAbortRpcSid), "bind");
+            runWaitingCaller(env, wire, 0u);
+            std::thread window([&env]
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                env.runtime.requestStop();
+            });
+            env.runtime.eeScheduler().run();
+            window.join();
+            t.Equals(g_caller.interrupts, 0u, "no answer came");
+            t.Equals(g_caller.reply, 0u, "the caller did not wake");
+        });
+
         tc.Run("raw RPC preserves transferred arguments after EE source reuse without touching the guest heap", [](TestCase &t)
         {
             TestEnv env;
@@ -505,7 +820,7 @@ void register_ps2_sif_rpc_tests()
             t.IsTrue(env.runtime.romDevice().configure({"fileio_wire_test.elf", 0u, 0u}, &error), "ROM profile");
             RawRpcWire wire(env);
             auto *ram = env.rdram.data();
-            constexpr uint32_t kBuffers[] = {0x3A000u, 0x3A440u}, kResult = 0x3B000u, kData = 0x3C000u;
+            static constexpr uint32_t kBuffers[] = {0x3A000u, 0x3A440u}, kResult = 0x3B000u, kData = 0x3C000u;
             uint32_t turn = 0u;
             const auto send = [&](uint32_t function, const void *data, uint32_t size)
             {
@@ -656,7 +971,7 @@ void register_ps2_sif_rpc_tests()
         {
             TestEnv env;
 
-            env.runtime.eeScheduler().accountCycles(80u);
+            env.runtime.eeScheduler().accountCycles(800u);
             const uint64_t cyclesBeforeInit = env.runtime.iopDebugSnapshot().emulatorCycles;
             t.IsTrue(cyclesBeforeInit != 0u, "IOP cycle counter should advance before RPC initialization");
 

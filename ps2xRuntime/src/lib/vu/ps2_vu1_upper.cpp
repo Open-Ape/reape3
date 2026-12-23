@@ -4,6 +4,10 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64) && !defined(PS2X_EXACT_AVX2)
+#define PS2X_EXACT_AVX2 1 // only behind g_ps2VuExact
+#endif
+#include "ps2_exact_simd.h"
 
 namespace
 {
@@ -64,6 +68,23 @@ void VU1Interpreter::execUpper(uint32_t instr)
     uint8_t op = instr & 0x3F;
 
     float *vd = m_state.vf[fd];
+    if (PS2X_VU_EXACT_HERE)
+    {
+        // Minimum, maximum and absolute value: all bits of the operands count and stay.
+        const bool isSpecial = op >= 0x3Cu;
+        const uint32_t code = isSpecial ? (instr & 3u) | ((instr >> 4) & 0x7Cu) : op;
+        const bool larger = !isSpecial && ((code >= 0x10u && code <= 0x13u) || code == 0x1Du || code == 0x2Bu);
+        const bool smaller = !isSpecial && ((code >= 0x14u && code <= 0x17u) || code == 0x1Fu || code == 0x2Fu);
+        if (larger || smaller || (isSpecial && code == 0x1Du))
+        {
+            const __m128 x = _mm_loadu_ps(m_state.vf[fs]);
+            const __m128 y = code < 0x18u ? _mm_load1_ps(&m_state.vf[ft][code & 3u]) : code < 0x20u ? _mm_load1_ps(&m_state.i) : _mm_loadu_ps(m_state.vf[ft]);
+            float result[4];
+            _mm_storeu_ps(result, larger ? ps2x_exact::maximum(x, y) : smaller ? ps2x_exact::minimum(x, y) : _mm_andnot_ps(_mm_set1_ps(-0.0f), x));
+            applyDest(isSpecial ? m_state.vf[ft] : vd, result, dest);
+            return;
+        }
+    }
     float normalizedVs[4];
     float normalizedVt[4];
     float normalizedAcc[4];

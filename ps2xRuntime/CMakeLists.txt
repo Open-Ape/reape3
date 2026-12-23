@@ -17,6 +17,7 @@ option(PS2X_STRICT_RETURN_DIAGNOSTICS "Route generated JR $ra returns through ru
 option(PS2X_SHOW_WINDOWS_CONSOLE "Show a console window for ps2EntryRunner on Windows release builds" ON)
 option(PS2X_ENABLE_DEBUG_UI "Build the desktop runtime debug UI" ON)
 option(PS2X_PAD_PORT2 "Connect a second controller (second gamepad or keyboard) to PS2 port 2" OFF)
+option(PS2X_EE_EXACT "Give float instructions the console's result to the last bit, in translated code and vector units (needs AVX2)" OFF)
 
 if(PS2X_ENABLE_SCCACHE)
     find_program(PS2X_SCCACHE_PROGRAM sccache)
@@ -387,6 +388,9 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_iop_host.cpp
     src/lib/ps2_reference.cpp
     src/lib/ps2_memory.cpp
+    src/lib/ipu/codes.cpp
+    src/lib/ipu/ipu.cpp
+    src/lib/ipu/picture.cpp
     src/lib/ps2_pad.cpp
     src/lib/ps2_native_gamepad.cpp
     src/lib/ps2_slow_log.cpp
@@ -427,6 +431,15 @@ endif()
 if(PS2X_STRICT_RETURN_DIAGNOSTICS)
     target_compile_definitions(ps2_runtime PUBLIC
         PS2X_STRICT_RETURN_DIAGNOSTICS=1
+    )
+endif()
+
+# Game code and runtime have to agree, so everything that links the runtime gets it too. MSVC takes the AVX2 intrinsics without a switch of its own;
+# other compilers choose by their target (-mavx2).
+if(PS2X_EE_EXACT)
+    target_compile_definitions(ps2_runtime PUBLIC
+        PS2X_EE_EXACT=1
+        $<$<CXX_COMPILER_ID:MSVC>:PS2X_EXACT_AVX2=1>
     )
 endif()
 

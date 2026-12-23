@@ -33,13 +33,22 @@ namespace ps2x::iop::detail
         constexpr uint32_t kInterruptTransferDone = 0x1u;
 
         constexpr uint32_t kSend3Port = 0x3u;
+        constexpr uint32_t kSend3SecondDivisor = 1u << 30u;
         constexpr uint32_t kSend3LengthMask = 0x1FFu;
         constexpr uint32_t kSend3TxShift = 8u;
         constexpr uint32_t kSend3RxShift = 18u;
 
         constexpr uint32_t kDmaToDevice = 1u;
         constexpr uint64_t kCompletionBaseCycles = 1'000u;
-        constexpr uint64_t kCyclesPerByte = 1'200u;
+        // The bus runs at 48 MHz divided by what the driver writes into the port's control register: 192 for the 250 kHz of the PS1,
+        // 96 for a DualShock 2 and 2 for a PS2 memory card. The eight bits of a byte take 6.144 IOP cycles times that number. (That one
+        // register holds two divisors and that a descriptor chooses is from the PS2SDK's drivers, the 250 kHz from psx-spx.)
+        constexpr uint64_t kByteMilliCycles = 6'144u;
+        constexpr uint32_t kPs1Divisor = 192u;
+        // The device acknowledges every byte before the next one is sent. A PS1 listens for that 2 to 3 us after the byte at the earliest,
+        // and the line has to stay low for 2 us (psx-spx). How long a PS2 card or a DualShock 2 takes is not known: 5 us is assumed. It
+        // gives a card 170 KB in a second. The time in which the card's memory is programmed or erased is not modelled.
+        constexpr uint64_t kAcknowledgeMilliCycles = 184'320u;
     }
 
     IopSio2::IopSio2(IopHost &host, IopMemory &memory) noexcept
@@ -263,15 +272,19 @@ namespace ps2x::iop::detail
     {
         m_busy = true;
         m_cancelled = false;
-        uint64_t delay = kCompletionBaseCycles;
+        uint64_t milliCycles = 0u;
         for (const auto d : m_send3)
         {
             if (!d)
                 break;
-            delay += std::max((d >> kSend3TxShift) & kSend3LengthMask,
-                              (d >> kSend3RxShift) & kSend3LengthMask) * kCyclesPerByte;
+            const uint64_t bytes = std::max((d >> kSend3TxShift) & kSend3LengthMask, (d >> kSend3RxShift) & kSend3LengthMask);
+            const uint32_t control = m_portControl[(d & kSend3Port) * 2u];
+            uint32_t divisor = (d & kSend3SecondDivisor) ? control >> 24u : (control >> 16u) & 0xFFu;
+            if (divisor == 0u)
+                divisor = kPs1Divisor; // not set
+            milliCycles += bytes * (divisor * kByteMilliCycles + kAcknowledgeMilliCycles);
         }
-        m_completion = Completion{++m_generation, delay};
+        m_completion = Completion{++m_generation, kCompletionBaseCycles + milliCycles / 1'000u};
     }
 
     uint32_t IopSio2::complete(uint64_t generation)

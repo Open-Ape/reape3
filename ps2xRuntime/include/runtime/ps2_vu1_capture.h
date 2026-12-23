@@ -14,6 +14,7 @@ class GS;
 //   PS2X_VU1_CAPTURE_AFTER=<seconds>  start this long after the first VU1 run (default 0)
 //   PS2X_VU1_CAPTURE_COUNT=<n>        number of runs to record (default 3000)
 //   PS2X_VU1_CAPTURE_EVERY=<n>        record every n-th run (default 1)
+//   PS2X_VU1_CAPTURE_PER_START=<n>   keep at most n runs of every program and start address, spread over time
 //   PS2X_VU1_CAPTURE_UNFINISHED=1    keep only runs that the compiled kernel did not finish
 // execute() starts from a reset scheduler, so a recorded run does not depend on anything else.
 //

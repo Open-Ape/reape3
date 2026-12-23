@@ -4,12 +4,18 @@
 constexpr uint32_t kThreadReturnSentinel = 0x1FFFFF00u;
 constexpr uint32_t kCallReturnSentinel = 0x1FFFFF04u;
 constexpr uint64_t kIopClockHz = 36'864'000ull;
+constexpr uint64_t kEeCyclesPerIopCycle = 8u; // both processors run from one crystal
+// While the clock of the EE goes on, the IOP follows it in steps of 0.9 microseconds. Following every branch of the EE's code would
+// cost more than the IOP's own work. What the EE itself does to the IOP is not affected: the IOP is brought up to that moment first.
+constexpr uint64_t kEeCyclesPerStep = 256u;
 // NTSC field cadence (approximately 59.94 Hz).  VBlank imports are
 // scheduler waits, not no-op timing hints: returning immediately lets
 // high-priority IRX threads busy-loop and starve RPC server threads.
 constexpr uint64_t kVblankPeriodCycles = (kIopClockHz * 1001ull + 30'000ull) / 60'000ull;
 constexpr uint64_t kVblankEndPhaseCycles = kVblankPeriodCycles / 16ull;
 constexpr uint32_t kDefaultSlice = 256u;
+// The SPU2 output goes to the host about every 5 ms of emulated time (256 samples).
+constexpr uint64_t kAudioFlushCycles = 256u * 768u;
 constexpr uint32_t kMaxCallInstructions = 2'000'000u;
 constexpr uint32_t kModuleLoadBase = 0x00010000u;
 constexpr uint32_t kStackGuardBytes = 64u;

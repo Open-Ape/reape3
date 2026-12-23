@@ -1,3 +1,4 @@
+#include "ps2recomp/codegen_helpers.h"
 #include "ps2recomp/Emitters/function_emitter.h"
 #include "ps2recomp/code_generator.h"
 #include "ps2recomp/ee_cycle_costs.h"
@@ -84,7 +85,10 @@ namespace ps2recomp
             sanitizedName = nameBuilder.str();
         }
 
-        ss << "void " << sanitizedName << "(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {\n";
+        // The register file and guest memory never overlap. The declaration comes first because the names of the Microsoft
+        // ABI would carry the __restrict otherwise.
+        ss << "void " << sanitizedName << "(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime);\n";
+        ss << "void " << sanitizedName << "(uint8_t* rdram, R5900Context* __restrict ctx, PS2Runtime *runtime) {\n";
         ss << "#ifdef PS2_FUNCTION_LOG_TRACKER\n";
         ss << "    PS_LOG_ENTRY(\"" << sanitizedName << "\");\n";
         ss << "#endif\n";
@@ -93,6 +97,11 @@ namespace ps2recomp
         ss << "    [[maybe_unused]] uint32_t eeCost8 = 0u;\n";
         if (!resumeTargets.empty())
         {
+            // A call enters at the first instruction; only a resumed function has to look for its place.
+            if (!std::binary_search(resumeTargets.begin(), resumeTargets.end(), function.start))
+            {
+                ss << "    if (ctx->pc != 0x" << std::hex << function.start << std::dec << "u) [[unlikely]]\n";
+            }
             ss << "    switch (ctx->pc) {\n";
             for (uint32_t target : resumeTargets)
             {
@@ -210,10 +219,26 @@ namespace ps2recomp
                         continue;
                     }
 
-                    ss << "    ctx->pc = 0x" << std::hex << inst.address << "u;\n"
-                       << std::dec;
                     const MemoryAccessHint memoryHint = resolveMemoryAccessHint(inst, constantRegisters);
-                    ss << "    " << cg.translateInstruction(inst, memoryHint);
+                    const std::string code = cg.translateInstruction(inst, memoryHint);
+                    // A branch whose delay slot is itself a target starts by comparing ctx->pc with it.
+                    const bool nextReadsPc = i + 1 < instructions.size() && instructions[i + 1].hasDelaySlot &&
+                                             internalTargets.contains(instructions[i + 1].address + 4u);
+                    const std::optional<std::string> quiet =
+                        nextReadsPc ? std::nullopt : codegen::withoutPcStore(code, inst.address);
+                    if (quiet)
+                    {
+                        ss << "    " << *quiet;
+                    }
+                    else
+                    {
+                        if (!code.starts_with("ctx->pc = ")) // SYSCALL stores the address behind it first
+                        {
+                            ss << "    ctx->pc = 0x" << std::hex << inst.address << "u;\n"
+                               << std::dec;
+                        }
+                        ss << "    " << code;
+                    }
                     if (inst.isMmio)
                     {
                         ss << " // MMIO: 0x" << std::hex << inst.mmioAddress << std::dec;

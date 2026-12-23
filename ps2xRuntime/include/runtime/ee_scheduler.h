@@ -278,8 +278,12 @@ public:
     void run();
     void requestStop();
     void postEvent(EeEvent event);
+    // The running code goes back to the scheduler at its next checkpoint.
+    void requestCheckpoint() noexcept;
     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
     void accountCycles(uint32_t cycles) noexcept;
+    // Books the cycles generated code has counted in the quiet window and closes it.
+    void syncQuietCycles() noexcept;
     [[nodiscard]] bool isExecutingGuest() const noexcept;
 
     // Kernel object API. All calls except postEvent/requestStop execute on the
@@ -319,7 +323,7 @@ public:
     void queueInvocation(GuestInvocation invocation);
     [[noreturn]] void invokeCurrent(GuestInvocation invocation);
     [[noreturn]] void invokeCurrentSequence(std::vector<GuestInvocation> invocations);
-    [[nodiscard]] bool hasInvocation(GuestInvocationKind kind, uint64_t tag) const;
+    [[nodiscard]] bool hasInvocation(GuestInvocationKind kind, uint64_t tag) const; // of an interrupt the tag does not count
     [[nodiscard]] uint32_t invocationStackTop();
     void resetInvocationStacks();
 
@@ -329,11 +333,14 @@ public:
                       bool append,
                       uint32_t argument,
                       uint32_t gp,
-                      uint32_t sp);
+                      uint32_t sp,
+                      int before = 0); // id of the handler that comes right after the new one; 0: append decides
     int removeIrqHandler(bool dmac, uint32_t cause, int id);
     int setIrqHandlerEnabled(bool dmac, int id, bool enabled);
     int setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled);
     void dispatchIrq(bool dmac, uint32_t cause);
+    [[nodiscard]] bool irqQueued(bool dmac, uint32_t cause) const;
+    void ipuInterruptRaised();
     void setVSyncFlag(uint32_t flagAddress, uint32_t tickAddress);
     [[nodiscard]] uint64_t currentVSyncTick() const noexcept;
     uint32_t setGsVSyncCallback(uint32_t callback, uint32_t gp, uint32_t sp);
@@ -382,6 +389,12 @@ private:
     void makeDormant(GuestThread &thread);
     void removeFromWaitObject(GuestThread &thread);
     [[noreturn]] void blockCurrent(EeWaitState wait);
+    [[nodiscard]] const EeIrqHandler *nextIrqHandler(bool dmac, uint32_t cause, int after) const;
+    [[nodiscard]] int irqListPlace(bool dmac, int id, int before) const;
+    void continueIrqList(GuestInvocation &completed);
+    bool callIrqHandlers(GuestThread &running, bool dmac, uint32_t cause);
+    bool deliverIpuInterrupts();
+    bool serveIpuInterrupts();
     void makeReady(GuestThread &thread, int result, bool interruptSafe);
     void requestPreemptionIfHigher(const GuestThread &readyThread, bool interruptSafe);
     void applyPendingPreemption();
@@ -397,6 +410,8 @@ private:
     void updateNextDeadline();
     [[nodiscard]] bool hasReadyAtOrAbovePriority(int priority) const;
     void renewTimeSlice();
+    void openQuietWindow() noexcept;
+    [[nodiscard]] bool interruptsOff() const;
     void copyMainContextToRuntime();
     void publishDebugContext(const R5900Context &context);
     void publishIdleDebugContext();
@@ -425,6 +440,7 @@ private:
     uint32_t m_enabledDmacMask = 0xFFFFFFFFu;
     int m_currentThreadId = 0;
     bool m_rescheduleRequested = false;
+    bool m_rescheduleHeld = false; // the same, asked for by an interrupt while the running code had interrupts switched off
     bool m_timeSliceExpired = false;
     bool m_insideInterrupt = false;
     uint32_t m_pendingEeTimerInterrupts = 0;
@@ -434,7 +450,7 @@ private:
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_guestExecuting{false};
     std::atomic<bool> m_stopRequested{false};
-    std::atomic<bool> m_checkpointPending{false};
+    std::atomic<bool> &m_checkpointPending; // PS2Runtime::m_eeCheckpointPending, next to the quiet window
     uint32_t m_debugPublishCountdown = 0u;
 
     mutable std::mutex m_eventMutex;

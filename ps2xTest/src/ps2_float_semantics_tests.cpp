@@ -60,6 +60,7 @@ namespace
         uint32_t fs;
         uint32_t ft;
         uint32_t result;
+        // What the ordinary form does with the row. The exact form (PS2X_EE_EXACT) has to match every one.
         // 0: must match exactly.
         // 1: the hardware does not round to nearest (ADD.S and MUL.S drop the low bits, the divide unit has its
         //    own rule); rounding is not emulated, so the row differs in the last mantissa bit.
@@ -106,10 +107,11 @@ void register_ps2_float_semantics_tests()
         {
             for (const HardwareVector &v : kHardwareVectors)
             {
-                if (v.known == 2)
+                const int known = PS2X_EE_EXACT ? 0 : v.known;
+                if (known == 2)
                     continue;
                 const uint32_t got = runHardwareOp(v);
-                if (v.known == 1)
+                if (known == 1)
                 {
                     const uint32_t distance = got > v.result ? got - v.result : v.result - got;
                     t.IsTrue(distance == 1u, describe(v, got));

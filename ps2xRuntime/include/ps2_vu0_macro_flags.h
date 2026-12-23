@@ -37,7 +37,11 @@ inline void ps2_vu0_fmac_flags(R5900Context *ctx, __m128 result, uint32_t dest)
             mac |= 0x0001u << shift; // Z
         else if (exponent == 0u)
             mac |= 0x0101u << shift; // denormal result: underflow, written as zero
+#if PS2X_EE_EXACT
+        else if ((value & 0x7FFFFFFFu) == 0x7FFFFFFFu) // exponent 255 is an ordinary number
+#else
         else if (exponent == 0xFFu)
+#endif
             mac |= 0x1000u << shift; // overflow
     }
 

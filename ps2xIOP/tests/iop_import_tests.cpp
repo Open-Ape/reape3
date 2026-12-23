@@ -14,6 +14,7 @@
 #include <iostream>
 #include <fstream>
 #include <filesystem>
+#include <initializer_list>
 #include <string>
 #include <string_view>
 
@@ -102,6 +103,242 @@ namespace
             return true;
         std::cerr << "FAIL: " << message << '\n';
         return false;
+    }
+
+    // Runs a few hand-assembled instructions one at a time on the bare processor.
+    struct CpuProbe
+    {
+        static constexpr uint32_t code = 0x00002000u;
+        static constexpr uint32_t data = 0x00003000u;
+        static constexpr uint32_t oldT0 = 0xA1B2C3D4u;
+        static constexpr uint32_t oldT1 = 0x51627384u;
+        static constexpr uint32_t t0 = 8u, t1 = 9u, t2 = 10u, a0 = 4u;
+        static constexpr uint32_t nop = 0u;
+        static constexpr uint32_t copyT0ToT2 = 0x01005021u; // addu t2, t0, zero
+
+        // The top bits differ from byte to byte so that sign extension and a
+        // byte taken from the wrong lane both show.
+        static constexpr uint8_t bytes[8] = {0x91u, 0x12u, 0xE3u, 0x74u, 0xC5u, 0x36u, 0xA7u, 0x08u};
+
+        IopMemory memory;
+        IopCpuCore core{memory};
+        IopCpuState cpu;
+
+        explicit CpuProbe(std::initializer_list<uint32_t> words)
+        {
+            for (uint32_t i = 0u; i < 8u; ++i)
+                memory.write8(data + i, bytes[i]);
+            uint32_t address = code;
+            for (const uint32_t word : words)
+            {
+                memory.write32(address, word);
+                address += 4u;
+            }
+            cpu.pc = code;
+            cpu.gpr[a0] = data;
+            cpu.gpr[t0] = oldT0;
+            cpu.gpr[t1] = oldT1;
+        }
+
+        void step(uint32_t count)
+        {
+            while (count-- != 0u)
+                (void)core.executeInstruction(cpu);
+        }
+
+        static uint32_t memoryOp(uint32_t opcode, uint32_t target, uint32_t offset, uint32_t base = a0)
+        {
+            return (opcode << 26u) | (base << 21u) | (target << 16u) | offset;
+        }
+    };
+
+    constexpr uint32_t kLwl = 0x22u;
+    constexpr uint32_t kLwr = 0x26u;
+
+    // Expected values are built byte by byte from the documented little-endian
+    // rule, not with the masks and shifts of the processor under test.
+    uint32_t mergeUnaligned(uint32_t opcode, uint32_t offset, uint32_t reg)
+    {
+        uint8_t lane[4];
+        for (uint32_t i = 0u; i < 4u; ++i)
+            lane[i] = static_cast<uint8_t>(reg >> (8u * i));
+        const uint32_t wordStart = offset - offset % 4u;
+        if (opcode == kLwl)
+        {
+            uint32_t to = 3u;
+            for (uint32_t from = offset + 1u; from-- > wordStart; --to)
+                lane[to] = CpuProbe::bytes[from];
+        }
+        else
+        {
+            uint32_t to = 0u;
+            for (uint32_t from = offset; from < wordStart + 4u; ++from, ++to)
+                lane[to] = CpuProbe::bytes[from];
+        }
+        uint32_t value = 0u;
+        for (uint32_t i = 4u; i-- > 0u;)
+            value = value * 256u + lane[i];
+        return value;
+    }
+
+    struct CheckCount
+    {
+        uint32_t total = 0u;
+        uint32_t failed = 0u;
+
+        void equal(uint32_t actual, uint32_t expected)
+        {
+            ++total;
+            failed += actual == expected ? 0u : 1u;
+        }
+
+        bool passed(std::string_view message) const
+        {
+            if (failed == 0u)
+                return total != 0u;
+            std::cerr << "FAIL: " << message << " (" << failed << " of " << total << " checks)\n";
+            return false;
+        }
+    };
+
+    bool testUnalignedLoadPairs()
+    {
+        using P = CpuProbe;
+        CheckCount adjacent, separated, delaySlot, wholeWord, otherRegister;
+        for (const uint32_t first : {kLwl, kLwr})
+        {
+            const uint32_t second = first == kLwl ? kLwr : kLwl;
+            for (uint32_t i = 0u; i < 4u; ++i)
+            {
+                for (uint32_t j = 0u; j < 8u; ++j)
+                {
+                    const uint32_t half = mergeUnaligned(first, i, P::oldT0);
+                    const uint32_t both = mergeUnaligned(second, j, half);
+                    const uint32_t op1 = P::memoryOp(first, P::t0, i);
+                    const uint32_t op2 = P::memoryOp(second, P::t0, j);
+
+                    P pair{op1, op2, P::nop};
+                    pair.step(3u);
+                    adjacent.equal(pair.cpu.gpr[P::t0], both);
+
+                    P spaced{op1, P::nop, op2, P::nop};
+                    spaced.step(4u);
+                    separated.equal(spaced.cpu.gpr[P::t0], both);
+
+                    // Only the merge input of LWL/LWR bypasses the load delay.
+                    // An ordinary reader in the same slot still gets the old value.
+                    P reader{op1, P::copyT0ToT2, op2, P::nop};
+                    reader.step(4u);
+                    delaySlot.equal(reader.cpu.gpr[P::t2], P::oldT0);
+                    separated.equal(reader.cpu.gpr[P::t0], both);
+
+                    P two{op1, P::memoryOp(second, P::t1, j), P::nop};
+                    two.step(3u);
+                    otherRegister.equal(two.cpu.gpr[P::t0], half);
+                    otherRegister.equal(two.cpu.gpr[P::t1], mergeUnaligned(second, j, P::oldT1));
+                }
+            }
+
+            // The use the pair exists for: one word from any byte address.
+            for (uint32_t start = 0u; start < 4u; ++start)
+            {
+                uint32_t expected = 0u;
+                for (uint32_t i = 4u; i-- > 0u;)
+                    expected = expected * 256u + P::bytes[start + i];
+                P word{P::memoryOp(first, P::t0, first == kLwl ? start + 3u : start),
+                       P::memoryOp(second, P::t0, second == kLwl ? start + 3u : start), P::nop};
+                word.step(3u);
+                wholeWord.equal(word.cpu.gpr[P::t0], expected);
+            }
+        }
+        bool ok = adjacent.passed("LWL/LWR did not merge with the load still in the delay slot");
+        ok &= wholeWord.passed("back-to-back LWL/LWR did not load the unaligned word");
+        ok &= separated.passed("LWL/LWR with an instruction between them merged wrongly");
+        ok &= delaySlot.passed("an ordinary reader in the LWL/LWR delay slot did not see the old register");
+        ok &= otherRegister.passed("LWL/LWR of different registers affected each other");
+        return ok;
+    }
+
+    bool testUnalignedLoadNeighbours()
+    {
+        using P = CpuProbe;
+        CheckCount plainLoad, aluWrite, sameBase, branch, exception;
+        for (const uint32_t opcode : {kLwl, kLwr})
+        {
+            const uint32_t other = opcode == kLwl ? kLwr : kLwl;
+            for (uint32_t i = 0u; i < 4u; ++i)
+            {
+                const uint32_t op = P::memoryOp(opcode, P::t0, i);
+                const uint32_t half = mergeUnaligned(opcode, i, P::oldT0);
+                const uint32_t last = P::memoryOp(other, P::t0, i);
+                const uint32_t both = mergeUnaligned(other, i, half);
+
+                // LB, LH, LW, LBU, LHU of bytes 4.. with their extended values.
+                const struct { uint32_t opcode, value; } plain[] = {
+                    {0x20u, 0xFFFFFFC5u}, {0x21u, 0x000036C5u}, {0x23u, 0x08A736C5u},
+                    {0x24u, 0x000000C5u}, {0x25u, 0x000036C5u}};
+                for (const auto &load : plain)
+                {
+                    P same{P::memoryOp(load.opcode, P::t0, 4u), op, P::nop};
+                    same.step(3u);
+                    plainLoad.equal(same.cpu.gpr[P::t0], mergeUnaligned(opcode, i, load.value));
+
+                    P different{P::memoryOp(load.opcode, P::t1, 4u), op, P::nop};
+                    different.step(3u);
+                    plainLoad.equal(different.cpu.gpr[P::t0], half);
+                    plainLoad.equal(different.cpu.gpr[P::t1], load.value);
+                }
+
+                // A later write in the delay slot replaces the load, so the
+                // second half must merge with that write.
+                P alu{op, 0x24081234u, last, P::nop}; // addiu t0, zero, 0x1234
+                alu.step(4u);
+                aluWrite.equal(alu.cpu.gpr[P::t0], mergeUnaligned(other, i, 0x1234u));
+
+                // The address is an ordinary register read: no bypass there.
+                P base{P::memoryOp(opcode, P::t0, i, P::t0), P::memoryOp(other, P::t0, i, P::t0), P::nop};
+                base.cpu.gpr[P::t0] = P::data;
+                base.step(3u);
+                sameBase.equal(base.cpu.gpr[P::t0],
+                               mergeUnaligned(other, i, mergeUnaligned(opcode, i, P::data)));
+
+                // First half in a branch delay slot, second half at the target.
+                P taken{0x10000002u, op, 0x24080000u, last, P::nop}; // beq zero, zero, +2
+                taken.step(4u);
+                branch.equal(taken.cpu.gpr[P::t0], both);
+                branch.equal(taken.cpu.pc, P::code + 20u);
+
+                // A branch between the halves compares the old value.
+                P compare{op, 0x11090002u, P::nop, 0x24080000u, last, P::nop}; // beq t0, t1, +2
+                compare.cpu.gpr[P::t1] = P::oldT0;
+                compare.step(5u);
+                branch.equal(compare.cpu.gpr[P::t0], both);
+                branch.equal(compare.cpu.pc, P::code + 24u);
+
+                // An exception is precise: the load before it has completed
+                // when the handler saves the registers.
+                P trap{op, 0x0000000Cu, last, P::nop}; // syscall
+                trap.step(2u);
+                exception.equal(trap.cpu.gpr[P::t0], half);
+                trap.cpu.pc = trap.cpu.cop0[14] + 4u;
+                trap.step(2u);
+                exception.equal(trap.cpu.gpr[P::t0], both);
+
+                P interrupt{op, last, P::nop};
+                interrupt.step(1u);
+                interrupt.core.raiseException(interrupt.cpu, 0u, interrupt.cpu.pc, false);
+                exception.equal(interrupt.cpu.gpr[P::t0], half);
+                interrupt.cpu.pc = interrupt.cpu.cop0[14];
+                interrupt.step(2u);
+                exception.equal(interrupt.cpu.gpr[P::t0], both);
+            }
+        }
+        bool ok = plainLoad.passed("LWL/LWR did not merge with a plain load right before it");
+        ok &= aluWrite.passed("LWL/LWR ignored a register write in the delay slot");
+        ok &= sameBase.passed("LWL/LWR with the target as base used the wrong address or merge value");
+        ok &= branch.passed("a branch between LWL and LWR changed the result");
+        ok &= exception.passed("an exception between LWL and LWR lost the pending load");
+        return ok;
     }
 
     bool testSifGetOtherData()
@@ -577,6 +814,11 @@ namespace
 
 int main()
 {
+    // Run both so that one failure does not hide the other group.
+    const bool unalignedPairs = testUnalignedLoadPairs();
+    const bool unalignedNeighbours = testUnalignedLoadNeighbours();
+    if (!unalignedPairs || !unalignedNeighbours)
+        return 1;
     if (!testLoadcoreRebootLibraryMode() || !testMechaConRegisters() || !testCdvdSpecialControl() || !testCdvdSearchFile() ||
         !testKernelIdleDeadline() || !testTimrmanDeadlines() || !testTimrmanPeriodicCallback() ||
         !testSifSoftwareRegisters() || !testSifGetOtherData())

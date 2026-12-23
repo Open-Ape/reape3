@@ -1,4 +1,5 @@
 #include "magic_gate.h"
+#include "../../iop_external.h"
 
 #include <memory>
 #ifdef _WIN32
@@ -37,28 +38,32 @@ namespace ps2x::iop::detail::mg
     bool random(Block &block) noexcept
     {
 #ifdef _WIN32
-        return BCryptGenRandom(nullptr, block.data(), static_cast<ULONG>(block.size()),
-                               BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0;
+        const bool ok = BCryptGenRandom(nullptr, block.data(), static_cast<ULONG>(block.size()),
+                                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0;
 #else
-        return false;
+        const bool ok = false;
 #endif
+        return ExternalValues::pass("random", ok, block.data(), block.size());
     }
 
     bool derive(const Block &iv, const Block &seed, Key &key) noexcept
     {
         for (size_t i = 0; i < iv.size(); ++i)
             key[i] = key[8 + i] = iv[i] ^ seed[i];
-        return cryptCbc(low, {}, std::span(key).first<8>(), true) &&
-               cryptCbc(high, {}, std::span(key).last<8>(), true);
+        const bool ok = cryptCbc(low, {}, std::span(key).first<8>(), true) &&
+                        cryptCbc(high, {}, std::span(key).last<8>(), true);
+        return ExternalValues::pass("derive", ok, key.data(), key.size());
     }
 
     bool encrypt(const Key &key, Message &message) noexcept
     {
-        return cryptCbc(key, challengeIv, message, true);
+        const bool ok = cryptCbc(key, challengeIv, message, true);
+        return ExternalValues::pass("encrypt", ok, message.data(), message.size());
     }
 
     bool decrypt(const Key &key, Message &message) noexcept
     {
-        return cryptCbc(key, challengeIv, message, false);
+        const bool ok = cryptCbc(key, challengeIv, message, false);
+        return ExternalValues::pass("decrypt", ok, message.data(), message.size());
     }
 }

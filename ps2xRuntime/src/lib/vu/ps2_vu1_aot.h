@@ -245,8 +245,81 @@ namespace
         return _mm_castsi128_ps(_mm_or_si128(large, _mm_andnot_si128(zero, tiny)));
     }
 
+    inline uint32_t aotExactConditions(const ps2x_exact::Flags &f, uint32_t lanes)
+    {
+        return ((f.zero & lanes) != 0u) | (((f.sign & lanes) != 0u) << 1) | (((f.under & lanes) != 0u) << 2) | (((f.over & lanes) != 0u) << 3);
+    }
+
+    template<FmacExactForm Form>
+    inline constexpr bool aotAccumulates = Form == FmacExactForm::MAdd || Form == FmacExactForm::MSub;
+
+    // The console's arithmetic. aotFmacComplete does the rare cases: a result or a product that is too small or too large,
+    // exponent 255, and products whose last bit needs the whole multiplier.
+    template<FmacExactForm Form, unsigned Dest, bool WriteMac>
+    PS2X_VU_NOINLINE AotFmac __vectorcall aotFmacComplete(__m128 left, __m128 right, const float *acc)
+    {
+        using F = FmacExactForm;
+        const uint32_t lanes = fmacDestLanes(Dest);
+        ps2x_exact::Flags f, product = {};
+        __m128 value;
+        if constexpr (Form == F::Add)
+            value = ps2x_exact::add_complete(left, right, f);
+        else if constexpr (Form == F::Sub)
+            value = ps2x_exact::add_complete(left, _mm_xor_ps(right, _mm_set1_ps(-0.0f)), f);
+        else if constexpr (aotAccumulates<Form>)
+            value = ps2x_exact::madd_complete(_mm_loadu_ps(acc), left, right, Form == F::MSub ? _mm_set1_ps(-0.0f) : _mm_setzero_ps(), f, &product);
+        else
+            value = ps2x_exact::mul_complete(left, right, f);
+        return {value, WriteMac ? aotMac({f.sign, f.zero, f.over, f.under}, Dest) : 0u, aotExactConditions(f, lanes), aotExactConditions(product, lanes)};
+    }
+
+    inline constexpr uint8_t kAotReverse[] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+
     template<FmacExactForm Form, unsigned Dest, bool WriteMac = true>
-    PS2X_VU_NOINLINE AotFmac __vectorcall aotFmac(__m128 left, __m128 right, const float *acc)
+    PS2X_VU_NOINLINE AotFmac __vectorcall aotFmacExact(__m128 left, __m128 right, const float *acc)
+    {
+        using F = FmacExactForm;
+        constexpr uint32_t lanes = ((Dest >> 3) & 1u) | ((Dest >> 1) & 2u) | ((Dest << 1) & 4u) | ((Dest << 3) & 8u);
+        // Zero and sign of the used lanes as the two low condition bits.
+        const auto conditions = [](uint32_t zero, uint32_t sign) { return ((zero & lanes) + 15u) >> 4 | ((((sign & lanes) + 15u) >> 3) & 2u); };
+#if defined(__clang__)
+        // Clang also makes copies of functions that are not inlined for operands it knows, and calculates with those as if MXCSR had its
+        // ordinary setting. Hiding them takes no instruction.
+        left = ps2x_exact::detail::hidden(left);
+        right = ps2x_exact::detail::hidden(right);
+#endif
+        __m128 value;
+        __m128i isZero;
+        uint32_t productFlags = 0u;
+        if constexpr (Form == F::Add || Form == F::Sub)
+        {
+            if (!ps2x_exact::try_add<lanes>(left, Form == F::Sub ? _mm_xor_ps(right, _mm_set1_ps(-0.0f)) : right, value, isZero))
+                return aotFmacComplete<Form, Dest, WriteMac>(left, right, acc);
+        }
+        else
+        {
+            if (!ps2x_exact::try_mul<lanes>(left, right, value, isZero))
+                return aotFmacComplete<Form, Dest, WriteMac>(left, right, acc);
+            if constexpr (aotAccumulates<Form>)
+            {
+                productFlags = conditions(static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(isZero))), static_cast<uint32_t>(_mm_movemask_ps(value)));
+                __m128 sum;
+                if (!ps2x_exact::try_add<lanes>(_mm_loadu_ps(acc), Form == F::MSub ? _mm_xor_ps(value, _mm_set1_ps(-0.0f)) : value, sum, isZero))
+                    return aotFmacComplete<Form, Dest, WriteMac>(left, right, acc);
+                value = sum;
+            }
+        }
+        const uint32_t zero = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(isZero))), sign = static_cast<uint32_t>(_mm_movemask_ps(value));
+        return {value, WriteMac ? (kAotReverse[zero] | kAotReverse[sign] << 4) & (Dest * 0x11u) : 0u, conditions(zero, sign), productFlags};
+    }
+
+#if defined(__clang__)
+#define PS2X_VU_AOT_FMAC inline // the profile decides where a copy is worth it
+#else
+#define PS2X_VU_AOT_FMAC PS2X_VU_NOINLINE
+#endif
+    template<FmacExactForm Form, unsigned Dest, bool WriteMac = true>
+    PS2X_VU_AOT_FMAC AotFmac __vectorcall aotFmac(__m128 left, __m128 right, const float *acc)
     {
         using F = FmacExactForm;
         const uint32_t lanes = fmacDestLanes(Dest);
@@ -300,6 +373,29 @@ namespace
     inline __m128 aotOperand(const float *vf)
     {
         return vuNormalizeOperands4ps(_mm_loadu_ps(vf));
+    }
+
+    // Minimum, maximum, absolute value and immediate operands: on the console all bits count and stay.
+    template<bool Exact>
+    inline __m128 aotMaxOf(__m128 x, __m128 y)
+    {
+        return Exact ? ps2x_exact::maximum(x, y) : _mm_max_ps(vuNormalizeOperands4ps(x), vuNormalizeOperands4ps(y));
+    }
+    template<bool Exact>
+    inline __m128 aotMinOf(__m128 x, __m128 y)
+    {
+        return Exact ? ps2x_exact::minimum(x, y) : _mm_min_ps(vuNormalizeOperands4ps(x), vuNormalizeOperands4ps(y));
+    }
+    template<bool Exact>
+    inline __m128 aotAbsOf(__m128 x)
+    {
+        return _mm_andnot_ps(_mm_set1_ps(-0.0f), Exact ? x : vuNormalizeOperands4ps(x));
+    }
+    template<bool Exact>
+    inline float aotImmediateOf(uint32_t bits)
+    {
+        const float value = std::bit_cast<float>(bits);
+        return Exact ? value : vuNormalizeOperand(value);
     }
 
     template<int Lane>

@@ -146,8 +146,18 @@ if(COMMAND ps2x_stage_ffmpeg_runtime_dlls)
 endif()
 
 # The offline comparison script supplies synthetic MPEG and reference frames.
+set(PS2X_IPU_DIR ${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib/ipu)
+add_library(ps2_ipu_chip STATIC EXCLUDE_FROM_ALL ${PS2X_IPU_DIR}/codes.cpp ${PS2X_IPU_DIR}/ipu.cpp ${PS2X_IPU_DIR}/picture.cpp)
+target_include_directories(ps2_ipu_chip PUBLIC ${PS2X_IPU_DIR} ${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib)
+target_compile_features(ps2_ipu_chip PUBLIC cxx_std_20)
 add_executable(ps2_ipu_reference_test EXCLUDE_FROM_ALL src/ps2_ipu_reference_test.cpp)
-target_include_directories(ps2_ipu_reference_test PRIVATE ${CMAKE_SOURCE_DIR}/ps2xRuntime/include)
+target_link_libraries(ps2_ipu_reference_test PRIVATE ps2_ipu_chip)
+# The chip's own tests need no reference and no data: they encode their streams themselves.
+add_executable(ps2_ipu_chip_test src/ipu/chip.cpp)
+target_link_libraries(ps2_ipu_chip_test PRIVATE ps2_ipu_chip)
+if(BUILD_TESTING)
+    add_test(NAME ps2_ipu_chip_test COMMAND ps2_ipu_chip_test)
+endif()
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/ae3_regressions.local.cmake" OPTIONAL)
 add_subdirectory(${CMAKE_SOURCE_DIR}/compat/ae3_iop_responder
@@ -204,4 +214,13 @@ include("${CMAKE_SOURCE_DIR}/ps2xRuntime/cmake/ReleaseMode.cmake")
 if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
     EnableFastReleaseMode(ps2_test_lib)
     EnableFastReleaseMode(ps2x_tests)
+    # The runtime is then a library for link time optimization. With clang on Linux a program that uses it has to be linked the
+    # same way.
+    if(IPO_SUPPORTED)
+        foreach(program IN ITEMS ps2x_stack_regression ps2x_vif1_owner_regression ps2x_vif1_stall_regression
+                ps2x_dispatch_yield_regression ps2x_vu1_assignment_regression ae3_missing_irq_regression ${legacy_card_test}
+                ae3_prot3w_regression)
+            set_property(TARGET ${program} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+        endforeach()
+    endif()
 endif()

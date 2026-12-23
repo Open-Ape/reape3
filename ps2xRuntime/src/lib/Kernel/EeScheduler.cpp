@@ -6,6 +6,8 @@
 #include "runtime/ps2_reference.h"
 #include "ps2_runtime_macros.h"
 #include "../ps2_vif1_deferred.h"
+#include "../ipu/ipu.h"
+#include "runtime/ps2_ipu.h"
 #include "Stubs/SIF.h"
 
 #include <algorithm>
@@ -57,13 +59,25 @@ namespace
         return (microseconds * EeScheduler::kEeClockHz + 999999ull) / 1000000ull;
     }
 
-    std::chrono::nanoseconds eeCyclesToHostDuration(uint64_t cycles)
+    // Calls that the console's kernel makes while it handles an interrupt.
+    bool isInterruptCall(GuestInvocationKind kind)
     {
-        constexpr uint64_t kNanosecondsPerSecond = 1000000000ull;
-        const uint64_t wholeSeconds = cycles / EeScheduler::kEeClockHz;
-        const uint64_t remainingCycles = cycles % EeScheduler::kEeClockHz;
-        const uint64_t remainingNanoseconds = (remainingCycles * kNanosecondsPerSecond + EeScheduler::kEeClockHz - 1u) / EeScheduler::kEeClockHz;
-        return std::chrono::seconds(wholeSeconds) + std::chrono::nanoseconds(remainingNanoseconds);
+        return kind == GuestInvocationKind::Interrupt || kind == GuestInvocationKind::Alarm || kind == GuestInvocationKind::GsCallback ||
+               kind == GuestInvocationKind::SifCommand;
+    }
+
+    bool interruptsEnabled(const R5900Context &context)
+    {
+        constexpr uint32_t both = 0x00010001u; // Status.EIE and Status.IE
+        return (context.cop0_status & both) == both;
+    }
+
+    // PS2X_REPLAY_UNPACED=1, together with a replayed session (PS2X_INPUT_REPLAY and PS2X_CLOCK_REPLAY): do not wait for
+    // the console's clock. For measuring the time that is really used and for proofs; never for playing.
+    bool replayUnpaced()
+    {
+        static const bool on = std::getenv("PS2X_REPLAY_UNPACED") && std::getenv("PS2X_INPUT_REPLAY") && std::getenv("PS2X_CLOCK_REPLAY");
+        return on;
     }
 
     constexpr uint64_t kVBlankPeriodCycles = microsecondsToEeCycles(16667u);
@@ -89,7 +103,7 @@ namespace
 }
 
 EeScheduler::EeScheduler(PS2Runtime &runtime)
-    : m_runtime(runtime)
+    : m_runtime(runtime), m_checkpointPending(runtime.m_eeCheckpointPending)
 {
 }
 
@@ -127,6 +141,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_enabledIntcMask = 0xFFFFFFFFu;
     m_enabledDmacMask = 0xFFFFFFFFu;
     m_rescheduleRequested = false;
+    m_rescheduleHeld = false;
     m_timeSliceExpired = false;
     m_insideInterrupt = false;
     m_pendingEeTimerInterrupts = 0u;
@@ -191,6 +206,7 @@ void EeScheduler::run()
             m_runtime.memory().writeIORegister(0x1000F000u,vif1IntcBit);
             dispatchIrq(false,5u);
         }
+        deliverIpuInterrupts();
         processPendingEvents();
         if (m_stopRequested.load(std::memory_order_acquire))
         {
@@ -272,6 +288,7 @@ void EeScheduler::run()
                     ps2x::vif1defer::flushForVpuStat(m_runtime.memory());
                 GuestInvocation completed = std::move(running->invocations.back());
                 running->invocations.pop_back();
+                continueIrqList(completed);
                 if (completed.onComplete)
                 {
                     try
@@ -292,7 +309,7 @@ void EeScheduler::run()
             continue;
         }
 
-        if (!m_pendingInvocations.empty() && running->invocations.empty())
+        if (!m_pendingInvocations.empty() && running->invocations.empty() && !interruptsOff())
         {
             GuestInvocation invocation = std::move(m_pendingInvocations.front());
             m_pendingInvocations.pop_front();
@@ -333,11 +350,12 @@ void EeScheduler::run()
         {
             continue;
         }
+        syncQuietCycles(); // the function may be a native one
 
         ps2FncheckSchedulerObserve(m_rdram, &context, true);
         try
         {
-            m_insideInterrupt = !running->invocations.empty() && running->invocations.back().kind == GuestInvocationKind::Interrupt;
+            m_insideInterrupt = !running->invocations.empty() && isInterruptCall(running->invocations.back().kind);
             m_guestExecuting.store(true, std::memory_order_release);
             function(m_rdram, &context, &m_runtime);
             ps2FncheckSchedulerObserve(m_rdram, &context, false);
@@ -351,12 +369,19 @@ void EeScheduler::run()
         }
         catch (...)
         {
+            syncQuietCycles();
             m_guestExecuting.store(false, std::memory_order_release);
             m_running.store(false, std::memory_order_release);
             publishSnapshot();
             throw;
         }
+        syncQuietCycles();
 
+        // A handler that has returned: the rest of its list is called before a thread that it woke runs.
+        if (GuestThread *returned = currentThread(); returned != nullptr && !returned->invocations.empty() && returned->activeContext().pc == 0u)
+        {
+            continueIrqList(returned->invocations.back());
+        }
         processPendingEvents();
         if (m_rescheduleRequested && m_currentThreadId != 0)
         {
@@ -383,6 +408,11 @@ void EeScheduler::requestStop()
     m_eventCv.notify_all();
 }
 
+void EeScheduler::requestCheckpoint() noexcept
+{
+    m_checkpointPending.store(true, std::memory_order_release);
+}
+
 void EeScheduler::postEvent(EeEvent event)
 {
     if (event.type == EeEventType::Stop)
@@ -399,14 +429,79 @@ void EeScheduler::postEvent(EeEvent event)
     m_eventCv.notify_one();
 }
 
+// Generated code passes a checkpoint at every backward branch and every call. Nearly all of them only move the clocks:
+// no timer reaches an interrupt, the IOP sleeps until a known cycle, no event is due and the time slice goes on. How long
+// that lasts is known, so a checkpoint inside this window only counts its cycles (PS2Runtime::eeCheckpointDue). They are
+// booked in one go before anything can depend on them: at the first checkpoint that would leave the window, and at
+// every way from generated code into the runtime (PS2Runtime::eeSync). The clocks, the IOP and every event see
+// the same cycles as with a full checkpoint each time.
+void EeScheduler::openQuietWindow() noexcept
+{
+    if (m_pendingEeTimerInterrupts != 0u)
+        return;
+    uint64_t quiet = m_runtime.quietIopEeCycles();
+    if (quiet == 0u)
+        return;
+    quiet = std::min(quiet, m_runtime.memory().quietEeTimerCycles());
+    if (const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire); nextEventCycle != 0u)
+        quiet = std::min(quiet, nextEventCycle > m_eeCycle ? nextEventCycle - m_eeCycle - 1u : 0u);
+    quiet = std::min(quiet, m_sliceEndCycle > m_eeCycle ? m_sliceEndCycle - m_eeCycle - 1u : 0u);
+    m_runtime.m_eeQuiet = m_runtime.m_eeQuietStart = quiet;
+}
+
+void EeScheduler::syncQuietCycles() noexcept
+{
+    const uint64_t elapsed = m_runtime.m_eeQuietStart - m_runtime.m_eeQuiet;
+    m_runtime.m_eeQuietStart = m_runtime.m_eeQuiet = 0u;
+    if (elapsed == 0u)
+        return;
+    m_eeCycle += elapsed;
+    m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);
+    m_runtime.advanceIopEeCycles(elapsed);
+    assert(m_pendingEeTimerInterrupts == 0u && "quiet cycles crossed a timer interrupt");
+}
+
+// The running code has switched interrupts off. The game does that around its allocator, in its sound library and while it writes back the
+// cache. No handler comes in between, and no other thread either, because only an interrupt could bring one: both wait for the first
+// checkpoint with interrupts on. (A system call of the running code itself still switches threads at once.)
+// The kernel calls its handlers with interrupts off, so a handler runs to its end in the same way: the end of a time slice, the next
+// handler and a thread that it has woken come after it.
+bool EeScheduler::interruptsOff() const
+{
+    const GuestThread *running = currentThread();
+    if (running == nullptr)
+        return false;
+    if (running->invocations.empty())
+        return !interruptsEnabled(running->context);
+    // What a handler calls belongs to it.
+    return std::any_of(running->invocations.begin(), running->invocations.end(), [](const GuestInvocation &call) { return isInterruptCall(call.kind); });
+}
+
 bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
 {
+    syncQuietCycles();
     accountCycles(cycles);
 
-    if (m_checkpointPending.load(std::memory_order_acquire) ||
-        m_stopRequested.load(std::memory_order_acquire))
+    if (m_stopRequested.load(std::memory_order_acquire))
     {
         return true;
+    }
+    const bool off = interruptsOff();
+    if (m_checkpointPending.load(std::memory_order_acquire))
+    {
+        // With interrupts off, events are still taken in, because they move what the guest can read: INTC_STAT, the field bit of CSR, the
+        // timers. What they have queued keeps the flag set and does not count here.
+        const auto eventsWait = [this]
+        {
+            if (m_pendingEeTimerInterrupts != 0u)
+                return true;
+            std::lock_guard lock(m_eventMutex);
+            return !m_events.empty();
+        };
+        if (off ? eventsWait() : ps2x::ipu::raisedInterrupts() == 0u || !serveIpuInterrupts())
+        {
+            return true;
+        }
     }
 
     const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
@@ -418,7 +513,12 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
 
     if (m_eeCycle < m_sliceEndCycle)
     {
+        openQuietWindow();
         return false;
+    }
+    if (off)
+    {
+        return false; // the time slice also ends with an interrupt
     }
 
     const GuestThread *running = currentThread();
@@ -430,6 +530,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     }
 
     renewTimeSlice();
+    openQuietWindow();
     return false;
 }
 
@@ -1207,7 +1308,7 @@ bool EeScheduler::hasInvocation(GuestInvocationKind kind, uint64_t tag) const
     return std::any_of(owner->invocations.begin(), owner->invocations.end(),
                        [kind, tag](const GuestInvocation &invocation)
                        {
-                           return invocation.kind == kind && invocation.tag == tag;
+                           return invocation.kind == kind && (kind == GuestInvocationKind::Interrupt || invocation.tag == tag);
                        });
 }
 
@@ -1260,7 +1361,8 @@ int EeScheduler::addIrqHandler(bool dmac,
                                bool append,
                                uint32_t argument,
                                uint32_t gp,
-                               uint32_t sp)
+                               uint32_t sp,
+                               int before)
 {
     assertExecutor();
     auto &handlers = dmac ? m_dmacHandlers : m_intcHandlers;
@@ -1272,6 +1374,20 @@ int EeScheduler::addIrqHandler(bool dmac,
     }
     int &head = dmac ? m_dmacHeadOrder : m_intcHeadOrder;
     int &tail = dmac ? m_dmacTailOrder : m_intcTailOrder;
+    int order = append ? ++tail : --head;
+    if (const auto next = before != 0 ? handlers.find(before) : handlers.end(); next != handlers.end() && next->second.cause == cause)
+    {
+        // Everything from there on moves one place back.
+        order = next->second.order;
+        for (auto &[otherId, other] : handlers)
+        {
+            (void)otherId;
+            if (other.order >= order)
+            {
+                ++other.order;
+            }
+        }
+    }
     handlers.emplace(id,
                      EeIrqHandler{id,
                                   cause,
@@ -1280,7 +1396,7 @@ int EeScheduler::addIrqHandler(bool dmac,
                                   gp,
                                   sp,
                                   true,
-                                  append ? ++tail : --head});
+                                  order});
     if (std::getenv("PS2X_DIAGNOSTIC_SECONDS"))
     {
         std::cerr << "[probe:irq-register] dmac=" << dmac << " cause=" << cause
@@ -1332,6 +1448,62 @@ int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
     return KE_OK;
 }
 
+static constexpr int kIrqListStart = std::numeric_limits<int>::min();
+
+namespace
+{
+    // The kernel keeps the handlers of a cause in a list and calls one after the other, until one returns a negative number.
+    // Order and end of the list are recorded from consoles, the same for both controllers: ps2autotests,
+    // tests/kernel/ee/interrupt. The tag of a call says which place of which list it is, so that the next one can follow.
+    struct IrqPlace
+    {
+        bool dmac;
+        uint32_t cause;
+        int id;
+        int order;
+    };
+    constexpr uint64_t kIrqTag = 1ull << 63u;
+
+    constexpr uint64_t irqTag(const IrqPlace &place)
+    {
+        return kIrqTag | static_cast<uint64_t>(place.dmac) << 62u | static_cast<uint64_t>(place.cause & 0x1Fu) << 56u |
+               static_cast<uint64_t>(static_cast<uint32_t>(place.id) & 0xFFFFFFu) << 32u | static_cast<uint32_t>(place.order);
+    }
+
+    constexpr IrqPlace irqPlace(uint64_t tag)
+    {
+        return {((tag >> 62u) & 1u) != 0u, static_cast<uint32_t>(tag >> 56u) & 0x1Fu, static_cast<int>((tag >> 32u) & 0xFFFFFFu),
+                static_cast<int32_t>(static_cast<uint32_t>(tag))};
+    }
+}
+
+// The handler's arguments: the cause, what was given at its registration, the global pointer of the code that registered
+// it, and a return address that ends the call. The stack pointer 0 stands for the stack kept for such calls.
+static void setIrqCall(GuestInvocation &invocation, bool dmac, const EeIrqHandler &handler)
+{
+    invocation.kind = GuestInvocationKind::Interrupt;
+    invocation.tag = irqTag({dmac, handler.cause, handler.id, handler.order});
+    invocation.context.pc = handler.handler;
+    SET_GPR_U32(&invocation.context, 4, handler.cause);
+    SET_GPR_U32(&invocation.context, 5, handler.argument);
+    SET_GPR_U32(&invocation.context, 28, handler.gp);
+    SET_GPR_U32(&invocation.context, 29, 0u);
+    SET_GPR_U32(&invocation.context, 31, 0u);
+}
+
+// A call for this cause waits; it has not begun.
+bool EeScheduler::irqQueued(bool dmac, uint32_t cause) const
+{
+    return std::any_of(m_pendingInvocations.begin(), m_pendingInvocations.end(),
+                       [dmac, cause](const GuestInvocation &waiting)
+                       {
+                           if (waiting.kind != GuestInvocationKind::Interrupt || (waiting.tag & kIrqTag) == 0u)
+                               return false;
+                           const IrqPlace place = irqPlace(waiting.tag);
+                           return place.dmac == dmac && place.cause == (cause & 0x1Fu);
+                       });
+}
+
 void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
 {
     assertExecutor();
@@ -1340,32 +1512,210 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
     {
         return;
     }
-    const auto &handlers = dmac ? m_dmacHandlers : m_intcHandlers;
-    std::vector<EeIrqHandler> matching;
-    for (const auto &[id, handler] : handlers)
-    {
-        (void)id;
-        // Queue every registered active handler. An absent recompilation must
-        // follow the missing-function policy, not silently discard an IRQ.
-        if (handler.enabled && handler.cause == cause && handler.handler != 0u)
-        {
-            matching.push_back(handler);
-        }
-    }
-    std::sort(matching.begin(), matching.end(), [](const EeIrqHandler &left, const EeIrqHandler &right)
-              { return left.order < right.order; });
-    for (const EeIrqHandler &handler : matching)
+    // The first of the list; run() goes on with the next one when it has returned. An absent recompilation must
+    // follow the missing-function policy, not silently discard an IRQ.
+    if (const EeIrqHandler *handler = nextIrqHandler(dmac, cause, kIrqListStart))
     {
         GuestInvocation invocation{};
-        invocation.kind = GuestInvocationKind::Interrupt;
-        invocation.context.pc = handler.handler;
-        SET_GPR_U32(&invocation.context, 4, cause);
-        SET_GPR_U32(&invocation.context, 5, handler.argument);
-        SET_GPR_U32(&invocation.context, 28, handler.gp);
-        SET_GPR_U32(&invocation.context, 29, 0u);
-        SET_GPR_U32(&invocation.context, 31, 0u);
+        setIrqCall(invocation, dmac, *handler);
         queueInvocation(std::move(invocation));
     }
+}
+
+// A handler of an interrupt has returned: the next one of its list comes before everything else that waits.
+void EeScheduler::continueIrqList(GuestInvocation &completed)
+{
+    if (completed.kind != GuestInvocationKind::Interrupt || (completed.tag & kIrqTag) == 0u)
+    {
+        return;
+    }
+    const IrqPlace place = irqPlace(completed.tag);
+    completed.tag = 0u; // once
+    if (static_cast<int32_t>(getRegU32(&completed.context, 2)) < 0)
+    {
+        return;
+    }
+    if (const EeIrqHandler *handler = nextIrqHandler(place.dmac, place.cause, irqListPlace(place.dmac, place.id, place.order)))
+    {
+        GuestInvocation invocation{};
+        setIrqCall(invocation, place.dmac, *handler);
+        invocation.sequence = ++m_invocationSequence;
+        m_pendingInvocations.push_front(std::move(invocation));
+    }
+}
+
+// Where a handler stands now: a handler can add others in front of itself. One that removed itself keeps its last place.
+int EeScheduler::irqListPlace(bool dmac, int id, int before) const
+{
+    const auto &handlers = dmac ? m_dmacHandlers : m_intcHandlers;
+    const auto it = handlers.find(id);
+    return it != handlers.end() ? it->second.order : before;
+}
+
+// The first handler of a cause behind the place `after`.
+const EeIrqHandler *EeScheduler::nextIrqHandler(bool dmac, uint32_t cause, int after) const
+{
+    const EeIrqHandler *next = nullptr;
+    for (const auto &[id, handler] : dmac ? m_dmacHandlers : m_intcHandlers)
+    {
+        (void)id;
+        if (handler.enabled && handler.cause == cause && handler.handler != 0u && handler.order > after &&
+            (next == nullptr || handler.order < next->order))
+        {
+            next = &handler;
+        }
+    }
+    return next;
+}
+
+// The picture decoder ends thousands of commands for every picture of a movie, and the game keeps handlers for them. So
+// they are called on the spot: on top of the code that was interrupted, at its next checkpoint, instead of leaving that
+// code for the scheduler and entering it again. What stays as in the console's kernel:
+//  - A request is a level: what is raised again before its handlers are called is one request, and it is taken back just
+//    before the call. One call for each request would not do. The game's queue for still pictures (0x100F7C, 0x100FE4)
+//    starts the next picture in the handler of channel 3, and a late second call for the picture before would end that
+//    one too early.
+//  - The DMA controller's requests come before the chip's own, the higher channel first. (ps2tek gives the chip's line the
+//    higher priority. Commands take no time here, so both are raised at once; the game's queue works with either order.)
+//  - Nothing is called while the guest has switched interrupts off, or while another handler runs.
+//  - The handlers of a cause are called in the order of the kernel's list, each with its argument, its global pointer and
+//    registers of its own. A negative result ends the list, as for every other interrupt.
+//  - A thread that a handler wakes runs after the handler, before the interrupted code goes on.
+// That a request is taken back first and the order of the channels are as in the kernel of the emulator Play! (PS2OS.cpp);
+// nobody has compared these two with a console.
+namespace
+{
+    struct IpuSource
+    {
+        unsigned bit;
+        bool dmac;
+        uint32_t cause;
+    };
+    constexpr IpuSource kIpuSources[] = {{::ipu::to_chip_ended, true, 4u},
+                                         {::ipu::from_chip_ended, true, 3u},
+                                         {::ipu::command_ended, false, 8u}};
+}
+
+// The guest's store has just made the chip ask for something. Requests nobody has a handler for end here.
+void EeScheduler::ipuInterruptRaised()
+{
+    assertExecutor();
+    const unsigned raised = ps2x::ipu::raisedInterrupts();
+    unsigned wanted = 0u;
+    for (const IpuSource &source : kIpuSources)
+    {
+        const uint32_t mask = source.dmac ? m_enabledDmacMask : m_enabledIntcMask;
+        if ((raised & source.bit) != 0u && (mask & (1u << source.cause)) != 0u &&
+            nextIrqHandler(source.dmac, source.cause, kIrqListStart) != nullptr)
+        {
+            wanted |= source.bit;
+        }
+    }
+    ps2x::ipu::clearInterrupts(raised & ~wanted);
+    if (wanted != 0u)
+    {
+        m_checkpointPending.store(true, std::memory_order_release);
+    }
+}
+
+// Calls what may be called now. False: the scheduler has to go on with a handler, or with one that was queued before.
+bool EeScheduler::deliverIpuInterrupts()
+{
+    assertExecutor();
+    while (const unsigned raised = ps2x::ipu::raisedInterrupts())
+    {
+        GuestThread *running = currentThread();
+        if (!m_pendingInvocations.empty())
+            return false;
+        if (running != nullptr && (!running->invocations.empty() || !interruptsEnabled(running->context)))
+            return true; // later: after that handler, or when the guest has switched interrupts on again
+        const IpuSource &source = *std::find_if(std::begin(kIpuSources), std::end(kIpuSources),
+                                                [raised](const IpuSource &candidate) { return (raised & candidate.bit) != 0u; });
+        ps2x::ipu::clearInterrupts(source.bit);
+        if (running == nullptr) // every thread waits
+            dispatchIrq(source.dmac, source.cause);
+        else if (!callIrqHandlers(*running, source.dmac, source.cause))
+            return false;
+    }
+    return true;
+}
+
+// The handlers of one cause, called from here one after the other.
+bool EeScheduler::callIrqHandlers(GuestThread &running, bool dmac, uint32_t cause)
+{
+    const uint32_t mask = dmac ? m_enabledDmacMask : m_enabledIntcMask;
+    if ((mask & (1u << cause)) == 0u)
+        return true;
+    int32_t result = 0;
+    int after = kIrqListStart;
+    while (const EeIrqHandler *handler = result < 0 ? nullptr : nextIrqHandler(dmac, cause, after))
+    {
+        const int id = handler->id;
+        const int order = handler->order;
+        const uint32_t stack = invocationStackTop();
+        const uint64_t sequence = ++m_invocationSequence;
+        GuestInvocation &invocation = running.invocations.emplace_back();
+        invocation.sequence = sequence;
+        setIrqCall(invocation, dmac, *handler);
+        SET_GPR_U32(&invocation.context, 29, stack);
+
+        R5900Context &context = invocation.context;
+        const bool executing = m_guestExecuting.load(std::memory_order_relaxed);
+        bool left = false;
+        m_guestExecuting.store(true, std::memory_order_release);
+        m_insideInterrupt = true;
+        try
+        {
+            // Nothing else runs until the handler is through, so a checkpoint in it only comes back here.
+            while (context.pc != 0u && !m_stopRequested.load(std::memory_order_acquire) && m_runtime.hasFunction(context.pc))
+            {
+                accountCycles(kGuestDispatchCycles);
+                const PS2Runtime::RecompiledFunction function = m_runtime.lookupFunction(context.pc);
+                ps2FncheckSchedulerObserve(m_rdram, &context, true);
+                function(m_rdram, &context, &m_runtime);
+                syncQuietCycles(); // the handler's own checkpoints may have left some that are only counted
+                ps2FncheckSchedulerObserve(m_rdram, &context, false);
+            }
+            left = context.pc != 0u;
+        }
+        catch (...)
+        {
+            syncQuietCycles();
+            left = true; // to a wait, a callback or an error: run() finds the call where it stands now
+        }
+        m_insideInterrupt = false;
+        m_guestExecuting.store(executing, std::memory_order_release);
+        if (left)
+        {
+            return false; // run() also goes on with the list
+        }
+        result = static_cast<int32_t>(getRegU32(&context, 2));
+        after = irqListPlace(dmac, id, order);
+        if (ps2x::vif1defer::pendingFor(m_runtime.memory(), running.id, sequence))
+            ps2x::vif1defer::flushForVpuStat(m_runtime.memory());
+        running.invocations.pop_back();
+    }
+    return true;
+}
+
+// The picture decoder's part of a checkpoint. True: that was all, the translated code goes on.
+bool EeScheduler::serveIpuInterrupts()
+{
+    // Everything else that asks for a checkpoint leaves its own trace, so the flag may go first and is set again.
+    m_checkpointPending.store(false, std::memory_order_release);
+    bool other = !deliverIpuInterrupts();
+    other = other || m_rescheduleRequested || !m_pendingInvocations.empty() || m_pendingEeTimerInterrupts != 0u ||
+            ps2_stubs::rawSifCommandWaits() || m_stopRequested.load(std::memory_order_acquire);
+    if (!other)
+    {
+        std::lock_guard lock(m_eventMutex);
+        other = !m_events.empty();
+    }
+    if (other || ps2x::ipu::raisedInterrupts() != 0u)
+    {
+        m_checkpointPending.store(true, std::memory_order_release);
+    }
+    return !other;
 }
 
 void EeScheduler::setVSyncFlag(uint32_t flagAddress, uint32_t tickAddress)
@@ -1808,6 +2158,18 @@ void EeScheduler::requestPreemptionIfHigher(const GuestThread &readyThread, bool
 
 void EeScheduler::applyPendingPreemption()
 {
+    if (interruptsOff())
+    {
+        m_rescheduleHeld = m_rescheduleHeld || m_rescheduleRequested;
+        m_rescheduleRequested = false;
+        if (m_rescheduleHeld || !m_pendingInvocations.empty())
+        {
+            m_checkpointPending.store(true, std::memory_order_release);
+        }
+        return;
+    }
+    m_rescheduleRequested = m_rescheduleRequested || m_rescheduleHeld;
+    m_rescheduleHeld = false;
     if (!m_rescheduleRequested)
     {
         return;
@@ -1853,7 +2215,8 @@ void EeScheduler::processPendingEvents()
         std::lock_guard lock(m_eventMutex);
         const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
         const bool cycleEventDue = nextEventCycle != 0u && m_eeCycle >= nextEventCycle;
-        const bool pendingWork = !m_events.empty() || cycleEventDue || m_stopRequested.load(std::memory_order_acquire);
+        const bool pendingWork = !m_events.empty() || cycleEventDue || m_stopRequested.load(std::memory_order_acquire) ||
+                                 ps2x::ipu::raisedInterrupts() != 0u || ps2_stubs::rawSifCommandWaits();
         m_checkpointPending.store(pendingWork, std::memory_order_release);
     }
     applyPendingPreemption();
@@ -1884,9 +2247,9 @@ void EeScheduler::processDueDeadlines()
                 return;
             }
 
-            if (now < pacingDeadline)
+            if (now < pacingDeadline && !replayUnpaced())
             {
-                const ps2x::slowlog::ScopedWait wait(ps2x::slowlog::Wait::Pace);
+                const ps2x::slowlog::ScopedWait wait(m_currentThreadId == 0 ? ps2x::slowlog::Wait::Idle : ps2x::slowlog::Wait::Pace);
                 m_eventCv.wait_until(lock, pacingDeadline, [this]()
                                      { return !m_events.empty() ||
                                               m_stopRequested.load(std::memory_order_acquire); });
@@ -1901,7 +2264,7 @@ void EeScheduler::processDueDeadlines()
             auto firstFuture = std::partition(m_deadlines.begin(), m_deadlines.end(),
                                               [this, pacedNow](const ScheduledEvent &item)
                                               { return item.deadlineCycle <= m_eeCycle &&
-                                                       item.hostDeadline <= pacedNow; });
+                                                       (item.hostDeadline <= pacedNow || replayUnpaced()); });
             due.insert(due.end(),
                        std::make_move_iterator(m_deadlines.begin()),
                        std::make_move_iterator(firstFuture));
@@ -1938,8 +2301,9 @@ void EeScheduler::processDueDeadlines()
                 const auto overrun = delivered - m_lastVBlankHost - kVBlankPeriod;
                 const auto repay = std::clamp<std::chrono::steady_clock::duration>(
                     overrun, kVBlankTimerSlack, kVBlankPeriod);
-                const auto hostStart = std::max(scheduled.hostDeadline, delivered - repay);
+                const auto hostStart = replayUnpaced() ? delivered : std::max(scheduled.hostDeadline, delivered - repay);
                 m_lastVBlankHost = delivered;
+                m_runtime.iopVblankStarted(kVBlankPeriodCycles, m_eeCycle - scheduled.deadlineCycle);
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                               hostStart + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
@@ -2155,65 +2519,42 @@ void EeScheduler::writeGuestU32(uint32_t address, uint32_t value)
     std::memcpy(m_rdram + physical, &value, sizeof(value));
 }
 
+// Every thread of the EE waits. Its clock goes on all the same, and the IOP with it: until the EE's next event is due, or until the IOP has
+// sent something, which may be what a thread waits for. The PC's clock is not waited for here. processDueDeadlines() does that when the
+// event's time has come, so what the IOP answers within a field costs no more of the PC's time than the work itself.
 void EeScheduler::waitForEvent()
 {
-    std::unique_lock lock(m_eventMutex);
-    if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
+    uint64_t deadline = std::numeric_limits<uint64_t>::max();
     {
-        return;
-    }
-    const uint64_t timerCycles = m_runtime.memory().cyclesUntilNextEeTimerInterrupt();
-    const bool hasTimerDeadline = timerCycles != std::numeric_limits<uint64_t>::max();
-    if (m_deadlines.empty() && !hasTimerDeadline)
-    {
-        m_eventCv.wait(lock, [this]()
-                       { return !m_events.empty() || m_stopRequested.load(std::memory_order_acquire); });
-        return;
-    }
-
-    const ps2x::slowlog::ScopedWait idle(ps2x::slowlog::Wait::Idle);
-    uint64_t deadlineCycle = 0u;
-    auto hostDeadline = std::chrono::steady_clock::time_point::max();
-    if (!m_deadlines.empty())
-    {
-        const auto next = std::min_element(m_deadlines.begin(), m_deadlines.end(),
-                                           [](const ScheduledEvent &left, const ScheduledEvent &right)
-                                           {
-                                               if (left.deadlineCycle != right.deadlineCycle)
-                                               {
-                                                   return left.deadlineCycle < right.deadlineCycle;
-                                               }
-                                               return left.sequence < right.sequence;
-                                           });
-        deadlineCycle = next->deadlineCycle;
-        hostDeadline = next->hostDeadline;
-    }
-    if (hasTimerDeadline)
-    {
-        const auto timerHostDeadline = std::chrono::steady_clock::now() + eeCyclesToHostDuration(timerCycles);
-        if (timerHostDeadline < hostDeadline)
+        std::unique_lock lock(m_eventMutex);
+        if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
         {
-            deadlineCycle = m_eeCycle + timerCycles;
-            hostDeadline = timerHostDeadline;
+            return;
+        }
+        if (const uint64_t next = m_nextDeadlineCycle.load(std::memory_order_acquire); next != 0u)
+        {
+            deadline = next;
+        }
+        if (const uint64_t timer = m_runtime.memory().cyclesUntilNextEeTimerInterrupt(); timer < deadline - std::min(deadline, m_eeCycle))
+        {
+            deadline = m_eeCycle + timer;
+        }
+        if (deadline == std::numeric_limits<uint64_t>::max())
+        {
+            m_eventCv.wait(lock, [this]()
+                           { return !m_events.empty() || m_stopRequested.load(std::memory_order_acquire); });
+            return;
         }
     }
 
-    const bool signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
-                                               { return !m_events.empty() ||
-                                                        m_stopRequested.load(std::memory_order_acquire); });
-    if (!signaled)
+    // The flag is what a packet, a timer and everything else that needs the scheduler sets.
+    while (m_eeCycle < deadline && !m_checkpointPending.load(std::memory_order_acquire))
     {
-        const uint64_t elapsed = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;
-        lock.unlock();
-        uint64_t remaining = elapsed;
-        while (remaining > 0u)
-        {
-            const uint32_t step = static_cast<uint32_t>(std::min<uint64_t>(remaining, std::numeric_limits<uint32_t>::max()));
-            accountCycles(step);
-            remaining -= step;
-        }
-        m_checkpointPending.store(true, std::memory_order_release);
+        // To the first cycle at which the IOP does something.
+        const uint64_t step = m_runtime.quietIopEeCycles() + 1u;
+        accountCycles(static_cast<uint32_t>(std::min({step, deadline - m_eeCycle, uint64_t{std::numeric_limits<uint32_t>::max()}})));
     }
+    m_checkpointPending.store(true, std::memory_order_release);
 }
 
 void EeScheduler::scheduleEvent(uint64_t deadlineCycle,

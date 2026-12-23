@@ -231,6 +231,8 @@ namespace
 
     // PS2X_INPUT_RECORD=<file> writes every guest pad change with its field number.
     // PS2X_INPUT_REPLAY=<file> feeds such a file back, in place of any host input.
+    // PS2X_INPUT_REPLAY_CARD_WAITS=1: the file was made when calls for a memory card took the game no time. The recording
+    // stands still in the fields in which such a call runs. With PS2X_INPUT_RECORD the result is written as a new recording.
     // Line format: "<field> <six hex bytes: two button bytes, then RX RY LX LY>" or "M <field>" for a marked moment.
     // One sample is used for a whole field, so a replay does not depend on how often the guest polls.
     struct InputLog
@@ -246,6 +248,8 @@ namespace
         std::vector<Entry> entries;
         size_t cursor = 0;
         bool replaying = false;
+        bool cardWaits = false;
+        uint64_t waited = 0; // fields in which the recording stood still
         uint64_t field = UINT64_MAX;
         uint64_t marksWritten = 0;
         std::array<uint8_t, 6> held = kNeutral;
@@ -273,6 +277,8 @@ namespace
                         entries.push_back(entry);
                 }
                 replaying = true;
+                const char *waits = std::getenv("PS2X_INPUT_REPLAY_CARD_WAITS");
+                cardWaits = waits && *waits == '1';
                 if (!ok)
                     entries.clear();
                 std::cerr << "[PAD:replay] " << (ok ? "entries=" : "unreadable recording, entries=") << entries.size() << '\n';
@@ -294,7 +300,7 @@ namespace
                 std::array<uint8_t, 6> next = kNeutral;
                 if (replaying)
                 {
-                    while (cursor < entries.size() && entries[cursor].field <= now)
+                    while (cursor < entries.size() && entries[cursor].field + waited <= now)
                         ++cursor;
                     if (cursor != 0)
                         next = entries[cursor - 1].bytes;
@@ -446,7 +452,17 @@ struct PSPadBackend::State
 };
 
 PSPadBackend::PSPadBackend() : m_state(std::make_unique<State>()) {}
-PSPadBackend::~PSPadBackend() = default;
+PSPadBackend::~PSPadBackend()
+{
+    if (m_state && m_state->log.cardWaits)
+        std::cerr << "[PAD:replay] fields in which the recording stood still: " << m_state->log.waited << '\n';
+}
+
+void PSPadBackend::holdReplayField()
+{
+    if (m_state->log.cardWaits)
+        ++m_state->log.waited;
+}
 
 void PSPadBackend::startSession()
 {

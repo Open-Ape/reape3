@@ -104,8 +104,7 @@ I have not measured the build on any other machine.
   and Granite (MIT), used through their public API for the optional GPU renderer.
 - FFmpeg (LGPL build) for MPEG-2 decoding; raylib, Dear ImGui and the other libraries upstream already uses.
 - The EE Core Instruction Set Manual and PCSX2's source were consulted as references for instruction semantics.
-- Most of the analysis and implementation was done with Claude Code (Anthropic), using the Claude Fable 5.2 and
-  Claude Opus 5.5 models, directed and play-tested by me.
+- Most of the analysis and implementation was done with AI coding tools, directed and play-tested by me.
 - Ape Escape 3 is the property of Sony Interactive Entertainment. This project is unaffiliated.
 
 ## Where the work continues

@@ -203,7 +203,7 @@ def emit(compiler, out, blocks, words, source):
                     print(f"{start:x} {end:x}", *(f"{word:x}" for word in body), file=f)
             dest = out / f"resume_{i // 512:03}.cpp"
             subprocess.run([compiler, part, dest], check=True)
-            actual = re.findall(r"^void resume_(\d+)\(", dest.read_text(), re.M)
+            actual = re.findall(r"^void resume_(\d+)\([^;\n]*\{", dest.read_text(), re.M)  # definitions, not declarations
             if list(map(int, actual)) != [start for start, _ in batch]:
                 raise ValueError(f"incomplete generated batch {dest.name}")
     (out / "registration.cpp").write_text(registration(source, [start for start, _ in blocks]))

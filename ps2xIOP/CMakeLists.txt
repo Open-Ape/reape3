@@ -8,6 +8,7 @@ add_library(ps2_iop STATIC
     src/card_resident.cpp
     src/ps2_path.cpp
     src/iop_module_manager.cpp
+    src/iop_record.cpp
     src/iop_subsystem.cpp
     src/emulator/iop_emulator.cpp
     src/emulator/core/iop_cpu.cpp

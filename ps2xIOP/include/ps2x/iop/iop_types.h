@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -74,6 +75,10 @@ namespace ps2x::iop
         uint32_t endFunction = 0;
         uint32_t endParameter = 0;
     };
+
+    // The packet with which the IOP tells the EE that a call has ended (command 0x80000008). The EE's SIF library finds its
+    // request again by the numbers in it.
+    using CallEndPacket = std::array<uint32_t, 12>;
 
     enum class IopHandleKind : uint32_t
     {

@@ -159,11 +159,26 @@ namespace
 #include <chrono>
 #include <condition_variable>
 #include <exception>
+#include <memory>
+#include <new>
 #include <thread>
 #include <type_traits>
 
 namespace
 {
+    // std::vector fills new bytes with zeros. The command queue writes every byte it appends itself, for each primitive.
+    struct QueueAllocator : std::allocator<uint8_t>
+    {
+        template <typename U>
+        struct rebind
+        {
+            using other = QueueAllocator;
+        };
+        void construct(uint8_t *p) noexcept { ::new (static_cast<void *>(p)) uint8_t; }
+        void construct(uint8_t *p, uint8_t value) noexcept { ::new (static_cast<void *>(p)) uint8_t(value); }
+    };
+    using QueueBuffer = std::vector<uint8_t, QueueAllocator>;
+
     class GSThreadedBackend final : public GSRasterBackend
     {
     public:
@@ -343,15 +358,13 @@ namespace
             const RecordHeader header{op, size, flags, 0u};
             if (op == Op::UploadImage && size >= 4096u)
             {
-                // Own the payload before the producer returns, without zero-filling
-                // a large intermediate area that would immediately be overwritten.
+                // Own the payload before the producer returns.
                 const auto *src = static_cast<const uint8_t *>(payload);
                 // Keep the queue intact if growing the buffer throws.
                 if (at + bytes > m_pending.capacity())
                     m_pending.reserve(std::max(at + bytes, m_pending.capacity() * 2u));
-                m_pending.resize(at + sizeof(header));
-                m_pending.insert(m_pending.end(), src, src + size);
                 m_pending.resize(at + bytes);
+                std::memcpy(m_pending.data() + at + sizeof(header), src, size);
             }
             else
             {
@@ -465,7 +478,7 @@ namespace
 
         void workerLoop()
         {
-            std::vector<uint8_t> batch;
+            QueueBuffer batch;
             ps2x::slowlog::enterThread(ps2x::slowlog::Thread::Gs);
             for (;;)
             {
@@ -521,7 +534,7 @@ namespace
         mutable std::condition_variable m_workCv;
         mutable std::condition_variable m_doneCv;
         mutable std::condition_variable m_spaceCv;
-        std::vector<uint8_t> m_pending;
+        QueueBuffer m_pending;
         uint64_t m_submitted = 0u;
         uint64_t m_completed = 0u;
         bool m_stop = false;
@@ -1069,6 +1082,8 @@ void GS::latchHostPresentationFrame(uint64_t tick)
 
     if (auto *session = ps2x::ReferenceSession::session)
         session->field(request.vsyncTick, frame, kHostFrameWidth);
+    if (auto *pictures = ps2x::PictureRecorder::active)
+        pictures->field(request.vsyncTick, frame, kHostFrameWidth);
 
     const bool hasFrame = static_cast<bool>(frame);
     const uint32_t displayFbp = frame.displayFbp;
@@ -1604,6 +1619,7 @@ void GS::writeRegister(uint8_t regAddr, uint64_t value)
 
 void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
 {
+    ps2x::PictureRecorder::gsWritten[regAddr & 0x7Fu] = value;
     const bool interestingReg =
         regAddr == GS_REG_PRIM ||
         regAddr == GS_REG_RGBAQ ||

@@ -670,6 +670,136 @@ void register_ps2_runtime_kernel_tests()
                       "the scheduler must publish guest execution only around the active guest call");
         });
 
+        tc.Run("checkpoints inside a quiet window count like full checkpoints", [](TestCase &t)
+        {
+            // The first runtime owns the timer batch and opens quiet windows. The second cannot (one owner at a time), so
+            // each of its checkpoints is a full one. Both take the same steps with the same timers.
+            TestEnv quiet, full;
+            t.IsTrue(quiet.runtime.memory().initialize() && full.runtime.memory().initialize(), "memory should initialize");
+            uint32_t seed = 0x13579BDFu;
+            const auto next = [&seed]() { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+            uint64_t mismatches = 0u, windowSteps = 0u, due = 0u, slices = 0u;
+            const auto compare = [&]() {
+                quiet.runtime.eeSync();
+                full.runtime.eeSync();
+                mismatches += quiet.runtime.m_eeQuietStart != 0u;
+                for (uint32_t timer = 0u; timer < 4u; ++timer)
+                    for (uint32_t offset = 0u; offset < 0x30u; offset += 0x10u)
+                        mismatches += quiet.runtime.memory().readIORegister(0x10000000u + timer * 0x800u + offset) !=
+                                      full.runtime.memory().readIORegister(0x10000000u + timer * 0x800u + offset);
+                mismatches += quiet.runtime.memory().cyclesUntilNextEeTimerInterrupt() !=
+                              full.runtime.memory().cyclesUntilNextEeTimerInterrupt();
+                quiet.runtime.eeScheduler().publishSnapshot();
+                full.runtime.eeScheduler().publishSnapshot();
+                const EeKernelSnapshot a = quiet.runtime.eeScheduler().snapshot(), b = full.runtime.eeScheduler().snapshot();
+                mismatches += a.eeCycle != b.eeCycle || a.sliceEndCycle != b.sliceEndCycle || a.nextEventCycle != b.nextEventCycle;
+                mismatches += quiet.runtime.iopDebugSnapshot().emulatorCycles != full.runtime.iopDebugSnapshot().emulatorCycles;
+                slices += a.sliceEndCycle > EeScheduler::kDefaultTimeSliceCycles;
+            };
+            for (uint32_t round = 0u; round < 80u; ++round)
+            {
+                quiet.runtime.eeScheduler().reset(quiet.rdram.data(), quiet.ctx);
+                full.runtime.eeScheduler().reset(full.rdram.data(), full.ctx);
+                for (uint32_t timer = 0u; timer < 4u; ++timer)
+                {
+                    const uint32_t base = 0x10000000u + timer * 0x800u;
+                    const uint32_t count = next() & 0xFFFFu, compareValue = next() & 0xFFFFu;
+                    const uint32_t mode = (next() % 8u == 0u ? 0x3C3u : 0xC3u) & (next() | 0x80u); // some with interrupts
+                    for (TestEnv *env : {&quiet, &full})
+                    {
+                        env->runtime.memory().writeIORegister(base, count);
+                        env->runtime.memory().writeIORegister(base + 0x20u, compareValue);
+                        env->runtime.memory().writeIORegister(base + 0x10u, mode);
+                    }
+                }
+                for (uint32_t step = 0u; step < 400000u; ++step)
+                {
+                    const uint32_t cycles = next() % 64u == 0u ? next() % 5000u : next() % 24u;
+                    const bool a = quiet.runtime.eeCheckpointDue(cycles), b = full.runtime.eeCheckpointDue(cycles);
+                    windowSteps += quiet.runtime.m_eeQuiet != quiet.runtime.m_eeQuietStart;
+                    mismatches += a != b || full.runtime.m_eeQuietStart != 0u;
+                    if (a || b)
+                    {
+                        ++due;
+                        break;
+                    }
+                    if (next() % 4096u == 0u)
+                        compare();
+                }
+                compare();
+            }
+            t.Equals(mismatches, uint64_t{0}, "results, timers, scheduler and IOP clock must agree");
+            t.IsTrue(windowSteps > 100000u, "most steps should stay inside a window");
+            t.IsTrue(due > 20u && slices > 20u, "events, timer interrupts and new time slices should be reached");
+            quiet.runtime.memory().stopBatchingEeTimers();
+        });
+
+        tc.Run("an address below the end of main memory needs no further look", [](TestCase &t)
+        {
+            uint32_t special = 0u;
+            for (uint32_t address = 0u; address < PS2_RAM_SIZE; ++address)
+                special += PS2Runtime::isSpecialAddress(address);
+            t.Equals(special, 0u, "no special region may start inside main memory");
+
+            uint32_t wrong = 0u;
+            const auto check = [&](uint32_t floor, uint32_t address) {
+                wrong += ps2IsDirectWrite(address) != (address >= floor && address < PS2_RAM_SIZE - 15u);
+            };
+            for (const uint32_t watchEnd : {0u, 0x00100000u, 0x00612340u, PS2_RAM_SIZE - 16u})
+            {
+                ps2SetWriteWatch(watchEnd ? 0x00080000u : 0xFFFFFFFFu, watchEnd);
+                for (uint64_t address = 0u; address < 0x100000000ull; address += 0xFFFFu)
+                    check(watchEnd, static_cast<uint32_t>(address));
+                for (const uint32_t edge : {0u, watchEnd, PS2_RAM_SIZE, 0x10000000u, 0x20000000u, 0x70000000u, 0x80000000u, 0xC0000000u})
+                    for (uint32_t delta = 0u; delta < 64u; ++delta)
+                        check(watchEnd, edge - 32u + delta);
+            }
+            ps2SetWriteWatch(0xFFFFFFFFu, 0u);
+            t.Equals(wrong, 0u, "one comparison must cover both limits of a direct store");
+        });
+
+        tc.Run("watching the program leaves scratchpad stores on the short way", [](TestCase &t)
+        {
+            // Every recorded session writes a health log, and the health log watches the program's code for stores.
+            TestEnv env;
+            PS2Runtime &runtime = env.runtime;
+            t.IsTrue(runtime.memory().initialize(), "memory should initialize");
+            runtime.eeScheduler().reset(env.rdram.data(), env.ctx);
+            uint32_t wrong = 0u;
+            // Stores of every width; returns how many of them left the quiet window open (the complete path closes it).
+            const auto stores = [&](uint32_t lo, uint32_t hi, uint64_t seed)
+            {
+                ps2SetWriteWatch(lo, hi);
+                uint32_t kept = 0u;
+                for (uint32_t width = 1u; width <= 16u; width *= 2u)
+                {
+                    for (uint32_t step = 0u; step < 16u && runtime.m_eeQuietStart == 0u; ++step)
+                        (void)runtime.eeCheckpointDue(8u);
+                    const bool open = runtime.m_eeQuietStart != 0u;
+                    const uint32_t address = PS2_SCRATCHPAD_BASE + 0x100u + 0x20u * width;
+                    const uint64_t value = 0x8877665544332211ull * (2u * width + 1u) ^ seed;
+                    const __m128i wide = _mm_set_epi64x(static_cast<int64_t>(~value), static_cast<int64_t>(value));
+                    switch (width)
+                    {
+                    case 1u: runtime.Store8(env.rdram.data(), &env.ctx, address, static_cast<uint8_t>(value)); break;
+                    case 2u: runtime.Store16(env.rdram.data(), &env.ctx, address, static_cast<uint16_t>(value)); break;
+                    case 4u: runtime.Store32(env.rdram.data(), &env.ctx, address, static_cast<uint32_t>(value)); break;
+                    case 8u: runtime.Store64(env.rdram.data(), &env.ctx, address, value); break;
+                    default: runtime.Store128(env.rdram.data(), &env.ctx, address, wide); break;
+                    }
+                    kept += open && runtime.m_eeQuietStart != 0u;
+                    wrong += std::memcmp(ps2GetScratchpadHostPtr() + (address - PS2_SCRATCHPAD_BASE), &wide, width) != 0;
+                }
+                return kept;
+            };
+            t.Equals(stores(0xFFFFFFFFu, 0u, 1u), 5u, "nothing watched");
+            t.Equals(stores(0x00100000u, 0x00612340u, 2u), 5u, "the program's code watched, as the health log does");
+            t.Equals(stores(0x10000100u, 0x10000200u, 3u), 0u, "the scratchpad watched");
+            t.Equals(wrong, 0u, "both ways must store the same bytes");
+            ps2SetWriteWatch(0xFFFFFFFFu, 0u);
+            runtime.memory().stopBatchingEeTimers();
+        });
+
         tc.Run("Exit and termination restore the creation priority before restart", [](TestCase &t)
         {
             TestEnv env;

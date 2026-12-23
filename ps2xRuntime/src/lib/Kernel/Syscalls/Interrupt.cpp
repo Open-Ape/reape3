@@ -1,6 +1,8 @@
 #include "Common.h"
 #include "Interrupt.h"
 
+#include <algorithm>
+
 namespace ps2_syscalls
 {
     namespace
@@ -28,14 +30,17 @@ namespace ps2_syscalls
                         PS2Runtime *runtime,
                         bool dmac)
         {
+            // 0: in front of all others, -1: behind them, else in front of the handler with this id.
+            const int32_t next = static_cast<int32_t>(getRegU32(ctx, 6));
             const int id = scheduler(rdram, ctx, runtime)
                                .addIrqHandler(dmac,
                                               getRegU32(ctx, 4),
                                               getRegU32(ctx, 5),
-                                              getRegU32(ctx, 6) != 0u,
+                                              next != 0,
                                               getRegU32(ctx, 7),
                                               getRegU32(ctx, 28),
-                                              getRegU32(ctx, 29));
+                                              getRegU32(ctx, 29),
+                                              std::max(next, 0));
             setReturnS32(ctx, id);
         }
 

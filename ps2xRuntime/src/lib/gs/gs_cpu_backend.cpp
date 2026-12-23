@@ -25,7 +25,11 @@
 #if defined(_MSC_VER)
 #define PS2X_GS_FORCEINLINE __forceinline
 #define PS2X_GS_NOINLINE __declspec(noinline)
+#if defined(__clang__)
+#define PS2X_GS_LAMBDA_FORCEINLINE __attribute__((always_inline))
+#else
 #define PS2X_GS_LAMBDA_FORCEINLINE [[msvc::forceinline]]
+#endif
 #else
 #define PS2X_GS_FORCEINLINE inline __attribute__((always_inline))
 #define PS2X_GS_NOINLINE __attribute__((noinline))

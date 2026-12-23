@@ -659,6 +659,37 @@ namespace
                expect(!sio.dmaRequest(12,0x20000000,1,1,0), "invalid alias");
     }
 
+    // The driver chooses the clock of the bus. The numbers are what the game's own drivers write for a PS1 pad, a DualShock 2 and a card.
+    bool testClock()
+    {
+        PadHost host;
+        IopMemory memory;
+        memory.reset();
+        IopSio2 sio2(host, memory);
+        memory.attachSio2(&sio2);
+        const auto duration = [&](uint32_t control, uint32_t descriptor)
+        {
+            memory.write32(0xBF808240u, control);
+            memory.write32(0xBF808200u, descriptor);
+            memory.write32(0xBF808204u, 0u);
+            for (int i = 0; i < 100; ++i)
+                memory.write8(0xBF808260u, 0u);
+            memory.write32(0xBF808268u, 1u);
+            const auto start = memory.takeDmaStart();
+            if (start)
+                memory.completeSio2(start->generation);
+            return start ? static_cast<double>(start->delayCycles) / 36.864 : 0.0; // microseconds
+        };
+        constexpr uint32_t bytes = 100u << 8 | 100u << 18;
+        // 100 bytes: 32, 16 and a third of a microsecond for each, and 5 for the acknowledge; 27 for the whole transfer.
+        const auto near = [](double value, double expected) { return value > expected - 1.0 && value < expected + 1.0; };
+        return expect(near(duration(0xFFC00505u, bytes), 3727.1), "a PS1 pad's bytes take 32 us each") &&
+               expect(near(duration(0xFF600A0Au, bytes), 2127.1), "a DualShock 2's bytes take 16 us each") &&
+               expect(near(duration(0xFF020405u, bytes), 560.5), "a memory card's bytes take a third of a microsecond each") &&
+               expect(near(duration(0xC0020405u, bytes | 1u << 30), 3727.1), "bit 30 of a descriptor chooses the second divisor") &&
+               expect(near(duration(0u, bytes), 3727.1), "without a setting the bus has the PS1's speed");
+    }
+
     bool testOrderedCompletion()
     {
         CardBus bus;
@@ -813,7 +844,7 @@ int main()
     if (!testChallenge() || !auth.exchange(true) || !auth.exchange(false) || !testCardBlockFrames())
         return 1;
 #endif
-    if (!testDigitalPoll() || !testAnalogConfiguration() || !testSio2PioTransfer() || !testSio2DmaTransfer() || !testSio2DmaBlocks() || !testProbe() || !testCardSession() || !testSpecs() || !testPageRead() || !testBlockErase() || !testProgram() || !testRawEcc() || !testHandshake() || !testHandshakeFrames() || !testCardSlices() || !testDirectDma() || !testOrderedCompletion() || !testProgramFault() || !testProgramFrameBounds() || !testNoCardsAndBounds())
+    if (!testDigitalPoll() || !testAnalogConfiguration() || !testSio2PioTransfer() || !testSio2DmaTransfer() || !testSio2DmaBlocks() || !testProbe() || !testCardSession() || !testSpecs() || !testPageRead() || !testBlockErase() || !testProgram() || !testRawEcc() || !testHandshake() || !testHandshakeFrames() || !testCardSlices() || !testDirectDma() || !testClock() || !testOrderedCompletion() || !testProgramFault() || !testProgramFrameBounds() || !testNoCardsAndBounds())
         return 1;
     std::cout << "ps2xIOP SIO2 tests passed\n";
     return 0;

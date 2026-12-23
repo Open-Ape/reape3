@@ -251,6 +251,31 @@ void logGuestWriteForDiagnostics(uint32_t guestAddr,
 
 inline uint32_t g_ps2WriteWatchLo = 0xFFFFFFFFu;
 inline uint32_t g_ps2WriteWatchHi = 0u;
+// A guest store needs no look at the watch range from the end of that range on (0 = nothing is watched). The generated
+// stores also have to stay below the end of main memory. Both limits together are one comparison of
+// address - kPs2DirectEnd (which wraps for a good address) with this value.
+inline constexpr uint32_t kPs2DirectEnd = PS2_RAM_SIZE - 15u; // an access of any width below it lies in main memory
+inline uint32_t g_ps2DirectWriteFloor = 0u - kPs2DirectEnd;
+
+inline bool ps2IsDirectWrite(uint32_t addr)
+{
+    return addr - kPs2DirectEnd >= g_ps2DirectWriteFloor;
+}
+
+// A store to the scratchpad (physical address 0x10000000 and up) needs a look at the watch range only if that range reaches so far.
+// The health log, which is on in every recorded session, watches the program's code and does not.
+inline bool ps2ScratchpadWatched()
+{
+    return g_ps2WriteWatchHi > (PS2_SCRATCHPAD_BASE & 0x1FFFFFFFu);
+}
+
+inline void ps2SetWriteWatch(uint32_t lo, uint32_t hi)
+{
+    g_ps2WriteWatchLo = lo;
+    g_ps2WriteWatchHi = hi;
+    const uint32_t floor = lo < hi ? (hi < kPs2DirectEnd ? hi : kPs2DirectEnd - 1u) : 0u;
+    g_ps2DirectWriteFloor = floor - kPs2DirectEnd;
+}
 
 inline void ps2TraceGuestWrite(uint8_t *rdram,
                                uint32_t guestAddr,
@@ -277,6 +302,22 @@ inline void ps2TraceGuestWrite(uint8_t *rdram,
     (void)op;
     (void)ctx;
     // TODO we dont need this anymore so on next release it will be deleted
+}
+
+// A store of generated code to a constant address of main memory: pc is the address of the instruction.
+inline void ps2TraceGuestWriteAt(uint32_t pc,
+                                 uint8_t *rdram,
+                                 uint32_t guestAddr,
+                                 uint32_t size,
+                                 uint64_t valueLo,
+                                 uint64_t valueHi,
+                                 const char *op,
+                                 R5900Context *ctx)
+{
+    if (ps2IsDirectWrite(guestAddr)) [[likely]]
+        return;
+    ctx->pc = pc;
+    ps2TraceGuestWrite(rdram, guestAddr, size, valueLo, valueHi, op, ctx);
 }
 
 inline void ps2TraceGuestRangeWrite(uint8_t *rdram,
@@ -362,13 +403,31 @@ public:
     bool registerFunction(uint32_t address, RecompiledFunction func);
     RecompiledFunction lookupFunction(uint32_t address);
     bool hasFunction(uint32_t address) const;
+    // Generated code passes constants, so a call (which always returns behind its delay slot) becomes callGuest().
     bool dispatchGuestBranch(uint8_t *rdram,
                              R5900Context *ctx,
                              uint32_t targetPc,
                              uint32_t sourcePc,
                              uint32_t fallthroughPc,
                              GuestBranchKind kind,
-                             const char *debugName);
+                             const char *debugName)
+    {
+        if (kind == GuestBranchKind::DirectCall && fallthroughPc == sourcePc + 8u)
+            return callGuest(rdram, ctx, targetPc, sourcePc);
+        if (kind == GuestBranchKind::IndirectCall && fallthroughPc == sourcePc + 8u)
+            return callGuestIndirect(rdram, ctx, targetPc, sourcePc);
+        return dispatchGuestBranchFull(rdram, ctx, targetPc, sourcePc, fallthroughPc, kind, debugName);
+    }
+    bool callGuest(uint8_t *rdram, R5900Context *ctx, uint32_t targetPc, uint32_t sourcePc);
+    bool callGuestIndirect(uint8_t *rdram, R5900Context *ctx, uint32_t targetPc, uint32_t sourcePc);
+    // Every kind of transfer, with all diagnostics.
+    bool dispatchGuestBranchFull(uint8_t *rdram,
+                                 R5900Context *ctx,
+                                 uint32_t targetPc,
+                                 uint32_t sourcePc,
+                                 uint32_t fallthroughPc,
+                                 GuestBranchKind kind,
+                                 const char *debugName);
     void reportMissingFunction(uint8_t *rdram,
                                R5900Context *ctx,
                                uint32_t targetPc,
@@ -419,7 +478,26 @@ public:
     EeScheduler &eeScheduler();
     const EeScheduler &eeScheduler() const;
     void postEeEvent(EeEvent event);
-    bool eeCheckpointDue(uint32_t cycles = 32u) noexcept;
+    // A backward branch of generated code. Inside a quiet window (EeScheduler::openQuietWindow) the cycles are only
+    // counted; the clocks take them at the next step that can have an effect or that somebody can see.
+    bool eeCheckpointDue(uint32_t cycles = 32u) noexcept
+    {
+        const uint64_t elapsed = cycles != 0u ? cycles : 1u;
+        if (elapsed <= m_eeQuiet && !m_eeCheckpointPending.load(std::memory_order_relaxed)) [[likely]]
+        {
+            m_eeQuiet -= elapsed;
+            return false;
+        }
+        return eeCheckpointSlow(cycles);
+    }
+    bool eeCheckpointSlow(uint32_t cycles) noexcept;
+    // Every way out of generated code into the runtime starts with this: books the counted cycles and closes the window.
+    void eeSync() noexcept
+    {
+        if (m_eeQuietStart != 0u)
+            eeSyncSlow();
+    }
+    void eeSyncSlow() noexcept;
     [[noreturn]] void eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc);
 
     struct EeExitHandlerRegistration
@@ -458,6 +536,16 @@ public:
     }
 
 public:
+    // The quiet window: how many EE cycles may still pass in which nothing but the clocks moves, and how many there
+    // were when it was opened. Used by the EE executor only. The flag may be set by any thread.
+    uint64_t m_eeQuiet = 0u;
+    uint64_t m_eeQuietStart = 0u;
+    std::atomic<bool> m_eeCheckpointPending{false};
+    // Control transfers that left a generated function without it having returned, and the depth of guest calls (see
+    // callGuest). EE executor only.
+    uint64_t m_guestTransferEpoch = 0u;
+    uint32_t m_branchDepth = 0u;
+
     inline R5900Context &cpu() { return m_cpuContext; }
     inline const R5900Context &cpu() const { return m_cpuContext; }
 
@@ -508,6 +596,8 @@ private:
     [[nodiscard]] ps2x::iop::RpcResult handleIopRpc(uint8_t *rdram, R5900Context *ctx, ps2x::iop::RpcRequest request);
     void notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransfer &transfer);
     void advanceIopEeCycles(uint64_t eeCycles) noexcept;
+    [[nodiscard]] uint64_t quietIopEeCycles() const noexcept;
+    void iopVblankStarted(uint64_t eePeriodCycles, uint64_t eeCyclesAgo) noexcept;
     void resetIop();
 
     friend class PS2IopTransport;

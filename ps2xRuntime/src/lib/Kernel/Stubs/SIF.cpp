@@ -7,6 +7,7 @@
 #include "runtime/ee_scheduler.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -84,6 +85,7 @@ namespace ps2_stubs
         uint32_t g_sifSetRegLogCount = 0u;
         std::deque<std::vector<uint8_t>> g_sifInboundPackets;
         bool g_sifPacketStaged = false;
+        std::atomic<bool> g_sifCommandWaits{false}; // a packet has come since the last pumpRawSifCommands()
         uint32_t g_sifRawReceiveBuffer = 0u;
         bool g_sifRawRpcInitAnswered = false;
         PS2Runtime *g_sifRawOwner = nullptr;
@@ -106,6 +108,7 @@ namespace ps2_stubs
         {
             g_sifInboundPackets.clear();
             g_sifPacketStaged = false;
+            g_sifCommandWaits.store(false, std::memory_order_release);
             g_sifRawReceiveBuffer = 0u;
             g_sifRawRpcInitAnswered = false;
             g_sifRawOwner = nullptr;
@@ -193,12 +196,14 @@ namespace ps2_stubs
             return false;
         }
 
-        // Whole range in the low 32 MiB of KUSEG: isCopyableGuestAddress() is true for every byte and
-        // getMemPtr() is rdram + address. The byte loops below then equal one memcpy (buffers apart).
+        // Whole range in one piece of main memory, in the low 32 MiB of KUSEG or in the uncached mirror (0x20000000 to
+        // 0x3FFFFFFF): isCopyableGuestAddress() is true for every byte and getMemPtr() is rdram + (address & PS2_RAM_MASK).
+        // The byte loops below then equal one memcpy (buffers apart).
         bool isPlainRamRange(uint32_t address, uint32_t sizeBytes)
         {
             static_assert(PS2_RAM_SIZE <= PS2_EE_UNCACHED_RAM_MIRROR_BASE && PS2_RAM_SIZE <= PS2_SCRATCHPAD_BASE);
-            return address < PS2_RAM_SIZE && sizeBytes <= PS2_RAM_SIZE - address;
+            return (address < PS2_RAM_SIZE || Ps2IsUncachedRamMirrorAddress(address)) &&
+                   sizeBytes <= PS2_RAM_SIZE - (address & PS2_RAM_MASK);
         }
 
         bool hostBuffersApart(const uint8_t *a, const uint8_t *b, uint32_t sizeBytes)
@@ -223,7 +228,7 @@ namespace ps2_stubs
             }
             if (isPlainRamRange(address, sizeBytes))
             {
-                return true; // every byte is copyable and maps to rdram + address
+                return true; // every byte is copyable and maps to rdram + (address & PS2_RAM_MASK)
             }
             for (uint32_t i = 0u; i < sizeBytes; ++i)
             {
@@ -241,9 +246,10 @@ namespace ps2_stubs
             if ((!destination && sizeBytes != 0u) || !canAccessEeRange(rdram, address, sizeBytes))
                 return false;
             auto *bytes = static_cast<uint8_t *>(destination);
-            if (sizeBytes != 0u && isPlainRamRange(address, sizeBytes) && hostBuffersApart(bytes, rdram + address, sizeBytes))
+            if (sizeBytes != 0u && isPlainRamRange(address, sizeBytes) &&
+                hostBuffersApart(bytes, rdram + (address & PS2_RAM_MASK), sizeBytes))
             {
-                std::memcpy(bytes, rdram + address, sizeBytes);
+                std::memcpy(bytes, rdram + (address & PS2_RAM_MASK), sizeBytes);
                 return true;
             }
             for (uint32_t i = 0u; i < sizeBytes; ++i)
@@ -262,9 +268,10 @@ namespace ps2_stubs
                 return false;
             ps2TraceGuestRangeWrite(rdram, address, sizeBytes, "SIF IOP-to-EE DMA", nullptr);
             const auto *bytes = static_cast<const uint8_t *>(source);
-            if (sizeBytes != 0u && isPlainRamRange(address, sizeBytes) && hostBuffersApart(bytes, rdram + address, sizeBytes))
+            if (sizeBytes != 0u && isPlainRamRange(address, sizeBytes) &&
+                hostBuffersApart(bytes, rdram + (address & PS2_RAM_MASK), sizeBytes))
             {
-                std::memcpy(rdram + address, bytes, sizeBytes);
+                std::memcpy(rdram + (address & PS2_RAM_MASK), bytes, sizeBytes);
                 return true;
             }
             for (uint32_t i = 0u; i < sizeBytes; ++i)
@@ -324,13 +331,19 @@ namespace ps2_stubs
             return server;
         }
 
-        void replyRawRpc(uint8_t *rdram, PS2Runtime *runtime, const uint32_t *request,
-                         uint32_t kind, const RawRpcServer &server)
+        ps2x::iop::CallEndPacket callEndPacket(const uint32_t *request, uint32_t kind, const RawRpcServer &server)
         {
-            std::array<uint32_t, 12> reply{};
+            ps2x::iop::CallEndPacket reply{};
             reply[0]=sizeof(reply); reply[2]=0x80000008u;
             reply[5]=request[5]; reply[6]=request[6]; reply[7]=request[7];
             reply[8]=kind; reply[9]=server.handle; reply[10]=server.buffer;
+            return reply;
+        }
+
+        void replyRawRpc(uint8_t *rdram, PS2Runtime *runtime, const uint32_t *request,
+                         uint32_t kind, const RawRpcServer &server)
+        {
+            const auto reply = callEndPacket(request, kind, server);
             (void)dispatchSifCommand(rdram,runtime,reply[2],reply.data(),sizeof(reply));
         }
 
@@ -507,15 +520,15 @@ namespace ps2_stubs
             else if (server.sid==0x80000006u && function==6u && sendSize>=260u)
             {
                 const uint32_t argumentSize=argumentWord(4u);
-                if (argumentSize<=252u && argumentSize<=sendSize-260u)
+                // The module's start function runs on the IOP while the EE goes on; the caller sleeps until the reply comes.
+                if (argumentSize<=252u && argumentSize<=sendSize-260u &&
+                    PS2IopTransport::startIopBuffer(runtime,argumentWord(0u),argumentSize ? arguments.data()+260u : nullptr,argumentSize,
+                                                    {receive,receiveSize},callEndPacket(words,0x8000000Au,server)))
                 {
-                    const auto loaded=PS2IopTransport::loadIopBuffer(runtime,rdram,ctx,argumentWord(0u),
-                        argumentSize ? arguments.data()+260u : nullptr,argumentSize);
-                    if (!loaded.handled || loaded.moduleId <= 0)
-                        ps2x::health::hit("iop.module_load");
-                    result[0]=loaded.handled ? loaded.moduleId : -1;
-                    result[1]=loaded.startResult;
-                    handled=true;
+                    if (g_sifWireLogCount++<64u)
+                        std::cerr << "[SIF:wire:call] sid=0x" << std::hex << server.sid << " fn=0x" << function
+                                  << " module at 0x" << argumentWord(0u) << std::dec << " starts\n";
+                    return;
                 }
             }
             else if (server.sid==0x80000006u && function==0u && sendSize>=260u)
@@ -536,14 +549,9 @@ namespace ps2_stubs
                 ps2x::iop::RpcRequest request{};
                 request.sid=server.sid; request.function=function; request.clientAddress=words[7];
                 request.send={0u,sendSize}; request.receive={receive,receiveSize};
-                const auto response = PS2IopTransport::handleRpcFromIopBuffer(runtime, rdram, ctx, request, server.buffer);
-                if (PS2IopTransport::aborted(response))
-                {
-                    ps2x::health::hit("rpc.aborted", server.sid);
+                // As on the console, the server works while the EE goes on. The reply comes when it is through.
+                if (PS2IopTransport::startRpcFromIopBuffer(runtime, request, server.buffer, callEndPacket(words, 0x8000000Au, server)))
                     return;
-                }
-                handled = response.handled;
-                if (handled) { replyRawRpc(rdram,runtime,words,0x8000000Au,server); return; }
             }
             else if (server.sid!=0x80000003u && server.sid!=0x80000006u)
             {
@@ -728,6 +736,8 @@ namespace ps2_stubs
                 {
                     const auto *bytes = static_cast<const uint8_t *>(packet);
                     g_sifInboundPackets.emplace_back(bytes, bytes + packetSize);
+                    g_sifCommandWaits.store(true, std::memory_order_release);
+                    runtime->eeScheduler().requestCheckpoint(); // the interrupt comes now, not when the running thread stops by itself
                     return true;
                 }
                 catch (...)
@@ -786,9 +796,18 @@ namespace ps2_stubs
         }
     }
 
+    bool rawSifCommandWaits() noexcept
+    {
+        return g_sifCommandWaits.load(std::memory_order_acquire);
+    }
+
     void pumpRawSifCommands(uint8_t *rdram, PS2Runtime *runtime)
     {
-        if (!rdram || !runtime || runtime->eeScheduler().hasInvocation(GuestInvocationKind::Interrupt, 0u))
+        // Looked at in any case: what cannot be delivered now is tried again when the scheduler comes by next, after the handler
+        // that is in the way.
+        g_sifCommandWaits.store(false, std::memory_order_release);
+        if (!rdram || !runtime || runtime->eeScheduler().hasInvocation(GuestInvocationKind::Interrupt, 0u) ||
+            runtime->eeScheduler().irqQueued(true, 5u)) // one packet, one interrupt
             return;
         {
             std::lock_guard<std::mutex> lock(g_sifCmdStateMutex);
@@ -1289,7 +1308,15 @@ namespace ps2_stubs
             return;
         }
 
-        ps2_syscalls::dispatchDmacHandlersForCause(rdram, runtime, 5u);
+        // Channel 5 brings packets from the IOP. A game with a SIF library of its own gets this interrupt with every packet
+        // (pumpRawSifCommands) and not for what it sends itself.
+        bool ownLibrary = false;
+        {
+            std::lock_guard<std::mutex> lock(g_sifCmdStateMutex);
+            ownLibrary = retailReceiveBufferLocked(rdram) != 0u;
+        }
+        if (!ownLibrary)
+            ps2_syscalls::dispatchDmacHandlersForCause(rdram, runtime, 5u);
 
         setReturnS32(ctx, static_cast<int32_t>(allocateSifDmaTransferId()));
     }

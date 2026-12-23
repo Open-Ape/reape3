@@ -111,30 +111,29 @@ def upper(p, write_mac=True):
         return None, None
     if special:
         x = f'aotOperand(s.vf[{fs}])'
+        raw = f'_mm_loadu_ps(s.vf[{fs}])'
         if code == 0x1f:
             return 'clip', f'aotClip(s.vf[{fs}], s.vf[{ft}][3])'
         if code == 0x1d:
-            return 'vf', f'_mm_andnot_ps(_mm_set1_ps(-0.0f), {x})'
+            return 'vf', f'aotAbs({raw})'
         if 0x10 <= code <= 0x17:
             scale = [1, 16, 4096, 32768][code & 3]
             if code >= 0x14:
                 return 'vf', f'aotFtoi({x}, {scale}.0f)'
             expr = f'_mm_cvtepi32_ps(_mm_castps_si128(_mm_loadu_ps(s.vf[{fs}])))'
             return 'vf', expr if scale == 1 else f'_mm_mul_ps({expr}, _mm_set1_ps(1.0f / {scale}))'
-    # FMAC folds normalization into its range check. Min/max still need
-    # canonical inputs, as do the conversions above.
+    # FMAC, minimum and maximum take the registers as they are. What they do
+    # with exponents 0 and 255 depends on the arithmetic (PS2X_VU_EXACT).
     minmax = (0x10 <= code <= 0x17) or code in (0x1d, 0x1f, 0x2b, 0x2f)
-    load = 'aotOperand' if minmax else '_mm_loadu_ps'
-    x, y = f'{load}(s.vf[{fs}])', f'{load}(s.vf[{ft}])'
+    x, y = f'_mm_loadu_ps(s.vf[{fs}])', f'_mm_loadu_ps(s.vf[{ft}])'
     if code < 0x1c:
         y = f'aotBroadcast<{code & 3}>({y})'
     elif code < 0x28:
         reg = 'q' if code in (0x1c, 0x20, 0x21, 0x24, 0x25) else 'i'
-        scalar = f'vuNormalizeOperand(s.{reg})' if minmax else f's.{reg}'
-        y = f'_mm_set1_ps({scalar})'
+        y = f'_mm_set1_ps(s.{reg})'
     if minmax:
-        op = 'max' if 0x10 <= code <= 0x13 or code in (0x1d, 0x2b) else 'min'
-        return 'vf', f'_mm_{op}_ps({x}, {y})'
+        op = 'Max' if 0x10 <= code <= 0x13 or code in (0x1d, 0x2b) else 'Min'
+        return 'vf', f'aot{op}({x}, {y})'
     if code == 0x2e:
         if dest != 14:
             raise ValueError('unmodelled outer product mask')
@@ -163,7 +162,7 @@ def lower(p, shifted=False, unit0=False):
     if op in ('NOP', 'WAITQ', 'WAITP'):
         return None, None
     if op == 'LOI':
-        return 'code', f's.i = vuNormalizeOperand(std::bit_cast<float>({l:#x}u));'
+        return 'code', f's.i = aotImmediate({l:#x}u);'
     if op == 'XTOP':
         return 'vi', 's.top & 1023'
     if op in ('IADDIU', 'ISUBIU', 'IADDI'):

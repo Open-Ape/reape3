@@ -48,6 +48,9 @@ namespace ps2x::iop::detail
         cpu.cop0[12] = (status & ~0x3Fu) | ((status << 2u) & 0x3Fu);
         cpu.pc = (status & (1u << 22u)) ? 0xBFC00180u : 0x80000080u;
         cpu.branchPending = false;
+        // Exceptions are precise: a load before the interrupted instruction completes.
+        if (cpu.pendingLoad)
+            cpu.gpr[cpu.pendingLoadReg] = cpu.pendingLoadValue;
         cpu.pendingLoad = false;
         cpu.exception = true;
     }
@@ -95,6 +98,12 @@ namespace ps2x::iop::detail
         auto load = [&](uint32_t reg, uint32_t value)
         {
             scheduleLoad(reg, value, scheduledLoad, scheduledReg, scheduledValue);
+        };
+        // LWL and LWR take a load still in the delay slot as their merge input, so
+        // a pair on one register needs no NOP. Every other read sees the old register.
+        auto mergeSource = [&]
+        {
+            return cpu.pendingLoad && cpu.pendingLoadReg == rt ? cpu.pendingLoadValue : cpu.gpr[rt];
         };
         auto overflowAdd = [&](int32_t lhs, int32_t rhs, uint32_t reg)
         {
@@ -356,7 +365,7 @@ namespace ps2x::iop::detail
         {
             const uint32_t address = cpu.gpr[rs] + static_cast<uint32_t>(simm);
             const uint32_t memory = m_memory.read32(address & ~3u);
-            const uint32_t old = cpu.gpr[rt];
+            const uint32_t old = mergeSource();
             static constexpr uint32_t masks[4] = {0x00FFFFFFu, 0x0000FFFFu, 0x000000FFu, 0x00000000u};
             static constexpr uint32_t shifts[4] = {24u, 16u, 8u, 0u};
             load(rt, (old & masks[address & 3u]) | (memory << shifts[address & 3u]));
@@ -377,7 +386,7 @@ namespace ps2x::iop::detail
         {
             const uint32_t address = cpu.gpr[rs] + static_cast<uint32_t>(simm);
             const uint32_t memory = m_memory.read32(address & ~3u);
-            const uint32_t old = cpu.gpr[rt];
+            const uint32_t old = mergeSource();
             static constexpr uint32_t masks[4] = {0x00000000u, 0xFF000000u, 0xFFFF0000u, 0xFFFFFF00u};
             static constexpr uint32_t shifts[4] = {0u, 8u, 16u, 24u};
             load(rt, (old & masks[address & 3u]) | (memory >> shifts[address & 3u]));
