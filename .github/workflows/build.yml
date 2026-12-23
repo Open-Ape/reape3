@@ -1,7 +1,7 @@
 # A fresh clone has to build with GCC, clang and Microsoft's compiler, and the tests that need no game file have to pass.
 # The translated game is not in this repository, so nothing here runs it. ps2xStudio is left out: it fetches libraries from
 # branches that move, and nothing else needs it.
-name: build
+name: Build and test
 
 on:
   push:

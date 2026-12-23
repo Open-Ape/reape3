@@ -3,6 +3,7 @@
 <h1 align="center">reape3</h1>
 
 <p align="center">
+<a href="https://github.com/Open-Ape/reape3/actions/workflows/build.yml"><img src="https://github.com/Open-Ape/reape3/actions/workflows/build.yml/badge.svg?branch=main" alt="Build and test"></a>
 <a href="https://discord.gg/NeUzz78wzC"><img src="https://img.shields.io/badge/Discord-join%20us-5865F2?logo=discord&logoColor=white" alt="Discord"></a>
 </p>
 
@@ -13,7 +14,7 @@ part of [Open-Ape](https://github.com/Open-Ape), my umbrella project for the Ape
 which makes it useful for tracing and checking how the real game behaves. The PC version is a project of its own,
 [ae3-port](https://github.com/Open-Ape/ae3-port): a native port built from the decompilation
 [ae3-decomp](https://github.com/Open-Ape/ae3-decomp), the way OpenGOAL and OpenRAC brought their games to PC. The game's
-own code becomes a normal PC program with its own renderer, no emulation. It is in early development, and recordings made
+own code becomes a normal PC program with its own renderer, no emulation. It is in development, and recordings made
 with reape3 are what it is checked against.
 
 **You cannot build the game from this repository, even with your own disc.** The recompiled game code and the
@@ -40,7 +41,7 @@ gives you.
 | Controller | Tested with a PS5 DualSense; follows the controller that was last used. The game reads it once in every field, at the same moment. A second port is a build option |
 | Movies | Decoded by the game's own movie library on a model of the console's picture chip. All 22 movies of the disc were compared with FFmpeg's exact decoder: no value is more than one step away |
 | Sound | Plays, and is exactly as long as the picture. The game's own sound driver runs against an emulated SPU2 |
-| Speed | In a 9-minute session on 2026-12-22 the game ran at a median of 60 fields per second (full speed), and 33 of 529 seconds were below 55. In a 20-minute session with heavy compile jobs running on the same PC the median was 50. Both use the optional GPU renderer, the worker threads and the precompiled VU1 code. The build of 2026-12-23 needs less than half of the processor time for the game's own code. The first minute and a half of these sessions was played back three times while other programs kept the PC's processor 51 to 82 % busy, and it reached 52 to 58 fields per second. It was checked by playing back recorded sessions; nobody has played it yet |
+| Speed | In a 9-minute session on 2026-12-22 the game ran at a median of 60 fields per second (full speed), and 33 of 529 seconds were below 55. In a 20-minute session with heavy compile jobs running on the same PC the median was 50. Both use the optional GPU renderer, the worker threads and the precompiled VU1 code. The build of 2026-12-23 needs less than half of the processor time for the game's own code. The first minute and a half of these sessions was played back three times while other programs kept the PC's processor 51 to 82 % busy, and it reached 52 to 58 fields per second. It was checked by playing back recorded sessions. I have played it for only two and a half minutes so far: full speed in 135 of 136 seconds, and no stop |
 | Processor | My build needs one with AVX2 (Intel since 2013, AMD since 2015; some cheap Pentium and Celeron models lack it). A checkout built with the default options needs AVX2 only for exact arithmetic |
 | Rest of the game | Not tested. No full playthrough has been made |
 
